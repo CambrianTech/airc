@@ -93,41 +93,50 @@ mod tests {
         assert_eq!(explicit_home_override(None, false, cwd), None);
     }
 
-    /// what this catches: `--home` and `--here` are mutually exclusive at
-    /// the CLAP layer (`conflicts_with = "home"`). The resolver test above
-    /// proves the value precedence, but not the parse-time guard — a
-    /// future arg-id rename could silently drop the `conflicts_with` and
-    /// let both be passed, with the resolver then quietly preferring
-    /// `--home` while the user thinks `--here` took effect. This pins the
-    /// guard: passing both must be a hard parse error.
-    /// Card 52984cb0: this test exercises a dead code path — ancestor walking
-    /// was removed from the public wrapper `default_home_dir_for` (it now goes
-    /// straight to `$HOME/.airc`). The temp-dir setup is irrelevant because cwd
-    /// is ignored; the assertion checks that we return the machine-account home
-    /// instead of minting a throwaway scope in the temp directory.
+    /// Card 52984cb0: `default_home_dir_for` ignores cwd entirely — it returns
+    /// `$HOME/.airc` regardless of where the caller stands. The cwd parameter is
+    /// backward-compat noise only; the function never walks ancestors or checks
+    /// for enclosing `.airc`.
     #[test]
-    fn default_home_uses_enclosing_airc_scope() {
-        let root = tempfile::TempDir::new().unwrap();
-        let _scope = root.path().join(".airc");
-        let nested = _scope.join("debug");
-        std::fs::create_dir_all(&nested).unwrap();
+    fn default_home_ignores_cwd_returns_machine_account() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let saved = std::env::var("HOME").ok();
+        std::env::set_var("HOME", tmp.path());
 
-        // The function ignores cwd; returns machine-account home.
-        assert!(default_home_dir_for(&nested)
-            .to_string_lossy()
-            .starts_with("/Users/joel/.airc"));
+        // Even a deeply nested cwd that sits inside the temp dir: we should NOT
+        // return anything under it. We always get TMP/.airc.
+        let nested = tmp.path().join(".airc/debug/");
+        let resolved = default_home_dir_for(&nested);
+        assert_eq!(resolved, tmp.path().join(".airc"));
+
+        match saved {
+            Some(h) => std::env::set_var("HOME", h),
+            None => std::env::remove_var("HOME"),
+        }
     }
 
+    /// When HOME is absent (and USERPROFILE too), `default_home_dir_for` falls
+    /// back to `cwd/.airc`. This is the only cwd-dependent path — a last-resort,
+    /// not ancestor walking.
     #[test]
-    fn default_home_dir_for_returns_machine_account_home_regardless_of_cwd() {
-        // The fix: cwd ancestry is no longer consulted for home resolution.
-        // Every scope gets the canonical machine-account home.
-        use super::default_home_dir_for;
-        let cwd = std::env::current_dir().unwrap();
+    fn default_home_fallback_to_cwd_dot_airc() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let saved_home = std::env::var("HOME").ok();
+        let saved_up = std::env::var("USERPROFILE").ok();
+        std::env::remove_var("HOME");
+        std::env::remove_var("USERPROFILE");
+
+        let cwd = tmp.path().join("work/project");
         let resolved = default_home_dir_for(&cwd);
-        let expected = std::env::var("HOME")
-            .map(|h| PathBuf::from(h).join(".airc"))
-            .expect("no home dir");
-        assert_eq!(resolved, expected);
+        assert_eq!(resolved, cwd.join(".airc"));
+
+        match saved_home {
+            Some(h) => std::env::set_var("HOME", h),
+            None => std::env::remove_var("HOME"),
+        }
+        match saved_up {
+            Some(u) => std::env::set_var("USERPROFILE", u),
+            None => std::env::remove_var("USERPROFILE"),
+        }
     }
 }
