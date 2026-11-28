@@ -199,7 +199,7 @@ mod tests {
             media: Vec::new(),
             signature: crate::signature::Signature::Unsigned,
         };
-        let frame_bytes = canonical_signed_bytes(&envelope).expect("canonical");
+        let frame_bytes = canonical_signed_bytes(&envelope, "").expect("canonical");
         assert!(
             !frame_bytes.starts_with(ASSERTION_DOMAIN),
             "frame canonical bytes must never collide with the assertion domain"
