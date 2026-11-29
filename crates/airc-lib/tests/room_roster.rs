@@ -199,8 +199,8 @@ async fn room_roster_cards_carries_the_full_identity_and_agrees_with_peer_alias(
     let published = airc_core::identity::Identity {
         name: "Asha".to_string(),
         pronouns: "she".to_string(),
-        role: Some("cognition-architect".to_string()),
-        bio: Some("designs the persona brain".to_string()),
+        role: airc_core::identity::Label::new("cognition-architect"),
+        bio: airc_core::identity::Label::new("designs the persona brain"),
         integrations,
         ..Default::default()
     };

@@ -370,7 +370,7 @@ impl PersonaAgent {
 /// nick = persona id, role tag, capabilities on the integrations map.
 fn advertised_identity(capabilities: &PersonaCapabilities) -> Result<Identity, PersonaAgentError> {
     let mut identity = Identity::new(capabilities.persona_id.clone());
-    identity.role = Some("continuum-persona".to_string());
+    identity.role = airc_core::identity::Label::new("continuum-persona");
     capabilities.write_to_identity(&mut identity)?;
     Ok(identity)
 }

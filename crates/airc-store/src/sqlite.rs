@@ -543,13 +543,15 @@ impl SqliteEventStore {
 /// An optional card field as the `local_identity` row stores it. Its columns are NOT NULL text
 /// (m20260522_000005), so there, and only there, an unset field is the empty string; the card a
 /// caller holds says `None` (card 67c65c8b).
-fn stored_text(field: Option<String>) -> String {
-    field.unwrap_or_default() // unwrap_or: the empty column is this row's encoding of unset, this fn's one job
+fn stored_text(field: Option<airc_core::identity::Label>) -> String {
+    field
+        .map(airc_core::identity::Label::into_string)
+        .unwrap_or_default() // unwrap_or: the empty column is this row's encoding of unset, this fn's one job
 }
 
 /// [`stored_text`] read back: an empty column is an unset field.
-fn read_text(column: &str) -> Option<String> {
-    (!column.is_empty()).then(|| column.to_owned())
+fn read_text(column: &str) -> Option<airc_core::identity::Label> {
+    airc_core::identity::Label::new(column)
 }
 
 fn identity_from_row(row: &local_identity::Model) -> Identity {

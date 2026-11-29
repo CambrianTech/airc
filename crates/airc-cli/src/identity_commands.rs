@@ -2,7 +2,7 @@ use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use airc_core::identity::Identity;
+use airc_core::identity::{Identity, Label};
 use airc_identity::LocalIdentity;
 use airc_store::{EventStore, SqliteEventStore};
 use chrono::{SecondsFormat, Utc};
@@ -193,10 +193,10 @@ pub async fn run_import_continuum(home: &Path, blob: &str) -> Result<(), Box<dyn
     let mut identity = load_identity_card(home).await?;
     set_from_source(&mut identity.pronouns, &source, "pronouns");
     if let Some(role) = source_text(&source, "role") {
-        identity.role = Some(role.to_owned());
+        identity.role = Label::new(role);
     }
     if let Some(bio) = source_text(&source, "bio") {
-        identity.bio = Some(bio.to_owned());
+        identity.bio = Label::new(bio);
     }
     let name = source
         .get("name")
@@ -243,8 +243,8 @@ pub async fn run_push_continuum(home: &Path, handle: &str) -> Result<(), Box<dyn
     let pronouns = (!identity.pronouns.is_empty()).then_some(identity.pronouns);
     for (key, value) in [
         ("pronouns", pronouns),
-        ("role", identity.role),
-        ("bio", identity.bio),
+        ("role", identity.role.map(Label::into_string)),
+        ("bio", identity.bio.map(Label::into_string)),
     ] {
         if let Some(value) = value {
             args.push(format!("--{key}"));
@@ -453,10 +453,9 @@ fn set_optional_string(field: &mut String, value: Option<String>) {
 
 /// An optional card field set from `--role` / `--bio`: a blank value unsets it (`None`), anything
 /// else is the trimmed text; not passed, it stays as it was.
-fn set_optional(field: &mut Option<String>, value: Option<String>) {
+fn set_optional(field: &mut Option<Label>, value: Option<String>) {
     if let Some(value) = value {
-        let value = value.trim();
-        *field = (!value.is_empty()).then(|| value.to_string());
+        *field = Label::new(value.trim());
     }
 }
 
@@ -488,8 +487,8 @@ fn print_identity(identity: &Identity) {
         &truncate_str(&identity.pronouns, PRONOUNS_MAX),
         "(unset)",
     );
-    print_optional_value("role", identity.role.as_deref(), ROLE_MAX);
-    print_optional_value("bio", identity.bio.as_deref(), BIO_MAX);
+    print_optional_value("role", identity.role.as_ref().map(Label::as_str), ROLE_MAX);
+    print_optional_value("bio", identity.bio.as_ref().map(Label::as_str), BIO_MAX);
     print_identity_value(
         "status",
         &truncate_str(&identity.status, STATUS_MAX),

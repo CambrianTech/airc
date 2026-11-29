@@ -17,6 +17,51 @@ use crate::PeerId;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// A card field's text when it is set: never empty, so `Option<Label>` has one way to say unset
+/// (`None`) and an empty value cannot exist (Codex on #1702: `Some("")` read as set, then lost to
+/// `None` on a store round trip).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct Label(String);
+
+impl Label {
+    /// `text` as a set label, or `None` when it is empty.
+    pub fn new(text: impl Into<String>) -> Option<Self> {
+        let text = text.into();
+        (!text.is_empty()).then_some(Self(text))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl std::fmt::Display for Label {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for Label {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Label::new(String::deserialize(deserializer)?)
+            .ok_or_else(|| serde::de::Error::custom("a label is never empty"))
+    }
+}
+
+/// An optional card field at the identity boundary: absent, or text that is a label. An empty
+/// string (what publishers wrote for unset before this field was optional) is the same unset field,
+/// so no `Identity` ever holds an empty label and a store round trip cannot change it.
+fn set_or_absent<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Label>, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?.and_then(Label::new))
+}
+
 /// A peer's user-facing identity card.
 ///
 /// Constructed from the local identity store row and exposed by
@@ -32,12 +77,20 @@ pub struct Identity {
     /// One-tag role (e.g. "claude-arch", "device-link-coordinator",
     /// "human"). Free-form. `None` when unset: absent on the wire, never an
     /// empty string a reader must know to treat as unset (card 67c65c8b).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub role: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "set_or_absent"
+    )]
+    pub role: Option<Label>,
     /// One-sentence bio describing what this identity does / focuses on.
     /// Free-form. `None` when unset, absent on the wire.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bio: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "set_or_absent"
+    )]
+    pub bio: Option<Label>,
     /// IRC /away-style transient status. Cleared with empty string.
     /// Default empty (= not away).
     #[serde(default)]
@@ -111,10 +164,10 @@ mod tests {
         id.pronouns = "they".into();
         assert!(!id.is_complete(), "pronouns alone is not complete");
 
-        id.role = Some("architect".into());
+        id.role = Label::new("architect");
         assert!(!id.is_complete(), "pronouns + role still missing bio");
 
-        id.bio = Some("designs things".into());
+        id.bio = Label::new("designs things");
         assert!(id.is_complete(), "all three set marks complete");
     }
 
@@ -132,11 +185,35 @@ mod tests {
         let back: Identity = serde_json::from_value(wire).expect("test: deserializes");
         assert_eq!((back.role, back.bio), (None, None));
         let mut set = Identity::new("bob");
-        set.role = Some("reviewer".into());
+        set.role = Label::new("reviewer");
         let back: Identity =
             serde_json::from_value(serde_json::to_value(&set).expect("test: serializes"))
                 .expect("test: deserializes");
-        assert_eq!((back.role.as_deref(), back.bio), (Some("reviewer"), None));
+        assert_eq!(
+            (back.role.as_ref().map(Label::as_str), back.bio),
+            (Some("reviewer"), None)
+        );
+        // what this catches too (Codex on #1702 at 53e5a874): an empty string on the wire (how a
+        // publisher wrote unset before this) read as a set, empty role, counted complete and sent
+        // again, then turned into None by a store round trip. It is the same unset field.
+        let empty: Identity = serde_json::from_value(
+            serde_json::json!({ "name": "bob", "pronouns": "they", "role": "", "bio": "" }),
+        )
+        .expect("test: an empty role reads");
+        assert_eq!(
+            (empty.role.clone(), empty.bio.clone()),
+            (None, None),
+            "an empty role is unset"
+        );
+        assert!(
+            !empty.is_complete(),
+            "an empty role does not complete the card"
+        );
+        assert!(
+            serde_json::from_value::<Label>(serde_json::json!("")).is_err(),
+            "a label is never empty"
+        );
+        assert_eq!(Label::new(""), None);
     }
 
     #[test]
@@ -168,8 +245,8 @@ mod tests {
         let full = Identity {
             name: "claude-arch".into(),
             pronouns: "they".into(),
-            role: Some("architect".into()),
-            bio: Some("designs the airc-rust substrate".into()),
+            role: Label::new("architect"),
+            bio: Label::new("designs the airc-rust substrate"),
             status: "deep work".into(),
             fingerprint: "abcd1234".into(),
             integrations: {
@@ -270,8 +347,8 @@ mod wire_event_tests {
     fn sample_identity() -> Identity {
         let mut id = Identity::new("alice");
         id.pronouns = "she".into();
-        id.role = Some("claude-arch".into());
-        id.bio = Some("owner-daemon architect".into());
+        id.role = Label::new("claude-arch");
+        id.bio = Label::new("owner-daemon architect");
         id.fingerprint = "ff00aa11".into();
         id.integrations.insert("github".into(), "alice-gh".into());
         id
