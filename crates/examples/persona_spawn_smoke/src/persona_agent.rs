@@ -370,7 +370,7 @@ impl PersonaAgent {
 /// nick = persona id, role tag, capabilities on the integrations map.
 fn advertised_identity(capabilities: &PersonaCapabilities) -> Result<Identity, PersonaAgentError> {
     let mut identity = Identity::new(capabilities.persona_id.clone());
-    identity.role = "continuum-persona".to_string();
+    identity.role = Some("continuum-persona".to_string());
     capabilities.write_to_identity(&mut identity)?;
     Ok(identity)
 }

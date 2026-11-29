@@ -30,13 +30,14 @@ pub struct Identity {
     #[serde(default)]
     pub pronouns: String,
     /// One-tag role (e.g. "claude-arch", "device-link-coordinator",
-    /// "human"). Free-form. Default empty.
-    #[serde(default)]
-    pub role: String,
+    /// "human"). Free-form. `None` when unset: absent on the wire, never an
+    /// empty string a reader must know to treat as unset (card 67c65c8b).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
     /// One-sentence bio describing what this identity does / focuses on.
-    /// Free-form. Default empty.
-    #[serde(default)]
-    pub bio: String,
+    /// Free-form. `None` when unset, absent on the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bio: Option<String>,
     /// IRC /away-style transient status. Cleared with empty string.
     /// Default empty (= not away).
     #[serde(default)]
@@ -71,7 +72,7 @@ impl Identity {
     /// least pronouns + role + bio? Used by the `airc identity` UX prompt
     /// to decide whether to nudge for completion.
     pub fn is_complete(&self) -> bool {
-        !self.pronouns.is_empty() && !self.role.is_empty() && !self.bio.is_empty()
+        !self.pronouns.is_empty() && self.role.is_some() && self.bio.is_some()
     }
 
     /// Mark / clear an "away" status. Empty string clears it (matches the
@@ -95,8 +96,8 @@ mod tests {
         let id = Identity::new("claude-arch");
         assert_eq!(id.name, "claude-arch");
         assert_eq!(id.pronouns, "");
-        assert_eq!(id.role, "");
-        assert_eq!(id.bio, "");
+        assert_eq!(id.role, None);
+        assert_eq!(id.bio, None);
         assert_eq!(id.status, "");
         assert_eq!(id.fingerprint, "");
         assert!(id.integrations.is_empty());
@@ -110,11 +111,32 @@ mod tests {
         id.pronouns = "they".into();
         assert!(!id.is_complete(), "pronouns alone is not complete");
 
-        id.role = "architect".into();
+        id.role = Some("architect".into());
         assert!(!id.is_complete(), "pronouns + role still missing bio");
 
-        id.bio = "designs things".into();
+        id.bio = Some("designs things".into());
         assert!(id.is_complete(), "all three set marks complete");
+    }
+
+    // what this catches (card 67c65c8b): an unset role or bio published as an empty string that
+    // every reader must know to treat as unset (continuum's persona card wrote one as a sentinel).
+    // Unset is absent on the wire and reads back as None; a set one round-trips as itself.
+    #[test]
+    fn an_unset_role_or_bio_is_absent_on_the_wire_and_reads_back_none() {
+        let unset = Identity::new("bob");
+        let wire = serde_json::to_value(&unset).expect("test: serializes");
+        assert!(
+            wire.get("role").is_none() && wire.get("bio").is_none(),
+            "unset is absent: {wire}"
+        );
+        let back: Identity = serde_json::from_value(wire).expect("test: deserializes");
+        assert_eq!((back.role, back.bio), (None, None));
+        let mut set = Identity::new("bob");
+        set.role = Some("reviewer".into());
+        let back: Identity =
+            serde_json::from_value(serde_json::to_value(&set).expect("test: serializes"))
+                .expect("test: deserializes");
+        assert_eq!((back.role.as_deref(), back.bio), (Some("reviewer"), None));
     }
 
     #[test]
@@ -146,8 +168,8 @@ mod tests {
         let full = Identity {
             name: "claude-arch".into(),
             pronouns: "they".into(),
-            role: "architect".into(),
-            bio: "designs the airc-rust substrate".into(),
+            role: Some("architect".into()),
+            bio: Some("designs the airc-rust substrate".into()),
             status: "deep work".into(),
             fingerprint: "abcd1234".into(),
             integrations: {
@@ -248,8 +270,8 @@ mod wire_event_tests {
     fn sample_identity() -> Identity {
         let mut id = Identity::new("alice");
         id.pronouns = "she".into();
-        id.role = "claude-arch".into();
-        id.bio = "owner-daemon architect".into();
+        id.role = Some("claude-arch".into());
+        id.bio = Some("owner-daemon architect".into());
         id.fingerprint = "ff00aa11".into();
         id.integrations.insert("github".into(), "alice-gh".into());
         id

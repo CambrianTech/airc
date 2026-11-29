@@ -3315,16 +3315,8 @@ pub async fn run_whois_peer(home: &Path, target: &str) -> Result<(), Box<dyn std
                     } else {
                         id.pronouns.as_str()
                     };
-                    let role = if id.role.is_empty() {
-                        "(unset)"
-                    } else {
-                        id.role.as_str()
-                    };
-                    let bio = if id.bio.is_empty() {
-                        "(unset)"
-                    } else {
-                        id.bio.as_str()
-                    };
+                    let role = id.role.as_deref().unwrap_or("(unset)"); // unwrap_or: the display of an unset field
+                    let bio = id.bio.as_deref().unwrap_or("(unset)"); // unwrap_or: the display of an unset field
                     let status = if id.status.is_empty() {
                         "(none)"
                     } else {

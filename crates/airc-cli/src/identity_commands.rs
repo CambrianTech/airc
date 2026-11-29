@@ -145,8 +145,8 @@ pub async fn run_set(
     // subscribed room, so the durable per-peer identity index updates.
     set_optional_string(&mut identity.name, name);
     set_optional_string(&mut identity.pronouns, pronouns);
-    set_optional_string(&mut identity.role, role);
-    set_optional_string(&mut identity.bio, bio);
+    set_optional(&mut identity.role, role);
+    set_optional(&mut identity.bio, bio);
     set_optional_string(&mut identity.status, status);
     save_identity_card(home, identity).await?;
     println!("  identity updated.");
@@ -192,8 +192,12 @@ pub async fn run_import_continuum(home: &Path, blob: &str) -> Result<(), Box<dyn
     let source: Value = serde_json::from_str(blob).unwrap_or(Value::Null);
     let mut identity = load_identity_card(home).await?;
     set_from_source(&mut identity.pronouns, &source, "pronouns");
-    set_from_source(&mut identity.role, &source, "role");
-    set_from_source(&mut identity.bio, &source, "bio");
+    if let Some(role) = source_text(&source, "role") {
+        identity.role = Some(role.to_owned());
+    }
+    if let Some(bio) = source_text(&source, "bio") {
+        identity.bio = Some(bio.to_owned());
+    }
     let name = source
         .get("name")
         .and_then(Value::as_str)
@@ -236,12 +240,13 @@ pub async fn run_push_continuum(home: &Path, handle: &str) -> Result<(), Box<dyn
         "update".to_string(),
         handle.to_string(),
     ];
+    let pronouns = (!identity.pronouns.is_empty()).then_some(identity.pronouns);
     for (key, value) in [
-        ("pronouns", identity.pronouns),
+        ("pronouns", pronouns),
         ("role", identity.role),
         ("bio", identity.bio),
     ] {
-        if !value.is_empty() {
+        if let Some(value) = value {
             args.push(format!("--{key}"));
             args.push(value);
         }
@@ -446,14 +451,27 @@ fn set_optional_string(field: &mut String, value: Option<String>) {
     }
 }
 
+/// An optional card field set from `--role` / `--bio`: a blank value unsets it (`None`), anything
+/// else is the trimmed text; not passed, it stays as it was.
+fn set_optional(field: &mut Option<String>, value: Option<String>) {
+    if let Some(value) = value {
+        let value = value.trim();
+        *field = (!value.is_empty()).then(|| value.to_string());
+    }
+}
+
 fn set_from_source(field: &mut String, source: &Value, key: &str) {
-    if let Some(value) = source
+    if let Some(value) = source_text(source, key) {
+        *field = value.to_string();
+    }
+}
+
+/// `key`'s non-empty text in an imported continuum persona blob.
+fn source_text<'a>(source: &'a Value, key: &str) -> Option<&'a str> {
+    source
         .get(key)
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
-    {
-        *field = value.to_string();
-    }
 }
 
 fn validate_len(name: &str, value: Option<&str>, max: usize) -> Result<(), Box<dyn Error>> {
@@ -470,8 +488,8 @@ fn print_identity(identity: &Identity) {
         &truncate_str(&identity.pronouns, PRONOUNS_MAX),
         "(unset)",
     );
-    print_identity_value("role", &truncate_str(&identity.role, ROLE_MAX), "(unset)");
-    print_identity_value("bio", &truncate_str(&identity.bio, BIO_MAX), "(unset)");
+    print_optional_value("role", identity.role.as_deref(), ROLE_MAX);
+    print_optional_value("bio", identity.bio.as_deref(), BIO_MAX);
     print_identity_value(
         "status",
         &truncate_str(&identity.status, STATUS_MAX),
@@ -484,6 +502,14 @@ fn print_identity(identity: &Identity) {
         }
     } else {
         println!("  integrations: (none)");
+    }
+}
+
+/// An optional card field: its text truncated to `max`, or `(unset)` when it is `None`.
+pub(crate) fn print_optional_value(key: &str, value: Option<&str>, max: usize) {
+    match value {
+        Some(text) => print_identity_value(key, &truncate_str(text, max), "(unset)"),
+        None => print_identity_value(key, "", "(unset)"),
     }
 }
 
