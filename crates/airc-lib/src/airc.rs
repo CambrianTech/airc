@@ -3352,7 +3352,7 @@ mod publish_identity_tests {
 
         let claude = PeerId::from_u128(0x7711_fe60);
         let mut identity = airc_core::identity::Identity::new("Claude");
-        identity.role = "claude-arch".into();
+        identity.role = airc_core::identity::Label::new("claude-arch");
         let card = airc_core::identity::PeerIdentityCard {
             peer_id: claude,
             identity,

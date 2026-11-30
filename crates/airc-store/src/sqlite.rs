@@ -373,8 +373,8 @@ impl SqliteEventStore {
             )?),
             name: Set(identity.identity.name),
             pronouns: Set(identity.identity.pronouns),
-            role: Set(identity.identity.role),
-            bio: Set(identity.identity.bio),
+            role: Set(stored_text(identity.identity.role)),
+            bio: Set(stored_text(identity.identity.bio)),
             status: Set(identity.identity.status),
             fingerprint: Set(identity.identity.fingerprint),
             integrations_json: Set(serde_json::to_value(identity.identity.integrations)?),
@@ -401,8 +401,8 @@ impl SqliteEventStore {
         let mut active: local_identity::ActiveModel = row.into();
         active.name = Set(identity.name);
         active.pronouns = Set(identity.pronouns);
-        active.role = Set(identity.role);
-        active.bio = Set(identity.bio);
+        active.role = Set(stored_text(identity.role));
+        active.bio = Set(stored_text(identity.bio));
         active.status = Set(identity.status);
         active.fingerprint = Set(identity.fingerprint);
         active.integrations_json = Set(serde_json::to_value(identity.integrations)?);
@@ -540,12 +540,26 @@ impl SqliteEventStore {
     }
 }
 
+/// An optional card field as the `local_identity` row stores it. Its columns are NOT NULL text
+/// (m20260522_000005), so there, and only there, an unset field is the empty string; the card a
+/// caller holds says `None` (card 67c65c8b).
+fn stored_text(field: Option<airc_core::identity::Label>) -> String {
+    field
+        .map(airc_core::identity::Label::into_string)
+        .unwrap_or_default() // unwrap_or: the empty column is this row's encoding of unset, this fn's one job
+}
+
+/// [`stored_text`] read back: an empty column is an unset field.
+fn read_text(column: &str) -> Option<airc_core::identity::Label> {
+    airc_core::identity::Label::new(column)
+}
+
 fn identity_from_row(row: &local_identity::Model) -> Identity {
     Identity {
         name: row.name.clone(),
         pronouns: row.pronouns.clone(),
-        role: row.role.clone(),
-        bio: row.bio.clone(),
+        role: read_text(&row.role),
+        bio: read_text(&row.bio),
         status: row.status.clone(),
         fingerprint: row.fingerprint.clone(),
         integrations: serde_json::from_value(row.integrations_json.clone()).unwrap_or_default(),

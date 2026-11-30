@@ -55,7 +55,7 @@ pub(crate) async fn assert_profile_update_selects_agent(store: &dyn crate::Event
     for index in 0..expected.len() {
         let mut updated = Identity::new(format!("{} display", expected[index].agent_name));
         updated.pronouns = "they".into();
-        updated.role = "substrate".into();
+        updated.role = airc_core::identity::Label::new("substrate");
         updated.status = "working".into();
         updated
             .integrations
