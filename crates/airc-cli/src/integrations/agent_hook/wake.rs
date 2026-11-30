@@ -27,9 +27,13 @@ pub(super) enum Wake {
 }
 
 impl Wake {
-    /// Read by trying the lock: one we can take is one no wake holds. Never left held.
-    pub(super) fn of(home: &Path, consumer: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        let file = open_lock(home, consumer)?;
+    /// Read by trying the session's lock: one we can take is one nothing holds, neither a wake process nor an attached
+    /// `airc join` (Joel, 2026-11-30: "Airc is supposed to just run as a plugin via Airc join"). Never left held.
+    pub(super) fn of(
+        home: &Path,
+        client: Option<&str>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let file = open_lock(home, session_key(client))?;
         match file.try_lock_exclusive() {
             Ok(()) => {
                 file.unlock()?;
@@ -56,6 +60,26 @@ impl Wake {
                 runtime.verb
             )),
         }
+    }
+}
+
+/// The session a wake serves: its client identity, never a hook verb. One session has one watcher, whether it is a wake
+/// process or an attached `airc join`, and every hook of that session reads the same lock.
+fn session_key(client: Option<&str>) -> &str {
+    match client {
+        Some(client) => client,
+        None => "default",
+    }
+}
+
+/// Hold `client`'s wake for as long as the returned lock lives: what an attached `airc join` does, since it delivers
+/// everything addressed to the session as it arrives. `None` when a wake process already holds it: that one watches.
+pub(crate) fn hold(home: &Path, client: &str) -> Result<Option<File>, Box<dyn std::error::Error>> {
+    let file = open_lock(home, client)?;
+    match file.try_lock_exclusive() {
+        Ok(()) => Ok(Some(file)),
+        Err(error) if error.kind() == fs2::lock_contended_error().kind() => Ok(None),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -129,7 +153,7 @@ pub async fn run_wake(
     // subscription, after a stop hook looked, still wakes the session.
     let airc = crate::commands::attached_airc(home).await?;
     let mut addressed = airc.addressed_feed(client.as_deref()).await?;
-    let lock = open_lock(home, &consumer)?;
+    let lock = open_lock(home, session_key(client.as_deref()))?;
     let end = match lock.try_lock_exclusive() {
         Err(error) if error.kind() == fs2::lock_contended_error().kind() => WakeEnd::AlreadyArmed,
         Err(error) => return Err(error.into()),
@@ -194,7 +218,7 @@ pub async fn run_stop(
     } else if input.stop_hook_active {
         None
     } else {
-        Wake::of(home, &consumer)?.line(runtime, client.as_deref())
+        Wake::of(home, client.as_deref())?.line(runtime, client.as_deref())
     };
     turn.acknowledge(0, false).await?;
     if let Some(reason) = reason {
@@ -207,22 +231,34 @@ pub async fn run_stop(
 mod tests {
     use super::*;
 
-    // what this catches: a consumer reported as armed when nothing holds its wake (the agent
-    // would idle deaf), or as unarmed while a wake waits (it would be told to arm a second).
+    // what this catches: a session reported as watched when nothing holds its wake (the agent would idle deaf), or as
+    // unwatched while a wake process or an attached `airc join` holds it (it would be told to arm a second, as every Claude
+    // turn was on 2026-11-30 with join attached: card c81d1019). Each session has its own wake.
     #[test]
-    fn a_wake_is_armed_exactly_while_its_lock_is_held() {
+    fn a_session_is_watched_exactly_while_a_wake_or_its_join_holds_it() {
         let home = tempfile::tempdir().unwrap();
-        let consumer = "claude-hook:claude:session-1";
-        assert_eq!(Wake::of(home.path(), consumer).unwrap(), Wake::NotArmed);
-        let held = open_lock(home.path(), consumer).unwrap();
-        held.try_lock_exclusive().unwrap();
-        assert_eq!(Wake::of(home.path(), consumer).unwrap(), Wake::Armed);
+        let (one, two) = ("claude:session-1", "claude:session-2");
+        assert_eq!(Wake::of(home.path(), Some(one)).unwrap(), Wake::NotArmed);
+        let join = hold(home.path(), one).unwrap().expect("nothing held it");
         assert_eq!(
-            Wake::of(home.path(), "claude-hook:claude:session-2").unwrap(),
-            Wake::NotArmed,
-            "each consumer has its own wake"
+            Wake::of(home.path(), Some(one)).unwrap(),
+            Wake::Armed,
+            "an attached join watches its session"
         );
-        held.unlock().unwrap();
-        assert_eq!(Wake::of(home.path(), consumer).unwrap(), Wake::NotArmed);
+        assert!(
+            hold(home.path(), one).unwrap().is_none(),
+            "a second watcher of one session holds nothing"
+        );
+        assert_eq!(
+            Wake::of(home.path(), Some(two)).unwrap(),
+            Wake::NotArmed,
+            "each session has its own wake"
+        );
+        drop(join);
+        assert_eq!(
+            Wake::of(home.path(), Some(one)).unwrap(),
+            Wake::NotArmed,
+            "a detached join watches nothing"
+        );
     }
 }

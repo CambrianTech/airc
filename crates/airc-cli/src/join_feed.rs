@@ -28,6 +28,13 @@ pub async fn run(
     // Native Monitor keeps its supported subscription; notifications wake bounded
     // durable scans rather than directly advancing over unseen live predecessors.
     let mut stream = airc.subscribe_agent_feed().await?;
+    // An attached join is the session's watcher: it holds the session's wake for as long as it runs, so its hooks never
+    // ask for a second process (Joel, 2026-11-30: "Airc is supposed to just run as a plugin via Airc join"). Held from
+    // after the subscription, so a hook that reads the session as watched can trust it hears.
+    let _watching = match runtime_client.as_deref() {
+        Some(client) => crate::integrations::agent_hook::wake::hold(home, client)?,
+        None => None,
+    };
     // An event that says it was sent before this moment arrived late (a peer's
     // backlog reaching this node now): it prints with its original time, so old
     // chat never reads as new (card ba22c72c, 10-day-old messages on 2026-10-26).

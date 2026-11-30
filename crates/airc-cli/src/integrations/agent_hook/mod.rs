@@ -13,7 +13,7 @@ mod render;
 pub mod settings;
 #[cfg(test)]
 mod tests;
-mod wake;
+pub(crate) mod wake;
 
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -174,9 +174,8 @@ pub async fn run_hook(
     .await?;
     // At a prompt, a runtime that needs a wake is told when it has none (the stop gate asks too).
     let unarmed = match (runtime.wakes, event) {
-        (true, HookEvent::UserPromptSubmit) => {
-            wake::Wake::of(home, &consumer)?.line(runtime, runtime_client.as_deref())
-        }
+        (true, HookEvent::UserPromptSubmit) => wake::Wake::of(home, runtime_client.as_deref())?
+            .line(runtime, runtime_client.as_deref()),
         _ => None,
     };
     let context = match (context, unarmed) {
