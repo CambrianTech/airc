@@ -65,6 +65,8 @@ mod lane_commands;
 mod lease;
 mod legacy_envelope;
 mod legacy_identity;
+mod machine_lease_cli;
+mod machine_lease_commands;
 mod merger;
 mod monitor;
 mod network_commands;
@@ -240,6 +242,10 @@ fn exit_code(result: Result<(), Box<dyn std::error::Error>>) -> ExitCode {
                 return ExitCode::from(code);
             }
             if let Some(code) = gh_commands::command_exit_code(error.as_ref()) {
+                return ExitCode::from(code);
+            }
+            if let Some(code) = machine_lease_commands::command_exit_code(error.as_ref()) {
+                eprintln!("airc: {error}");
                 return ExitCode::from(code);
             }
             #[cfg(windows)]
@@ -745,6 +751,8 @@ async fn dispatch(parsed: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Doctor { fix, health } => doctor::run_doctor(&home, fix, health).await,
 
         Command::StoreCompact { path } => store_commands::compact(&path).await,
+
+        Command::Lease(args) => machine_lease_commands::run(&home, args).await,
 
         Command::Gh(args) => match args.action {
             GhAction::Run { gh_args } => gh_commands::run_gh(gh_args),

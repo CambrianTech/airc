@@ -59,6 +59,7 @@ pub mod join_context;
 mod lan;
 pub mod lane_coordination;
 pub mod lifecycle;
+pub mod machine_lease;
 pub mod mesh_identity;
 mod messaging;
 pub mod nat_ice;

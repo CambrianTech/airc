@@ -575,6 +575,9 @@ pub enum Command {
     /// Shared GitHub request governor.
     Gh(GhArgs),
 
+    /// Machine leases: one exclusive resource on this machine, held by one live process.
+    Lease(crate::machine_lease_cli::LeaseArgs),
+
     /// TCP pairing handshake during Rust cutover.
     Handshake(HandshakeArgs),
 

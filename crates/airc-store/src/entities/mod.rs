@@ -43,6 +43,7 @@ pub mod bus_event_header;
 pub mod event;
 pub mod event_header;
 pub mod local_identity;
+pub mod machine_lease;
 pub mod mesh_identity;
 pub mod peer_rotation_audit;
 pub mod peer_trust;

@@ -128,39 +128,15 @@ pub fn forget(project_root_or_home: &Path) {
     }
 }
 
-/// `kill(pid, 0)` — POSIX standard process-existence check. No signal
-/// is delivered; the kernel only validates that the target exists and
-/// the caller has permission to signal it. Returns 0 if alive,
-/// otherwise sets errno (ESRCH for dead, EPERM for live-but-unowned).
-/// We treat EPERM as "alive" because for our purposes a daemon owned
-/// by another OS user is still "running"; the per-UID discovery dir
-/// keeps such daemons out of our view in the first place. errno is
-/// read via `std::io::Error::last_os_error().raw_os_error()` for
-/// cross-platform compatibility (Linux/macOS differ on the errno
-/// accessor symbol).
-///
-/// On Windows discovery is disabled at `discovery_dir()`, so this
-/// function is never called; we stub it to keep the module type-
-/// checked across all targets.
-#[cfg(unix)]
+/// Whether a process with `pid` may be running, read by the one owner of process liveness
+/// (`airc_core::process_incarnation`): only the OS saying the pid is gone drops a daemon's file; a
+/// read that could not tell keeps it. A daemon another OS user owns is out of view by construction:
+/// the discovery dir is per user.
 fn pid_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    // SAFETY: kill(pid, 0) has no side effects beyond errno, and the
-    // signal value 0 is the documented existence-check idiom.
-    let res = unsafe { libc::kill(pid as libc::pid_t, 0) };
-    if res == 0 {
-        return true;
-    }
-    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
-#[cfg(not(unix))]
-fn pid_alive(_pid: u32) -> bool {
-    // No discovery → no callers; conservatively report not-alive so
-    // any leaked entries get pruned on read.
-    false
+    !matches!(
+        airc_core::process_incarnation::Incarnation::observe(pid),
+        airc_core::process_incarnation::Observed::Gone
+    )
 }
 
 /// Read every `.json` file in the discovery dir, drop the ones whose

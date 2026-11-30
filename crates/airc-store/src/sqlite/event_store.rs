@@ -602,4 +602,40 @@ impl EventStore for SqliteEventStore {
     async fn release_refresh_lock(&self, mesh_identity: &str) -> Result<(), StoreError> {
         SqliteEventStore::release_refresh_lock(self, mesh_identity).await
     }
+
+    async fn try_acquire_lease(
+        &self,
+        lease: crate::StoredLease,
+    ) -> Result<crate::LeaseAcquire, StoreError> {
+        SqliteEventStore::try_acquire_lease(self, lease).await
+    }
+
+    async fn take_over_lease(
+        &self,
+        held: &crate::StoredLease,
+        lease: crate::StoredLease,
+    ) -> Result<bool, StoreError> {
+        SqliteEventStore::take_over_lease(self, held, lease).await
+    }
+
+    async fn renew_lease(
+        &self,
+        resource: &str,
+        request_id: uuid::Uuid,
+        now_ms: u64,
+    ) -> Result<bool, StoreError> {
+        SqliteEventStore::renew_lease(self, resource, request_id, now_ms).await
+    }
+
+    async fn release_lease(
+        &self,
+        resource: &str,
+        request_id: uuid::Uuid,
+    ) -> Result<bool, StoreError> {
+        SqliteEventStore::release_lease(self, resource, request_id).await
+    }
+
+    async fn machine_leases(&self, limit: u64) -> Result<Vec<crate::StoredLease>, StoreError> {
+        SqliteEventStore::machine_leases(self, limit).await
+    }
 }
