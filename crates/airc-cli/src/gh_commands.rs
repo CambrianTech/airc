@@ -9,9 +9,33 @@ use serde_json::{json, Value};
 
 use crate::gh_state::{
     append_audit, audit_path, backoff_path, backoff_until, budget_path, budget_snapshot,
-    command_class, cwd, guarded_command, now_seconds, recent_events, record_backoff,
-    reserve_guarded_request, safe_args, split_include_output, wait_seconds,
+    command_class, cwd, now_seconds, recent_events, record_backoff, reserve_guarded_request,
+    safe_args, split_include_output, wait_seconds,
 };
+
+/// The exit status of a call the governor held back: EX_TEMPFAIL (sysexits 75), "try again later",
+/// so a caller (continuum's code/github) reads a typed Throttled and waits for the budget instead of
+/// treating it as a failure (card 73e67eb6).
+const THROTTLED_EXIT: u8 = 75;
+
+/// A gh call the governor held back for the account's budget.
+#[derive(Debug)]
+pub struct Throttled {
+    reason: String,
+}
+
+impl std::fmt::Display for Throttled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "gh request held back by the governor: {}", self.reason)
+    }
+}
+
+impl Error for Throttled {}
+
+/// The exit status a gh-command error carries: 75 for a call held back.
+pub fn command_exit_code(error: &(dyn Error + 'static)) -> Option<u8> {
+    error.is::<Throttled>().then_some(THROTTLED_EXIT)
+}
 
 pub fn run_gh(gh_args: Vec<String>) -> Result<(), Box<dyn Error>> {
     let gh_args = strip_separator(gh_args);
@@ -84,7 +108,7 @@ fn run_gh_with_input(gh_args: Vec<String>, input: Option<String>) -> Result<(), 
 
     let now = now_seconds();
     let (allowed, reason) = if env::var("AIRC_GH_GUARD_DISABLE").ok().as_deref() == Some("1")
-        || !guarded_command(&gh_args)
+        || !airc_lib::gh::governor::is_quota_relevant(&gh_args)
     {
         (true, "unguarded".to_string())
     } else {
@@ -112,11 +136,11 @@ fn run_gh_with_input(gh_args: Vec<String>, input: Option<String>) -> Result<(), 
                 .collect::<Vec<_>>()
                 .join(" ")
         );
-        event["rc"] = json!(75);
+        event["rc"] = json!(THROTTLED_EXIT);
         event["outcome"] = json!("blocked");
         append_audit(&event);
         eprint!("{msg}");
-        return Err("gh request blocked by governor".into());
+        return Err(Throttled { reason }.into());
     }
 
     let output = if let Some(input) = input {
@@ -310,6 +334,19 @@ fn strip_separator(mut args: Vec<String>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // what this catches (card 73e67eb6): a held call exiting with a generic failure, so a caller
+    // (continuum's code/github) cannot tell "wait for the budget" from "the command failed".
+    #[test]
+    fn a_held_call_exits_75_and_nothing_else_does() {
+        let held: Box<dyn Error> = Throttled {
+            reason: "shared gh backoff active for 30s".into(),
+        }
+        .into();
+        assert_eq!(command_exit_code(held.as_ref()), Some(75));
+        let failed: Box<dyn Error> = "gh exited with status 1".into();
+        assert_eq!(command_exit_code(failed.as_ref()), None);
+    }
 
     #[test]
     fn patch_gist_file_input_targets_exact_filename() {

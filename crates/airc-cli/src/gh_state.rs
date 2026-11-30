@@ -99,17 +99,6 @@ fn write_backoff(until: f64) -> std::io::Result<()> {
     fs::rename(tmp, path)
 }
 
-pub(crate) fn guarded_command(args: &[String]) -> bool {
-    matches!(args.first().map(String::as_str), Some("api" | "gist"))
-        || matches!(
-            (
-                args.first().map(String::as_str),
-                args.get(1).map(String::as_str)
-            ),
-            (Some("auth"), Some("status"))
-        )
-}
-
 pub(crate) fn command_class(args: &[String]) -> String {
     match args {
         [] => "unknown".to_string(),
@@ -118,8 +107,9 @@ pub(crate) fn command_class(args: &[String]) -> String {
             .find(|part| !part.starts_with('-'))
             .map(|part| format!("api:{}", part.split('?').next().unwrap_or(part)))
             .unwrap_or_else(|| "api".to_string()),
-        [first, second, ..] if first == "gist" => format!("gist:{second}"),
-        [first, second, ..] if first == "auth" => format!("auth:{second}"),
+        // every other command's class is its subcommand too (`pr:checks`, `run:view`), so the
+        // audit says which calls spend the budget (card 73e67eb6)
+        [first, second, ..] if !second.starts_with('-') => format!("{first}:{second}"),
         [first, ..] => first.clone(),
     }
 }
@@ -261,6 +251,17 @@ mod tests {
             command_class(&["auth".into(), "status".into()]),
             "auth:status"
         );
+        // what this catches (card 73e67eb6): the audit naming a pr/run call only by its command,
+        // so which subcommand spent the budget could not be read
+        assert_eq!(
+            command_class(&["pr".into(), "checks".into(), "6322".into()]),
+            "pr:checks"
+        );
+        assert_eq!(
+            command_class(&["run".into(), "view".into(), "1".into()]),
+            "run:view"
+        );
+        assert_eq!(command_class(&["--version".into()]), "--version");
     }
 
     #[test]

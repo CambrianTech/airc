@@ -239,6 +239,9 @@ fn exit_code(result: Result<(), Box<dyn std::error::Error>>) -> ExitCode {
             if let Some(code) = identity_commands::command_exit_code(error.as_ref()) {
                 return ExitCode::from(code);
             }
+            if let Some(code) = gh_commands::command_exit_code(error.as_ref()) {
+                return ExitCode::from(code);
+            }
             #[cfg(windows)]
             if let Some(code) = update_session::exit_code(error.as_ref()) {
                 return ExitCode::from(code);
