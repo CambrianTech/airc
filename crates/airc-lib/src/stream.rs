@@ -384,8 +384,9 @@ mod tests {
         assert!(!filter.matches(&event(other, TranscriptKind::Message)));
     }
 
-    // what this catches: a filter that says it selects what is addressed to me letting through a broadcast or a
-    // direct address to another peer (the hooks' "addressed to you" would then wake an agent for anyone's mail).
+    // what this catches: the "addressed to you" selection (what wakes an agent) taking a broadcast or a line
+    // addressed to another peer as addressed to me. It selects a wake, never what anyone sees: a room is a chat and
+    // every member reads every line in it, whoever it is addressed to (Addressed::Anyone).
     #[test]
     fn addressed_to_me_selects_only_direct_addresses_to_me() {
         let room = RoomId::from_u128(0x20);
