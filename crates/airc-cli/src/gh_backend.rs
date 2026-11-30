@@ -1,14 +1,13 @@
 //! Which GitHub client the CLI's production paths (the merger tick, `work merge`) run on, always
 //! governed (card 73e67eb6). The REST client lives in airc-lib
 //! ([`airc_lib::gh::reqwest_client`]); the gh-CLI subprocess client is
-//! [`crate::gh_client::ShellGhClient`]. Whichever is chosen, every call reserves its slot in the
-//! account's shared budget first: the merger once polled GitHub through an ungoverned client and
+//! [`crate::gh_client::ShellGhClient`]. Both reserve every request they send (each page, each
+//! retry, each spawn) in the account's shared budget first: the merger once polled GitHub through an ungoverned client and
 //! spent the account's limit for every peer.
 
 use airc_lib::gh::client::{GhClient, GhError};
-use airc_lib::gh::governed::Governed;
-use airc_lib::gh::governor::{GhBudget, GhClass};
-use airc_lib::gh::reqwest_client::governed_production_client;
+use airc_lib::gh::governor::GhClass;
+use airc_lib::gh::reqwest_client::ReqwestGhClient;
 
 /// Which `GhClient` implementation the production paths use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,19 +41,14 @@ pub fn parse_backend(value: Option<&str>) -> Result<GhBackend, ProductionClientE
 /// cannot be built is an error the caller reports; it never falls back to the other backend.
 pub fn production_gh_client(class: GhClass) -> Result<Box<dyn GhClient>, ProductionClientError> {
     match parse_backend(std::env::var("AIRC_GH_BACKEND").ok().as_deref())? {
-        GhBackend::Shell => Ok(Box::new(Governed::new(
-            crate::gh_client::ShellGhClient::new(),
-            GhBudget::account_default(),
-            class,
-        ))),
-        GhBackend::Reqwest => Ok(Box::new(governed_production_client(class)?)),
+        GhBackend::Shell => Ok(Box::new(crate::gh_client::ShellGhClient::new(class))),
+        GhBackend::Reqwest => Ok(Box::new(ReqwestGhClient::new(class)?)),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use airc_lib::gh::reqwest_client::ReqwestGhClient;
     use airc_lib::gh::scripted_github::{join_server, scripted_server};
 
     // What this catches (045083e8): the production REST path must carry

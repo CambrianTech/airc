@@ -20,6 +20,10 @@
 //! remain a single source of truth in airc-lib; the CLI just
 //! pulls them in for its own consumers.
 
+use std::path::Path;
+
+use airc_lib::gh::governor::GhClass;
+use airc_lib::gh::meter::GhMeter;
 use async_trait::async_trait;
 use tokio::process::Command;
 
@@ -33,92 +37,107 @@ pub use airc_lib::gh::client::{
 // via the airc_lib path there to avoid a "unused re-export" lint in non-test
 // builds. The shell impl above uses the same path directly.
 
-/// Default [`GhClient`] backed by spawning `gh` as a subprocess.
-///
-/// Holding a struct rather than free functions is deliberate: it
-/// gives a place to add session-scoped state (a cached `gh auth
-/// status`, a rate-limit backoff cursor, a shared tokio runtime).
-/// Empty today; adding fields here doesn't break callers because
-/// `ShellGhClient::default()` is the only ctor.
-#[derive(Debug, Default, Clone)]
+/// Default [`GhClient`] backed by spawning `gh` as a subprocess. Every spawn is reserved in the
+/// account budget by its [`GhMeter`] first (one rollup page, one spawn, one slot), and a failed
+/// spawn's output is given back to that budget (card 73e67eb6).
+#[derive(Debug, Clone)]
 pub struct ShellGhClient {
-    // Reserved for session state.
+    meter: GhMeter,
 }
 
 impl ShellGhClient {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(class: GhClass) -> Self {
+        Self {
+            meter: GhMeter::account(class),
+        }
+    }
+
+    /// Run `gh` with `args` (in `cwd` when given) after reserving the request; its stdout on
+    /// success, the classified failure otherwise.
+    async fn run(&self, cwd: Option<&Path>, args: &[&str]) -> Result<Vec<u8>, GhError> {
+        self.meter
+            .reserve(args.iter().map(|arg| arg.to_string()).collect())
+            .await?;
+        let mut command = Command::from(airc_core::process::background(
+            airc_core::gh_executable::resolve(),
+        ));
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
+        }
+        let output = command.args(args).output().await.map_err(map_spawn_error)?;
+        if !output.status.success() {
+            self.meter.note(&format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stderr),
+                String::from_utf8_lossy(&output.stdout)
+            ));
+            return Err(classify_gh_failure(&output));
+        }
+        Ok(output.stdout)
     }
 }
 
 #[async_trait]
 impl GhClient for ShellGhClient {
     async fn pr_view(&self, args: PrViewArgs) -> Result<PrView, GhError> {
-        let mut cmd = Command::from(airc_core::process::background(
-            airc_core::gh_executable::resolve(),
-        ));
-        if let Some(ref cwd) = args.cwd {
-            cmd.current_dir(cwd);
-        }
-        let output = cmd
-            .args([
-                "pr",
-                "view",
-                &args.number.to_string(),
-                "--repo",
-                args.repo.as_str(),
-                "--json",
-                "state,mergeable,statusCheckRollup,mergedAt,baseRefName,baseRefOid,headRefOid",
-            ])
-            .output()
-            .await
-            .map_err(map_spawn_error)?;
-        if !output.status.success() {
-            return Err(classify_gh_failure(&output));
-        }
-        parse_pr_view(&output.stdout)
+        let number = args.number.to_string();
+        let stdout = self
+            .run(
+                args.cwd.as_deref(),
+                &[
+                    "pr",
+                    "view",
+                    &number,
+                    "--repo",
+                    &args.repo,
+                    "--json",
+                    "state,mergeable,statusCheckRollup,mergedAt,baseRefName,baseRefOid,headRefOid",
+                ],
+            )
+            .await?;
+        parse_pr_view(&stdout)
     }
 
     async fn pr_create(&self, args: PrCreateArgs) -> Result<PrCreated, GhError> {
-        let stdout = run_gh(&[
-            "pr",
-            "create",
-            "--repo",
-            &args.repo,
-            "--head",
-            &args.head,
-            "--base",
-            &args.base,
-            "--title",
-            args.title.trim(),
-            "--body",
-            args.body.trim(),
-        ])
-        .await?;
+        let stdout = self
+            .run(
+                None,
+                &[
+                    "pr",
+                    "create",
+                    "--repo",
+                    &args.repo,
+                    "--head",
+                    &args.head,
+                    "--base",
+                    &args.base,
+                    "--title",
+                    args.title.trim(),
+                    "--body",
+                    args.body.trim(),
+                ],
+            )
+            .await?;
         parse_pr_url(&utf8(stdout)?)
     }
 
     async fn pr_merge(&self, args: PrMergeArgs) -> Result<MergeReceipt, GhError> {
-        let output = Command::from(airc_core::process::background(
-            airc_core::gh_executable::resolve(),
-        ))
-        .args([
-            "pr",
-            "merge",
-            &args.number.to_string(),
-            "--repo",
-            args.repo.as_str(),
-            "--squash",
-            "--delete-branch",
-            "--match-head-commit",
-            args.head.as_str(),
-        ])
-        .output()
-        .await
-        .map_err(map_spawn_error)?;
-        if !output.status.success() {
-            return Err(classify_gh_failure(&output));
-        }
+        let number = args.number.to_string();
+        self.run(
+            None,
+            &[
+                "pr",
+                "merge",
+                &number,
+                "--repo",
+                &args.repo,
+                "--squash",
+                "--delete-branch",
+                "--match-head-commit",
+                args.head.as_str(),
+            ],
+        )
+        .await?;
         Ok(MergeReceipt {
             number: args.number,
             repo: args.repo,
@@ -128,16 +147,8 @@ impl GhClient for ShellGhClient {
     async fn pr_edit_base(&self, args: PrEditBaseArgs) -> Result<(), GhError> {
         let path = format!("repos/{}/pulls/{}", args.repo, args.number);
         let base_field = format!("base={}", args.base);
-        let output = Command::from(airc_core::process::background(
-            airc_core::gh_executable::resolve(),
-        ))
-        .args(["api", "-X", "PATCH", &path, "-f", &base_field])
-        .output()
-        .await
-        .map_err(map_spawn_error)?;
-        if !output.status.success() {
-            return Err(classify_gh_failure(&output));
-        }
+        self.run(None, &["api", "-X", "PATCH", &path, "-f", &base_field])
+            .await?;
         Ok(())
     }
 
@@ -156,17 +167,8 @@ impl GhClient for ShellGhClient {
                 "repos/{}/commits/{}/check-runs?per_page={CHECK_RUN_PAGE_SIZE}&page={page}",
                 args.repo, args.branch
             );
-            let output = Command::from(airc_core::process::background(
-                airc_core::gh_executable::resolve(),
-            ))
-            .args(["api", &path])
-            .output()
-            .await
-            .map_err(map_spawn_error)?;
-            if !output.status.success() {
-                return Err(classify_gh_failure(&output));
-            }
-            let decoded: CheckRunsPage = serde_json::from_slice(&output.stdout)?;
+            let decoded: CheckRunsPage =
+                serde_json::from_slice(&self.run(None, &["api", &path]).await?)?;
             if rollup.push_page(decoded)? {
                 return rollup.into_checks();
             }
@@ -181,30 +183,40 @@ impl GhClient for ShellGhClient {
     /// closer would read as "no envelope, skip this card").
     async fn issue_view(&self, args: IssueViewArgs) -> Result<IssueView, GhError> {
         let number = args.number.to_string();
-        let stdout = run_gh(&[
-            "issue",
-            "view",
-            &number,
-            "--repo",
-            &args.repo,
-            "--json",
-            "number,title,body,state",
-        ])
-        .await?;
+        let stdout = self
+            .run(
+                None,
+                &[
+                    "issue",
+                    "view",
+                    &number,
+                    "--repo",
+                    &args.repo,
+                    "--json",
+                    "number,title,body,state",
+                ],
+            )
+            .await?;
         parse_issue_view(&stdout)
     }
 
     async fn pr_diff(&self, args: PrDiffArgs) -> Result<String, GhError> {
         let number = args.number.to_string();
-        utf8(run_gh(&["pr", "diff", &number, "--repo", &args.repo]).await?)
+        utf8(
+            self.run(None, &["pr", "diff", &number, "--repo", &args.repo])
+                .await?,
+        )
     }
 
     async fn pr_comment(&self, args: PrCommentArgs) -> Result<PrCommented, GhError> {
         let number = args.number.to_string();
         let stdout = utf8(
-            run_gh(&[
-                "pr", "comment", &number, "--repo", &args.repo, "--body", &args.body,
-            ])
+            self.run(
+                None,
+                &[
+                    "pr", "comment", &number, "--repo", &args.repo, "--body", &args.body,
+                ],
+            )
             .await?,
         )?;
         let url = stdout
@@ -218,17 +230,21 @@ impl GhClient for ShellGhClient {
     }
 
     async fn issue_create(&self, args: IssueCreateArgs) -> Result<IssueCreated, GhError> {
-        let stdout = run_gh(&[
-            "issue",
-            "create",
-            "--repo",
-            &args.repo,
-            "--title",
-            &args.title,
-            "--body",
-            &args.body,
-        ])
-        .await?;
+        let stdout = self
+            .run(
+                None,
+                &[
+                    "issue",
+                    "create",
+                    "--repo",
+                    &args.repo,
+                    "--title",
+                    &args.title,
+                    "--body",
+                    &args.body,
+                ],
+            )
+            .await?;
         // gh prints the new issue's URL, whose last segment is its number: the same shape as a PR's.
         let created = parse_pr_url(&utf8(stdout)?)?;
         Ok(IssueCreated {
@@ -238,21 +254,25 @@ impl GhClient for ShellGhClient {
     }
 
     async fn pr_for_branch(&self, args: PrForBranchArgs) -> Result<Option<PrSummary>, GhError> {
-        let stdout = run_gh(&[
-            "pr",
-            "list",
-            "--repo",
-            &args.repo,
-            "--head",
-            &args.head,
-            "--state",
-            "open",
-            "--json",
-            "number,url,headRefOid,baseRefName",
-            "--limit",
-            "1",
-        ])
-        .await?;
+        let stdout = self
+            .run(
+                None,
+                &[
+                    "pr",
+                    "list",
+                    "--repo",
+                    &args.repo,
+                    "--head",
+                    &args.head,
+                    "--state",
+                    "open",
+                    "--json",
+                    "number,url,headRefOid,baseRefName",
+                    "--limit",
+                    "1",
+                ],
+            )
+            .await?;
         let open: Vec<ListedPull> = serde_json::from_slice(&stdout)?;
         Ok(open.into_iter().next().map(|pull| PrSummary {
             number: pull.number,
@@ -271,21 +291,6 @@ struct ListedPull {
     url: String,
     head_ref_oid: String,
     base_ref_name: String,
-}
-
-/// Run `gh` with `args`; its stdout on success, the classified failure otherwise.
-async fn run_gh(args: &[&str]) -> Result<Vec<u8>, GhError> {
-    let output = Command::from(airc_core::process::background(
-        airc_core::gh_executable::resolve(),
-    ))
-    .args(args)
-    .output()
-    .await
-    .map_err(map_spawn_error)?;
-    if !output.status.success() {
-        return Err(classify_gh_failure(&output));
-    }
-    Ok(output.stdout)
 }
 
 fn utf8(stdout: Vec<u8>) -> Result<String, GhError> {
@@ -447,7 +452,7 @@ mod tests {
             );
             return;
         };
-        let client = ShellGhClient::new();
+        let client = ShellGhClient::new(GhClass::Interactive);
         let args = BranchCheckRollupArgs {
             repo: repo.clone(),
             branch: branch.clone(),
@@ -518,8 +523,8 @@ mod tests {
             );
             return;
         };
-        let shell = ShellGhClient::new();
-        let reqw = airc_lib::gh::reqwest_client::ReqwestGhClient::new()
+        let shell = ShellGhClient::new(GhClass::Interactive);
+        let reqw = airc_lib::gh::reqwest_client::ReqwestGhClient::new(GhClass::Interactive)
             .expect("reqwest client builds — rustls-tls feature is enabled in Cargo.toml");
         let args = BranchCheckRollupArgs {
             repo: repo.clone(),

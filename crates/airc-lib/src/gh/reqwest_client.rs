@@ -1,10 +1,11 @@
 //! Card 00e3aa39 Sub-2 — `ReqwestGhClient`: direct GitHub REST via reqwest.
 //!
 //! The library's HTTP client (card 73e67eb6 moved it here from airc-cli, so a library user, such
-//! as continuum's code/github, gets the same client the merger uses). Production builds it governed
-//! ([`governed_production_client`]); every response's rate-limit headers are given to the
-//! account's [`GhBudget`], so the budget follows GitHub's own count. The gh-CLI subprocess client
-//! stays the airc CLI's backend choice.
+//! as continuum's code/github, gets the same client the merger uses). Every request it sends,
+//! each page and each 401 retry included, is reserved in the account's budget by its
+//! [`GhMeter`] just before it leaves, and every response's rate-limit headers go back to that
+//! budget, so the budget follows GitHub's own count. The gh-CLI subprocess client stays the airc
+//! CLI's backend choice.
 
 use async_trait::async_trait;
 
@@ -14,19 +15,9 @@ use super::client::{
     PrCommented, PrCreateArgs, PrCreated, PrDiffArgs, PrEditBaseArgs, PrForBranchArgs, PrMergeArgs,
     PrSummary, PrView, PrViewArgs,
 };
-use super::governed::Governed;
-use super::governor::{GhBudget, GhClass};
+use super::governor::GhClass;
+use super::meter::GhMeter;
 use tokio::process::Command;
-
-/// The client production paths use: a [`ReqwestGhClient`] governed by the account's shared budget
-/// as `class`, so no production GitHub call can skip it (card 73e67eb6).
-pub fn governed_production_client(class: GhClass) -> Result<Governed<ReqwestGhClient>, GhError> {
-    Ok(Governed::new(
-        ReqwestGhClient::new()?,
-        GhBudget::account_default(),
-        class,
-    ))
-}
 
 /// The rate-limit headers of one GitHub response as `name: value` lines, the text
 /// [`GhBudget::note_rate_limit`] reads.
@@ -81,8 +72,8 @@ pub struct ReqwestGhClient {
     /// it at a local listener so the wire shape (auth header, accept,
     /// api-version) is pinned without touching live GitHub.
     api_base: String,
-    /// The account budget every response's rate-limit headers are given to.
-    budget: GhBudget,
+    /// Reserves each request in the account budget and hears each response's rate-limit headers.
+    meter: GhMeter,
     #[cfg(any(test, feature = "mock"))]
     test_resolver: Option<TokenResolver>,
 }
@@ -109,7 +100,11 @@ impl ReqwestGhClient {
     /// resolution is deferred to the first call (`ensure_token`) so
     /// construction is cheap and infallible — operators who never call
     /// methods don't pay an auth-spawn cost.
-    pub fn new() -> Result<Self, GhError> {
+    pub fn new(class: GhClass) -> Result<Self, GhError> {
+        Self::metered(GhMeter::account(class))
+    }
+
+    fn metered(meter: GhMeter) -> Result<Self, GhError> {
         let http = reqwest::Client::builder()
             .user_agent("airc-merger/1.0 (+https://github.com/CambrianTech/airc)")
             // Connection + per-call timeouts catch a hung GitHub endpoint
@@ -123,7 +118,7 @@ impl ReqwestGhClient {
             http,
             token: std::sync::Arc::new(std::sync::RwLock::new(None)),
             api_base: "https://api.github.com".to_string(),
-            budget: GhBudget::account_default(),
+            meter,
             #[cfg(any(test, feature = "mock"))]
             test_resolver: None,
         })
@@ -134,19 +129,28 @@ impl ReqwestGhClient {
     /// without env mutation (racy under parallel tests) or live GitHub.
     #[cfg(any(test, feature = "mock"))]
     pub fn for_test(api_base: String, token: String) -> Result<Self, GhError> {
-        let client = Self::new()?;
-        client.store_token(token);
         // its own budget dir, so a test never writes the account's shared one
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let budget = GhBudget::at(
-            std::env::temp_dir().join(format!("airc-gh-test-{}-{n}", std::process::id())),
-        );
-        Ok(Self {
+        let dir = std::env::temp_dir().join(format!("airc-gh-test-{}-{n}", std::process::id()));
+        Self::for_test_metered(
             api_base,
-            budget,
-            ..client
-        })
+            token,
+            GhMeter::new(super::governor::GhBudget::at(dir), GhClass::Interactive),
+        )
+    }
+
+    /// Test seam: [`Self::for_test`] reserving in `meter`, so a test can arm its backoff or read
+    /// its count.
+    #[cfg(any(test, feature = "mock"))]
+    pub fn for_test_metered(
+        api_base: String,
+        token: String,
+        meter: GhMeter,
+    ) -> Result<Self, GhError> {
+        let client = Self::metered(meter)?;
+        client.store_token(token);
+        Ok(Self { api_base, ..client })
     }
 
     /// Test seam for the 401-refresh path: like [`Self::for_test`] but
@@ -301,6 +305,32 @@ impl ReqwestGhClient {
         self.send_authed_as(method, url, NO_BODY, accept).await
     }
 
+    /// One physical request: reserved in the account budget immediately before it leaves (a
+    /// response that spent the limit holds the next request, even within one verb), and its
+    /// rate-limit headers given back to the budget.
+    async fn send_once<B>(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+        token: &str,
+        body: Option<&B>,
+        accept: &str,
+    ) -> Result<reqwest::Response, GhError>
+    where
+        B: serde::Serialize + ?Sized + Sync,
+    {
+        self.meter
+            .reserve(vec!["api".to_string(), format!("{method} {url}")])
+            .await?;
+        let response = self
+            .build_request(method, url, token, body, accept)
+            .send()
+            .await
+            .map_err(map_reqwest_error)?;
+        self.meter.note(&rate_limit_headers(&response));
+        Ok(response)
+    }
+
     async fn send_authed_as<B>(
         &self,
         method: reqwest::Method,
@@ -313,23 +343,15 @@ impl ReqwestGhClient {
     {
         let token = self.ensure_token().await?;
         let first = self
-            .build_request(method.clone(), url, &token, body, accept)
-            .send()
-            .await
-            .map_err(map_reqwest_error)?;
-        self.budget.note_rate_limit(&rate_limit_headers(&first));
+            .send_once(method.clone(), url, &token, body, accept)
+            .await?;
         if first.status() != reqwest::StatusCode::UNAUTHORIZED {
             return Ok(first);
         }
         // Token expired/rotated mid-process. One refresh, one retry.
         drop(first);
         let fresh = self.refresh_token().await?;
-        let second = self
-            .build_request(method, url, &fresh, body, accept)
-            .send()
-            .await
-            .map_err(map_reqwest_error)?;
-        self.budget.note_rate_limit(&rate_limit_headers(&second));
+        let second = self.send_once(method, url, &fresh, body, accept).await?;
         if second.status() == reqwest::StatusCode::UNAUTHORIZED {
             // The error names the resolution chain and the fix, never
             // the token values themselves.

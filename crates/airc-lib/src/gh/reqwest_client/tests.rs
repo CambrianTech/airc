@@ -332,31 +332,110 @@ async fn diff_comment_issue_and_branch_pr_reach_their_endpoints_and_decode() {
     );
 }
 
-// what this catches (card 73e67eb6): GitHub's rate-limit headers on a client response not reaching
-// the account budget, so the governor keeps spending against a limit GitHub says is gone.
+/// A client reserving in a fresh budget dir of its own, and that budget.
+fn metered_client(
+    base: String,
+    dir: &std::path::Path,
+) -> (ReqwestGhClient, crate::gh::governor::GhBudget) {
+    let budget = crate::gh::governor::GhBudget::at(dir);
+    let meter = GhMeter::new(budget.clone(), GhClass::Interactive);
+    let client =
+        ReqwestGhClient::for_test_metered(base, "fixture-token".into(), meter).expect("client");
+    (client, budget)
+}
+
+// what this catches (Codex on #1704): a verb that is several requests reserving once, so a
+// response that spends the limit does not stop the requests after it. pr_view's metadata answers
+// 200 with nothing left: its check-run read is Held and never sent.
 #[tokio::test]
-async fn a_response_saying_the_limit_is_spent_holds_the_next_governed_call() {
+async fn a_response_that_spends_the_limit_holds_the_next_request_within_the_verb() {
     let (base, server) = scripted_server_with_headers(
-        403,
+        200,
         "x-ratelimit-remaining: 0\r\nx-ratelimit-reset: 9999999999\r\n",
-        r#"{"message":"API rate limit exceeded"}"#,
+        r#"{"state":"open","mergeable":true,"head":{"sha":"cccccccccccccccccccccccccccccccccccccccc"},"base":{"ref":"canary","sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}"#,
     )
     .await;
-    let client = ReqwestGhClient::for_test(base, "fixture-token".into()).expect("client");
-    let budget = client.budget.clone();
-    let governed = Governed::new(client, budget, GhClass::Interactive);
-    let view = || PrViewArgs {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (client, _) = metered_client(base, dir.path());
+    let view = PrViewArgs {
         repo: "octo/repo".into(),
         number: 1,
         cwd: None,
     };
-    assert!(matches!(
-        governed.pr_view(view()).await,
-        Err(GhError::RateLimited { .. })
-    ));
-    join_server(server).await;
-    assert!(
-        matches!(governed.pr_view(view()).await, Err(GhError::Held { .. })),
-        "the spent limit holds the next call"
+    match client.pr_view(view).await {
+        Err(GhError::Held { .. }) => {}
+        other => panic!("test: expected the check-run read Held, got {other:?}"),
+    }
+    assert_eq!(
+        join_server(server).await.len(),
+        1,
+        "zero check-run requests were sent"
+    );
+}
+
+// what this catches (Codex on #1704): pages of one verb not each counted against the shared
+// budget. A two-page rollup with budget to spare spends two slots.
+#[tokio::test]
+async fn every_page_of_a_rollup_is_one_slot_of_the_budget() {
+    let page = |ids: std::ops::RangeInclusive<u64>| {
+        serde_json::json!({
+            "total_count": 101,
+            "check_runs": ids.map(|id| serde_json::json!({
+                "id": id, "name": format!("check-{id}"), "status": "completed", "conclusion": "success"
+            })).collect::<Vec<_>>()
+        })
+        .to_string()
+    };
+    let (base, server) = scripted_server(vec![(200, page(1..=100)), (200, page(101..=101))]).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (client, budget) = metered_client(base, dir.path());
+    let checks = client
+        .branch_check_rollup(BranchCheckRollupArgs {
+            repo: "octo/repo".into(),
+            branch: "topic".into(),
+        })
+        .await
+        .expect("rollup");
+    assert_eq!(checks.len(), 101);
+    assert_eq!(join_server(server).await.len(), 2);
+    assert_eq!(
+        budget
+            .snapshot(crate::gh::governor::now_seconds())
+            .expect("snapshot")
+            .0,
+        2,
+        "one slot per page"
+    );
+}
+
+// what this catches: the 401 retry leaving unreserved. The refused first send and its retry are
+// two requests and two slots.
+#[tokio::test]
+async fn a_401_retry_is_its_own_reserved_request() {
+    let (base, server) = scripted_server(vec![
+        (401, r#"{"message":"Bad credentials"}"#.to_string()),
+        (200, r#"{"total_count":0,"check_runs":[]}"#.to_string()),
+    ])
+    .await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let budget = crate::gh::governor::GhBudget::at(dir.path());
+    let resolver: TokenResolver = std::sync::Arc::new(|| Ok("fresh-token".to_string()));
+    let mut client = ReqwestGhClient::for_test_with_resolver(base, "stale-token".into(), resolver)
+        .expect("client");
+    client.meter = GhMeter::new(budget.clone(), GhClass::Interactive);
+    client
+        .branch_check_rollup(BranchCheckRollupArgs {
+            repo: "octo/repo".into(),
+            branch: "topic".into(),
+        })
+        .await
+        .expect("rollup after one refresh");
+    assert_eq!(join_server(server).await.len(), 2);
+    assert_eq!(
+        budget
+            .snapshot(crate::gh::governor::now_seconds())
+            .expect("snapshot")
+            .0,
+        2
     );
 }
