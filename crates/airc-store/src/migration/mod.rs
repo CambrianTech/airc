@@ -11,7 +11,7 @@ use sea_orm::{ConnectionTrait, DatabaseConnection, EntityTrait, PaginatorTrait, 
 use sea_orm_migration::prelude::*;
 use sea_orm_migration::seaql_migrations;
 
-use crate::error::StoreError;
+use crate::error::{AheadOfBinary, StoreError};
 
 pub(crate) mod fault;
 
@@ -90,7 +90,10 @@ impl MigratorTrait for Migrator {
 pub async fn apply_migrations(db: &DatabaseConnection) -> Result<(), StoreError> {
     let ahead = unknown_applied(db).await?;
     if !ahead.is_empty() {
-        return Err(StoreError::AheadOfBinary { versions: ahead });
+        return Err(StoreError::AheadOfBinary(AheadOfBinary {
+            versions: ahead,
+            advice: crate::error::AHEAD_OF_BINARY_DEFAULT_ADVICE.to_owned(),
+        }));
     }
     if !Migrator::get_pending_migrations(db).await?.is_empty() {
         let txn = db.begin().await?;
@@ -110,9 +113,10 @@ pub(crate) async fn refuse_if_ahead(db: &impl ConnectionTrait) -> Result<(), Sto
     if applied <= Migrator::migrations().len() as u64 {
         return Ok(());
     }
-    Err(StoreError::AheadOfBinary {
+    Err(StoreError::AheadOfBinary(AheadOfBinary {
         versions: unknown_applied(db).await?,
-    })
+        advice: crate::error::AHEAD_OF_BINARY_DEFAULT_ADVICE.to_owned(),
+    }))
 }
 
 /// Versions recorded as applied that this binary has no migration for.
@@ -167,8 +171,8 @@ mod tests {
         store.save_runtime_cursor("c", &cursor(1), 1).await.unwrap();
         record(store.connection(), "m99999999_999999_newer_binary").await;
         match store.save_runtime_cursor("c", &cursor(2), 2).await {
-            Err(StoreError::AheadOfBinary { versions }) => {
-                assert_eq!(versions, ["m99999999_999999_newer_binary"]);
+            Err(StoreError::AheadOfBinary(inner)) => {
+                assert_eq!(inner.versions, ["m99999999_999999_newer_binary"]);
             }
             other => panic!("expected AheadOfBinary, got {other:?}"),
         }
@@ -183,8 +187,8 @@ mod tests {
         apply_migrations(&db).await.expect("initial migrate");
         record(&db, "m99999999_999999_future").await;
         match apply_migrations(&db).await {
-            Err(StoreError::AheadOfBinary { versions }) => {
-                assert_eq!(versions, ["m99999999_999999_future"]);
+            Err(StoreError::AheadOfBinary(inner)) => {
+                assert_eq!(inner.versions, ["m99999999_999999_future"]);
             }
             other => panic!("expected AheadOfBinary, got {other:?}"),
         }

@@ -12,6 +12,10 @@ use thiserror::Error;
 /// `advice` carries actionable guidance — set by callers that know whether
 /// they are the airc CLI ("run `airc update`") or an embedded library
 /// ("update your pinned airc-lib version").
+///
+/// The default advice for standalone consumers.
+pub const AHEAD_OF_BINARY_DEFAULT_ADVICE: &str = "Update airc on this machine (`airc update`).";
+
 #[derive(Debug)]
 pub struct AheadOfBinary {
     pub versions: Vec<String>,
@@ -30,6 +34,7 @@ impl std::fmt::Display for AheadOfBinary {
         )
     }
 }
+impl std::error::Error for AheadOfBinary {}
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -101,6 +106,10 @@ pub enum StoreError {
     },
 
     /// Peer public key data is malformed in the store.
+    #[error("peer pubkey is {0} bytes, expected 32")]
+    WrongPubkeyLength(usize),
+
+    /// Peer public key base64 is malformed in the store.
     #[error("peer pubkey base64: {0}")]
     Base64(#[from] base64::DecodeError),
 

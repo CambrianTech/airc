@@ -66,12 +66,14 @@ mod sqlite_only;
 pub mod store;
 pub mod subscriptions;
 mod write_gate;
+pub(crate) mod consumer_registry;
 
 pub use account_registry::{StoredAccountRegistry, StoredAccountRegistryGistSentinel};
 pub use beacon::StoredBeacon;
 pub use bus_epoch_store::SqliteEpochStore;
 pub use bus_sink::SqliteDurableSink;
-pub use error::StoreError;
+pub use consumer_registry::{check_consumer_compatibility, ConsumerRegistration};
+pub use error::{AheadOfBinary, AHEAD_OF_BINARY_DEFAULT_ADVICE, StoreError};
 pub use history_count::CountHistory;
 pub use indexes::IndexReport;
 pub use local_identity::{StoredLocalIdentity, DEFAULT_AGENT_NAME};
