@@ -1,0 +1,362 @@
+use super::*;
+use crate::gh::scripted_github::{join_server, scripted_server, scripted_server_with_headers};
+
+// what this catches: a merge landing commits pushed after the gate judged the PR (Fable on
+// #1660). The merge PUT pins the judged head as `sha`, and GitHub's 409 for a head that moved
+// is HeadMoved: nothing merged, never a retryable "not mergeable".
+#[tokio::test]
+async fn a_merge_pins_the_judged_head_and_a_moved_head_is_refused_typed() {
+    let (base, server) = scripted_server(vec![(
+        409,
+        r#"{"message":"Head branch was modified. Review and try the merge again."}"#,
+    )])
+    .await;
+    let client = ReqwestGhClient::for_test(base, "fixture-token".into()).unwrap();
+    let judged = airc_work::GitObjectId::new("b".repeat(40)).unwrap();
+    let result = client
+        .pr_merge(PrMergeArgs {
+            repo: "other/project".into(),
+            number: 42,
+            head: judged.clone(),
+        })
+        .await;
+    assert!(
+        matches!(result, Err(GhError::HeadMoved { .. })),
+        "{result:?}"
+    );
+    let requests = join_server(server).await;
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0].contains(&format!("\"sha\":\"{}\"", judged.as_str())),
+        "the merge pins the judged head: {}",
+        requests[0]
+    );
+}
+
+/// Card c1090a24 wire-shape pin — the load-bearing one. The
+/// Authorization header IS the feature: break `Bearer {token}` in
+/// `authed()` (mutation check) and this fails. Also pins the
+/// GitHub Accept + api-version headers REST requires.
+#[tokio::test]
+async fn branch_check_rollup_sends_bearer_auth_and_github_headers() {
+    let (base, server) = scripted_server(vec![(200, r#"{"total_count":0,"check_runs":[]}"#)]).await;
+    let client =
+        ReqwestGhClient::for_test(base, "test-token-sekrit".to_string()).expect("client builds");
+    let runs = client
+        .branch_check_rollup(BranchCheckRollupArgs {
+            repo: "octo/repo".to_string(),
+            branch: "main".to_string(),
+        })
+        .await
+        .expect("rollup against local listener");
+    assert!(runs.is_empty(), "empty check_runs envelope → empty vec");
+
+    let mut requests = join_server(server).await;
+    assert_eq!(requests.len(), 1, "exactly one request expected");
+    let request = requests.remove(0);
+    let lowered = request.to_lowercase();
+    assert!(
+        lowered.contains("authorization: bearer test-token-sekrit"),
+        "Authorization: Bearer <token> header missing or malformed; request was:\n{request}"
+    );
+    assert!(
+        lowered.contains("accept: application/vnd.github+json"),
+        "GitHub Accept header missing; request was:\n{request}"
+    );
+    assert!(
+        lowered.contains("x-github-api-version: 2022-11-28"),
+        "X-GitHub-Api-Version header missing; request was:\n{request}"
+    );
+    assert!(
+        request.starts_with("GET /repos/octo/repo/commits/main/check-runs"),
+        "unexpected request line; request was:\n{request}"
+    );
+}
+
+/// Card 09cd0afb Sub-3 pin (a): a 401 triggers EXACTLY ONE token
+/// re-resolution, and the retry carries the REFRESHED token, not
+/// the stale one. Mutation check: make the retry reuse the stale
+/// token and the second-request assert fails.
+#[tokio::test]
+async fn refresh_on_401_retries_once_with_fresh_token() {
+    let (base, server) = scripted_server(vec![
+        (401, r#"{"message":"Bad credentials"}"#),
+        (200, r#"{"total_count":0,"check_runs":[]}"#),
+    ])
+    .await;
+    let resolver: TokenResolver =
+        std::sync::Arc::new(|| Ok("fresh-token-after-rotation".to_string()));
+    let client =
+        ReqwestGhClient::for_test_with_resolver(base, "stale-token-expired".to_string(), resolver)
+            .expect("client builds");
+    let runs = client
+        .branch_check_rollup(BranchCheckRollupArgs {
+            repo: "octo/repo".to_string(),
+            branch: "main".to_string(),
+        })
+        .await
+        .expect("401 then 200 must succeed via one refresh");
+    assert!(runs.is_empty());
+
+    let requests = join_server(server).await;
+    assert_eq!(requests.len(), 2, "one original + one retry, nothing more");
+    let first = requests[0].to_lowercase();
+    let second = requests[1].to_lowercase();
+    assert!(
+        first.contains("authorization: bearer stale-token-expired"),
+        "first request must carry the cached (stale) token; was:\n{}",
+        requests[0]
+    );
+    assert!(
+        second.contains("authorization: bearer fresh-token-after-rotation"),
+        "retry must carry the REFRESHED token — retrying with the stale \
+         token is the exact bug this pins; was:\n{}",
+        requests[1]
+    );
+    assert!(
+        !second.contains("stale-token-expired"),
+        "stale token must not appear on the retry; was:\n{}",
+        requests[1]
+    );
+}
+
+/// Card 09cd0afb Sub-3 pin (b): when the refreshed token ALSO 401s,
+/// fail loudly with AuthRequired after exactly two requests — one
+/// refresh attempt per request, never a retry storm. Mutation
+/// check: loop the refresh and the third connect fails (listener
+/// closed), turning the error non-AuthRequired → this test fails.
+#[tokio::test]
+async fn double_401_fails_loud_after_exactly_two_requests() {
+    let (base, server) = scripted_server(vec![
+        (401, r#"{"message":"Bad credentials"}"#),
+        (401, r#"{"message":"Bad credentials"}"#),
+    ])
+    .await;
+    let resolver: TokenResolver = std::sync::Arc::new(|| Ok("sekrit-fresh-rejected".to_string()));
+    let client = ReqwestGhClient::for_test_with_resolver(
+        base,
+        "sekrit-stale-rejected".to_string(),
+        resolver,
+    )
+    .expect("client builds");
+    let error = client
+        .branch_check_rollup(BranchCheckRollupArgs {
+            repo: "octo/repo".to_string(),
+            branch: "main".to_string(),
+        })
+        .await
+        .expect_err("double 401 must be a loud error, not a hang or a storm");
+    match error {
+        GhError::AuthRequired { ref stderr } => {
+            assert!(
+                stderr.contains("401 twice"),
+                "error must say the refresh was attempted and also rejected: {stderr}"
+            );
+            assert!(
+                stderr.contains("gh auth login"),
+                "error must be actionable: {stderr}"
+            );
+            assert!(
+                !stderr.contains("sekrit-stale-rejected")
+                    && !stderr.contains("sekrit-fresh-rejected"),
+                "token values must NEVER appear in error messages: {stderr}"
+            );
+        }
+        ref other => panic!("expected GhError::AuthRequired, got: {other:?}"),
+    }
+    let requests = join_server(server).await;
+    assert_eq!(
+        requests.len(),
+        2,
+        "exactly one refresh attempt per request — no retry storm"
+    );
+}
+
+/// Card c1090a24 token-never-logged pin: `{:?}` of the client must
+/// not leak the resolved bearer token (the derived Debug did).
+#[tokio::test]
+async fn debug_format_redacts_token() {
+    let client = ReqwestGhClient::for_test(
+        "http://127.0.0.1:1".to_string(),
+        "ghp_super_secret_value".to_string(),
+    )
+    .expect("client builds");
+    let rendered = format!("{client:?}");
+    assert!(
+        !rendered.contains("ghp_super_secret_value"),
+        "Debug output leaked the token: {rendered}"
+    );
+    assert!(
+        rendered.contains("<redacted>"),
+        "Debug output should show the token slot as <redacted>: {rendered}"
+    );
+}
+
+/// Card 09cd0afb Sub-3 pin (c): pr_create wire shape. POST to /repos/{owner}/{repo}/pulls with
+/// the literal JSON field names GitHub's create-PR endpoint requires, every value the caller's
+/// (card 73e67eb6: the library client reads no working directory), no draft.
+#[tokio::test]
+async fn pr_create_posts_typed_body_to_pulls_endpoint() {
+    let (base, server) = scripted_server(vec![(
+        201,
+        r#"{"html_url":"https://github.com/octo/repo/pull/77","number":77,"state":"open"}"#,
+    )])
+    .await;
+    let client = ReqwestGhClient::for_test(base, "test-token-sekrit".to_string()).expect("client");
+    let created = client
+        .pr_create(PrCreateArgs {
+            repo: "octo/repo".to_string(),
+            head: "agent/feature-branch".to_string(),
+            base: "rust-rewrite".to_string(),
+            title: "feat(gh): wire pr_create\n".to_string(),
+            body: "Body of the commit.".to_string(),
+        })
+        .await
+        .expect("pr_create against local listener");
+    assert_eq!(created.number, 77);
+    assert_eq!(created.url, "https://github.com/octo/repo/pull/77");
+
+    let requests = join_server(server).await;
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert!(
+        request.starts_with("POST /repos/octo/repo/pulls HTTP/1.1"),
+        "method + path pin; request was:\n{request}"
+    );
+    for expected in [
+        r#""title":"feat(gh): wire pr_create""#,
+        r#""body":"Body of the commit.""#,
+        r#""head":"agent/feature-branch""#,
+        r#""base":"rust-rewrite""#,
+        r#""draft":false"#,
+    ] {
+        assert!(
+            request.contains(expected),
+            "pr_create body missing {expected}; request was:\n{request}"
+        );
+    }
+}
+
+// what this catches (card 73e67eb6): the four verbs code/github needs sent to the wrong endpoint,
+// with the wrong media type, or decoded from the wrong fields. One scripted GitHub answers all four
+// in order.
+#[tokio::test]
+async fn diff_comment_issue_and_branch_pr_reach_their_endpoints_and_decode() {
+    let (base, server) = scripted_server(vec![
+        (200, "diff --git a/x b/x\n".to_string()),
+        (201, r#"{"html_url":"https://github.com/octo/repo/pull/7#issuecomment-1"}"#.to_string()),
+        (201, r#"{"html_url":"https://github.com/octo/repo/issues/9","number":9}"#.to_string()),
+        (200, r#"[{"number":7,"html_url":"https://github.com/octo/repo/pull/7","head":{"sha":"abc"},"base":{"ref":"canary"}}]"#.to_string()),
+    ])
+    .await;
+    let client = ReqwestGhClient::for_test(base, "fixture-token".into()).expect("client");
+    let repo = || "octo/repo".to_string();
+    let diff = client
+        .pr_diff(PrDiffArgs {
+            repo: repo(),
+            number: 7,
+        })
+        .await
+        .expect("diff");
+    assert_eq!(diff, "diff --git a/x b/x\n");
+    let comment = client
+        .pr_comment(PrCommentArgs {
+            repo: repo(),
+            number: 7,
+            body: "looks right".into(),
+        })
+        .await
+        .expect("comment");
+    assert_eq!(
+        comment.url,
+        "https://github.com/octo/repo/pull/7#issuecomment-1"
+    );
+    let issue = client
+        .issue_create(IssueCreateArgs {
+            repo: repo(),
+            title: "t".into(),
+            body: "b".into(),
+        })
+        .await
+        .expect("issue");
+    assert_eq!(
+        (issue.number, issue.url.as_str()),
+        (9, "https://github.com/octo/repo/issues/9")
+    );
+    let open = client
+        .pr_for_branch(PrForBranchArgs {
+            repo: repo(),
+            head: "agent/x".into(),
+        })
+        .await
+        .expect("pr for branch");
+    let open = open.expect("one open pull request");
+    assert_eq!(
+        (open.number, open.head_sha.as_str(), open.base.as_str()),
+        (7, "abc", "canary")
+    );
+
+    let requests = join_server(server).await;
+    assert!(
+        requests[0].starts_with("GET /repos/octo/repo/pulls/7 HTTP/1.1"),
+        "{}",
+        requests[0]
+    );
+    assert!(
+        requests[0]
+            .to_lowercase()
+            .contains("accept: application/vnd.github.diff"),
+        "{}",
+        requests[0]
+    );
+    assert!(
+        requests[1].starts_with("POST /repos/octo/repo/issues/7/comments HTTP/1.1"),
+        "{}",
+        requests[1]
+    );
+    assert!(
+        requests[1].contains(r#""body":"looks right""#),
+        "{}",
+        requests[1]
+    );
+    assert!(
+        requests[2].starts_with("POST /repos/octo/repo/issues HTTP/1.1"),
+        "{}",
+        requests[2]
+    );
+    assert!(
+        requests[3]
+            .starts_with("GET /repos/octo/repo/pulls?state=open&head=octo%3Aagent%2Fx HTTP/1.1"),
+        "{}",
+        requests[3]
+    );
+}
+
+// what this catches (card 73e67eb6): GitHub's rate-limit headers on a client response not reaching
+// the account budget, so the governor keeps spending against a limit GitHub says is gone.
+#[tokio::test]
+async fn a_response_saying_the_limit_is_spent_holds_the_next_governed_call() {
+    let (base, server) = scripted_server_with_headers(
+        403,
+        "x-ratelimit-remaining: 0\r\nx-ratelimit-reset: 9999999999\r\n",
+        r#"{"message":"API rate limit exceeded"}"#,
+    )
+    .await;
+    let client = ReqwestGhClient::for_test(base, "fixture-token".into()).expect("client");
+    let budget = client.budget.clone();
+    let governed = Governed::new(client, budget, GhClass::Interactive);
+    let view = || PrViewArgs {
+        repo: "octo/repo".into(),
+        number: 1,
+        cwd: None,
+    };
+    assert!(matches!(
+        governed.pr_view(view()).await,
+        Err(GhError::RateLimited { .. })
+    ));
+    join_server(server).await;
+    assert!(
+        matches!(governed.pr_view(view()).await, Err(GhError::Held { .. })),
+        "the spent limit holds the next call"
+    );
+}

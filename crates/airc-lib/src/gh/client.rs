@@ -64,6 +64,15 @@ pub enum GhError {
     #[error("github rate limit reached: {stderr}")]
     RateLimited { stderr: String },
 
+    /// The machine's governor held this call back before it reached GitHub: the account's shared
+    /// budget is spent, or GitHub said to back off. Nothing was sent; retry after `retry_after_secs`
+    /// (card 73e67eb6). Distinct from [`RateLimited`](Self::RateLimited), which GitHub returned.
+    #[error("gh call held by the governor ({reason}); retry in {retry_after_secs}s")]
+    Held {
+        retry_after_secs: i64,
+        reason: String,
+    },
+
     /// The PR exists but cannot be merged in its current state —
     /// conflicts, branch protection failure, or non-OPEN state.
     /// Distinct from a JSON-parse failure so the merger can hold
@@ -162,6 +171,65 @@ pub trait GhClient: Send + Sync {
     /// verbs (`issue_edit_body`, `issue_close`) are the same pattern
     /// and are deliberately NOT built until a caller needs them.
     async fn issue_view(&self, args: IssueViewArgs) -> Result<IssueView, GhError>;
+
+    /// A pull request's unified diff (`gh pr diff`; REST `pulls/{n}` with the diff media type).
+    async fn pr_diff(&self, args: PrDiffArgs) -> Result<String, GhError>;
+
+    /// Comment on a pull request (`gh pr comment`; REST `issues/{n}/comments`).
+    async fn pr_comment(&self, args: PrCommentArgs) -> Result<PrCommented, GhError>;
+
+    /// Open an issue (`gh issue create`; REST `issues`).
+    async fn issue_create(&self, args: IssueCreateArgs) -> Result<IssueCreated, GhError>;
+
+    /// The open pull request whose head is `head`, if any (`gh pr list --head`; REST
+    /// `pulls?head=owner:branch`).
+    async fn pr_for_branch(&self, args: PrForBranchArgs) -> Result<Option<PrSummary>, GhError>;
+}
+
+#[derive(Debug, Clone)]
+pub struct PrDiffArgs {
+    pub repo: String,
+    pub number: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PrCommentArgs {
+    pub repo: String,
+    pub number: u64,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrCommented {
+    pub url: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct IssueCreateArgs {
+    pub repo: String,
+    pub title: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueCreated {
+    pub number: u64,
+    pub url: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PrForBranchArgs {
+    pub repo: String,
+    /// The branch name the pull request is opened from.
+    pub head: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrSummary {
+    pub number: u64,
+    pub url: String,
+    pub head_sha: String,
+    pub base: String,
 }
 
 #[derive(Debug, Clone)]
@@ -175,12 +243,16 @@ pub struct PrViewArgs {
 
 #[derive(Debug, Clone)]
 pub struct PrCreateArgs {
-    /// Worktree directory the new PR is opened from. gh reads
-    /// `git remote get-url origin` here.
-    pub cwd: PathBuf,
+    /// `owner/name` of the repository the PR opens in.
+    pub repo: String,
+    /// The branch the PR is opened from. The caller names it: a library client never reads a
+    /// working directory's git (card 73e67eb6).
+    pub head: String,
     /// Integration branch the PR targets. For airc that's
     /// `rust-rewrite` (card 28f1440c).
     pub base: String,
+    pub title: String,
+    pub body: String,
 }
 
 #[derive(Debug, Clone)]
@@ -451,6 +523,17 @@ impl GhCheck {
 /// it has no value for, and an issue with an empty body is ordinary
 /// (a card whose envelope was stripped), not a parse failure. Failing
 /// there would turn a skippable non-card into a workflow abort.
+/// A failed `gh` spawn, typed: gh missing from PATH is [`GhError::GhNotFound`] (the operator's
+/// fix is to install it), any other failure is [`GhError::Process`]. One mapping for every client
+/// that spawns gh (the shell client's calls, the reqwest client's `gh auth token`).
+pub fn map_spawn_error(error: std::io::Error) -> GhError {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        GhError::GhNotFound(error)
+    } else {
+        GhError::Process(error)
+    }
+}
+
 pub fn parse_issue_view(json: &[u8]) -> Result<IssueView, GhError> {
     Ok(serde_json::from_slice(json)?)
 }

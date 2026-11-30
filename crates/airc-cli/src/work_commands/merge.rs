@@ -60,8 +60,8 @@ pub async fn run_merge(
 
     // Card c1090a24: backend selected by production_gh_client —
     // ReqwestGhClient by default (no per-call gh spawn on the gate +
-    // merge path), shell only by explicit opt-out or loud fallback.
-    let gh = crate::gh_reqwest::production_gh_client();
+    // merge path), shell only by explicit choice; either way governed.
+    let gh = crate::gh_backend::production_gh_client(airc_lib::gh::governor::GhClass::Interactive)?;
     let mut baselines = crate::merger::BaselineCache::default();
 
     // Card 7ed1ac4f: pending-too-long timeout. Default 30 min from

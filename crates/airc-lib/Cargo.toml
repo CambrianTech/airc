@@ -51,10 +51,12 @@ fs2 = "0.4"
 tracing = "0.1"
 dashmap = "6"
 futures = "0.3"
+# Card 73e67eb6: the GitHub REST client moved here from airc-cli (same stack: rustls, no openssl).
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "1"
-tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+tokio = { version = "1", features = ["rt", "sync", "time", "macros", "process"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 rtc = "0.20.0-alpha.1"
 rtc-media = "0.20.0-alpha.1"
@@ -66,7 +68,8 @@ webrtc = { version = "0.20.0-alpha.1", default-features = false, features = ["ru
 # Off by default so consumers don't pay for test-only code; tests in
 # this crate enable it automatically via dev-dependencies, downstream
 # consumers (airc-cli, future merger tests) opt in.
-mock = []
+# It also carries the scripted GitHub the HTTP client's wire tests share.
+mock = ["tokio/net", "tokio/io-util"]
 
 [dev-dependencies]
 # Test binaries may open stores without installing a write admission.
@@ -83,4 +86,4 @@ ed25519-dalek = "2"
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
 tempfile = "3"
 temp-env = "0.3"
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "test-util"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "test-util", "net", "io-util"] }

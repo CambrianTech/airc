@@ -394,6 +394,7 @@ dependencies = [
  "ed25519-dalek",
  "fs2",
  "futures",
+ "reqwest",
  "rtc",
  "rtc-media",
  "rustls",

@@ -7,10 +7,11 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 
+use airc_lib::gh::governor::{now_seconds, split_include_output, GhBudget};
+
 use crate::gh_state::{
-    append_audit, audit_path, backoff_path, backoff_until, budget_path, budget_snapshot,
-    command_class, cwd, now_seconds, recent_events, record_backoff, reserve_guarded_request,
-    safe_args, split_include_output, wait_seconds,
+    append_audit, audit_path, budget_snapshot, command_class, cwd, recent_events,
+    reserve_guarded_request, safe_args,
 };
 
 /// The exit status of a call the governor held back: EX_TEMPFAIL (sysexits 75), "try again later",
@@ -123,7 +124,7 @@ fn run_gh_with_input(gh_args: Vec<String>, input: Option<String>) -> Result<(), 
         "args": safe_args(&gh_args),
         "allowed": allowed,
         "reason": reason,
-        "backoff_until": backoff_until() as i64,
+        "backoff_until": GhBudget::account_default().backoff_until() as i64,
     });
 
     if !allowed {
@@ -166,24 +167,27 @@ fn run_gh_with_input(gh_args: Vec<String>, input: Option<String>) -> Result<(), 
 
     if output.status.success() {
         let (headers, _) = split_include_output(&stdout);
-        record_backoff(&headers);
+        GhBudget::account_default().note_rate_limit(&headers);
         event["rc"] = json!(0);
         event["outcome"] = json!("ok");
     } else {
-        record_backoff(&format!("{stderr}{stdout}"));
+        GhBudget::account_default().note_rate_limit(&format!("{stderr}{stdout}"));
         event["rc"] = json!(output.status.code().unwrap_or(1));
         event["outcome"] = json!("error");
-        event["backoff_until"] = json!(backoff_until() as i64);
+        event["backoff_until"] = json!(GhBudget::account_default().backoff_until() as i64);
         append_audit(&event);
         return Err(format!("gh exited with status {}", output.status).into());
     }
-    event["backoff_until"] = json!(backoff_until() as i64);
+    event["backoff_until"] = json!(GhBudget::account_default().backoff_until() as i64);
     append_audit(&event);
     Ok(())
 }
 
 pub fn run_wait_seconds() {
-    println!("{}", wait_seconds(now_seconds()));
+    println!(
+        "{}",
+        GhBudget::account_default().backoff_wait_secs(now_seconds())
+    );
 }
 
 pub fn run_audit(
@@ -193,12 +197,7 @@ pub fn run_audit(
     clear_audit: bool,
 ) -> Result<(), Box<dyn Error>> {
     if reset {
-        let mut removed = Vec::new();
-        for path in [backoff_path(), budget_path()] {
-            if fs::remove_file(&path).is_ok() {
-                removed.push(path);
-            }
-        }
+        let removed = GhBudget::account_default().reset();
         println!("AIRC gh guard reset: cleared shared backoff/budget state.");
         for path in removed {
             println!("  removed {}", path.display());
@@ -242,7 +241,7 @@ pub fn run_audit(
         println!(
             "recent events: {}; blocked: {blocked}; shared backoff: {}s",
             rows.len(),
-            wait_seconds(now_seconds())
+            GhBudget::account_default().backoff_wait_secs(now_seconds())
         );
         let mut counts: Vec<_> = counts.into_iter().collect();
         counts.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
@@ -274,7 +273,7 @@ pub fn run_audit(
 
 pub fn run_doctor(count: usize) -> Result<(), Box<dyn Error>> {
     let now = now_seconds();
-    let wait = wait_seconds(now);
+    let wait = GhBudget::account_default().backoff_wait_secs(now);
     let rows = recent_events(count);
     let blocked = rows
         .iter()

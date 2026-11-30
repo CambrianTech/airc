@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::gh_state::{
-    backoff_until, now_seconds, record_backoff, reserve_guarded_request, split_include_output,
-};
+use airc_lib::gh::governor::{now_seconds, split_include_output, GhBudget};
+
+use crate::gh_state::reserve_guarded_request;
 
 const GIST_LIST_LIMIT: usize = 100;
 
@@ -70,7 +70,11 @@ fn resolve(
             thread::sleep(Duration::from_millis(1500 * (attempt as u64 + 1)));
         }
     }
-    if create_if_missing && !require_invite && !unavailable && backoff_until() <= now_seconds() {
+    if create_if_missing
+        && !require_invite
+        && !unavailable
+        && GhBudget::account_default().backoff_until() <= now_seconds()
+    {
         return create_new(channel);
     }
     Ok(None)
@@ -179,7 +183,7 @@ fn list_user_gists() -> Result<Option<Vec<Value>>, Box<dyn Error>> {
     if let Some(cached) = load_cached_gist_list(fresh_sec) {
         return Ok(Some(cached));
     }
-    if backoff_until() > now_seconds() {
+    if GhBudget::account_default().backoff_until() > now_seconds() {
         return Ok(load_cached_gist_list(env_f64(
             "AIRC_GIST_LIST_STALE_SEC",
             900.0,
@@ -207,14 +211,14 @@ fn list_user_gists() -> Result<Option<Vec<Value>>, Box<dyn Error>> {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
-        record_backoff(&format!("{stderr}{stdout}"));
+        GhBudget::account_default().note_rate_limit(&format!("{stderr}{stdout}"));
         return Ok(load_cached_gist_list(env_f64(
             "AIRC_GIST_LIST_STALE_SEC",
             900.0,
         )));
     }
     let (headers, body) = split_include_output(&stdout);
-    record_backoff(&headers);
+    GhBudget::account_default().note_rate_limit(&headers);
     let loaded: Value = serde_json::from_str(body.trim())?;
     let Some(items) = loaded.as_array() else {
         return Ok(None);
@@ -225,7 +229,7 @@ fn list_user_gists() -> Result<Option<Vec<Value>>, Box<dyn Error>> {
 }
 
 fn get_gist(gist_id: &str) -> Result<Option<Value>, Box<dyn Error>> {
-    if backoff_until() > now_seconds() {
+    if GhBudget::account_default().backoff_until() > now_seconds() {
         return Ok(None);
     }
     let args = vec![
@@ -244,16 +248,16 @@ fn get_gist(gist_id: &str) -> Result<Option<Value>, Box<dyn Error>> {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
-        record_backoff(&format!("{stderr}{stdout}"));
+        GhBudget::account_default().note_rate_limit(&format!("{stderr}{stdout}"));
         return Ok(None);
     }
     let (headers, body) = split_include_output(&stdout);
-    record_backoff(&headers);
+    GhBudget::account_default().note_rate_limit(&headers);
     Ok(serde_json::from_str(body.trim()).ok())
 }
 
 fn create_new(channel: &str) -> Result<Option<String>, Box<dyn Error>> {
-    if backoff_until() > now_seconds() {
+    if GhBudget::account_default().backoff_until() > now_seconds() {
         return Ok(None);
     }
     let envelope = json!({
@@ -298,7 +302,7 @@ fn create_new_with_args(args: &[String]) -> Result<Option<String>, Box<dyn Error
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
-        record_backoff(&format!("{stderr}{stdout}"));
+        GhBudget::account_default().note_rate_limit(&format!("{stderr}{stdout}"));
         return Ok(None);
     }
     let gist_id = stdout

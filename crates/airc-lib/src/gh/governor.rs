@@ -289,6 +289,23 @@ impl GhBudget {
         (self.read_backoff() - now).max(0.0).ceil() as i64
     }
 
+    /// The epoch second GitHub said to wait until (0 when it has not said to wait).
+    pub fn backoff_until(&self) -> f64 {
+        self.read_backoff()
+    }
+
+    /// Clear the shared backoff and the local request window (`airc gh audit --reset`); the
+    /// files actually removed.
+    pub fn reset(&self) -> Vec<PathBuf> {
+        [
+            self.dir.join("backoff-until"),
+            self.dir.join("budget.jsonl"),
+        ]
+        .into_iter()
+        .filter(|path| fs::remove_file(path).is_ok())
+        .collect()
+    }
+
     // --- internals (file-locked state under `dir`) ---
 
     fn local_window_frees_in(&self, now: f64) -> std::io::Result<i64> {
