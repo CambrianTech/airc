@@ -14,7 +14,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 pub async fn scripted_server<B: Into<String>>(
     responses: Vec<(u16, B)>,
 ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
-    serve(
+    scripted_server_with_headers(
         responses
             .into_iter()
             .map(|(status, body)| (status, String::new(), body.into()))
@@ -23,17 +23,9 @@ pub async fn scripted_server<B: Into<String>>(
     .await
 }
 
-/// One scripted response that also carries `headers` (`name: value\r\n` lines), such as
-/// GitHub's rate-limit headers.
+/// Scripted responses that also carry `headers` (`name: value\r\n` lines), such as GitHub's
+/// rate-limit headers or a redirect's `location`: `(status, headers, body)` each.
 pub async fn scripted_server_with_headers(
-    status: u16,
-    headers: &str,
-    body: &str,
-) -> (String, tokio::task::JoinHandle<Vec<String>>) {
-    serve(vec![(status, headers.to_string(), body.to_string())]).await
-}
-
-async fn serve(
     responses: Vec<(u16, String, String)>,
 ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

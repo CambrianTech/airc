@@ -73,6 +73,12 @@ pub enum GhError {
         reason: String,
     },
 
+    /// GitHub redirected a request somewhere this client does not follow: off its API origin (the
+    /// bearer token never leaves it), back to a URL already visited, or with no usable `Location`.
+    /// Nothing further was sent.
+    #[error("GitHub redirected {url} and the redirect was not followed: {reason}")]
+    RedirectRefused { url: String, reason: String },
+
     /// The PR exists but cannot be merged in its current state —
     /// conflicts, branch protection failure, or non-OPEN state.
     /// Distinct from a JSON-parse failure so the merger can hold

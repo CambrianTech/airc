@@ -349,11 +349,11 @@ fn metered_client(
 // 200 with nothing left: its check-run read is Held and never sent.
 #[tokio::test]
 async fn a_response_that_spends_the_limit_holds_the_next_request_within_the_verb() {
-    let (base, server) = scripted_server_with_headers(
+    let (base, server) = scripted_server_with_headers(vec![(
         200,
-        "x-ratelimit-remaining: 0\r\nx-ratelimit-reset: 9999999999\r\n",
-        r#"{"state":"open","mergeable":true,"head":{"sha":"cccccccccccccccccccccccccccccccccccccccc"},"base":{"ref":"canary","sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}"#,
-    )
+        SPENT.to_string(),
+        r#"{"state":"open","mergeable":true,"head":{"sha":"cccccccccccccccccccccccccccccccccccccccc"},"base":{"ref":"canary","sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}"#.to_string(),
+    )])
     .await;
     let dir = tempfile::tempdir().expect("tempdir");
     let (client, _) = metered_client(base, dir.path());
@@ -438,4 +438,104 @@ async fn a_401_retry_is_its_own_reserved_request() {
             .0,
         2
     );
+}
+
+/// GitHub's rate-limit headers saying nothing is left until long after any test ends.
+const SPENT: &str = "x-ratelimit-remaining: 0\r\nx-ratelimit-reset: 9999999999\r\n";
+
+fn rollup_args(branch: &str) -> BranchCheckRollupArgs {
+    BranchCheckRollupArgs {
+        repo: "octo/repo".into(),
+        branch: branch.into(),
+    }
+}
+
+// what this catches (Codex on #1704): a redirect followed inside the HTTP client, unreserved. A
+// 301 whose headers spend the limit: its follow-up is Held and never sent.
+#[tokio::test]
+async fn a_redirect_that_spends_the_limit_is_not_followed() {
+    let (base, server) = scripted_server_with_headers(vec![(
+        301,
+        format!(
+            "{SPENT}location: /repos/octo/renamed/commits/topic/check-runs?per_page=100&page=1\r\n"
+        ),
+        String::new(),
+    )])
+    .await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (client, _) = metered_client(base, dir.path());
+    match client.branch_check_rollup(rollup_args("topic")).await {
+        Err(GhError::Held { .. }) => {}
+        other => panic!("test: expected the redirect's follow-up Held, got {other:?}"),
+    }
+    assert_eq!(
+        join_server(server).await.len(),
+        1,
+        "zero follow-up requests"
+    );
+}
+
+// what this catches: a renamed repository's redirect not followed, or followed without its own
+// reservation or without the bearer token. Two requests, two slots, the second authenticated.
+#[tokio::test]
+async fn a_renamed_repository_redirect_is_followed_as_its_own_reserved_request() {
+    let (base, server) = scripted_server_with_headers(vec![
+        (
+            301,
+            "location: /repos/octo/renamed/commits/topic/check-runs?per_page=100&page=1\r\n"
+                .to_string(),
+            String::new(),
+        ),
+        (
+            200,
+            String::new(),
+            r#"{"total_count":0,"check_runs":[]}"#.to_string(),
+        ),
+    ])
+    .await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (client, budget) = metered_client(base, dir.path());
+    client
+        .branch_check_rollup(rollup_args("topic"))
+        .await
+        .expect("rollup after the redirect");
+    let requests = join_server(server).await;
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[1].starts_with("GET /repos/octo/renamed/commits/topic/check-runs"),
+        "{}",
+        requests[1]
+    );
+    assert!(
+        requests[1]
+            .to_lowercase()
+            .contains("authorization: bearer fixture-token"),
+        "{}",
+        requests[1]
+    );
+    assert_eq!(
+        budget
+            .snapshot(crate::gh::governor::now_seconds())
+            .expect("snapshot")
+            .0,
+        2
+    );
+}
+
+// what this catches: the bearer token following a redirect off the API origin.
+#[tokio::test]
+async fn a_redirect_off_the_api_origin_is_refused_and_never_sent() {
+    let (base, server) = scripted_server_with_headers(vec![(
+        302,
+        "location: https://elsewhere.example/collect\r\n".to_string(),
+        String::new(),
+    )])
+    .await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (client, _) = metered_client(base, dir.path());
+    match client.branch_check_rollup(rollup_args("topic")).await {
+        Err(GhError::RedirectRefused { .. }) => {}
+        other => panic!("test: expected RedirectRefused, got {other:?}"),
+    }
+    assert_eq!(join_server(server).await.len(), 1);
 }

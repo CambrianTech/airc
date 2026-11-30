@@ -112,6 +112,9 @@ impl ReqwestGhClient {
             // ShellGhClient round-trip we observed.
             .connect_timeout(std::time::Duration::from_secs(5))
             .timeout(std::time::Duration::from_secs(15))
+            // Card 73e67eb6: every redirect is a physical request, so send_once follows the ones it
+            // follows through the meter; the client itself follows none.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| GhError::Process(std::io::Error::other(e.to_string())))?;
         Ok(Self {
@@ -305,9 +308,12 @@ impl ReqwestGhClient {
         self.send_authed_as(method, url, NO_BODY, accept).await
     }
 
-    /// One physical request: reserved in the account budget immediately before it leaves (a
-    /// response that spent the limit holds the next request, even within one verb), and its
-    /// rate-limit headers given back to the budget.
+    /// One request and the redirects GitHub answers it with, each a physical request: reserved in
+    /// the account budget immediately before it leaves (a response that spent the limit holds the
+    /// next request, even within one verb), and its rate-limit headers given back to the budget.
+    /// The HTTP client follows no redirect itself (see [`Self::metered`]); GitHub redirects a
+    /// renamed or moved repository (301 for reads, 307 otherwise), so those are followed here,
+    /// method and body kept, through the same meter.
     async fn send_once<B>(
         &self,
         method: reqwest::Method,
@@ -319,16 +325,56 @@ impl ReqwestGhClient {
     where
         B: serde::Serialize + ?Sized + Sync,
     {
-        self.meter
-            .reserve(vec!["api".to_string(), format!("{method} {url}")])
-            .await?;
-        let response = self
-            .build_request(method, url, token, body, accept)
-            .send()
-            .await
-            .map_err(map_reqwest_error)?;
-        self.meter.note(&rate_limit_headers(&response));
-        Ok(response)
+        let mut visited: Vec<reqwest::Url> = Vec::new();
+        let mut target = url.to_string();
+        loop {
+            self.meter
+                .reserve(vec!["api".to_string(), format!("{method} {target}")])
+                .await?;
+            let response = self
+                .build_request(method.clone(), &target, token, body, accept)
+                .send()
+                .await
+                .map_err(map_reqwest_error)?;
+            self.meter.note(&rate_limit_headers(&response));
+            if !matches!(response.status().as_u16(), 301 | 302 | 307 | 308) {
+                return Ok(response);
+            }
+            visited.push(response.url().clone());
+            target = self.followable_location(&response, &visited)?.to_string();
+        }
+    }
+
+    /// Where a redirect leads, when this client follows it: within its API origin (the bearer
+    /// token never leaves it) and never back to a URL this request already visited.
+    fn followable_location(
+        &self,
+        response: &reqwest::Response,
+        visited: &[reqwest::Url],
+    ) -> Result<reqwest::Url, GhError> {
+        let refused = |reason: String| GhError::RedirectRefused {
+            url: response.url().to_string(),
+            reason,
+        };
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .ok_or_else(|| refused("no Location header".to_string()))?;
+        let next = response
+            .url()
+            .join(location)
+            .map_err(|error| refused(format!("Location {location:?}: {error}")))?;
+        let origin = reqwest::Url::parse(&self.api_base)
+            .map_err(|error| refused(format!("API origin {:?}: {error}", self.api_base)))?
+            .origin();
+        if next.origin() != origin {
+            return Err(refused(format!("{next} is outside {}", self.api_base)));
+        }
+        if visited.contains(&next) {
+            return Err(refused(format!("{next} was already visited")));
+        }
+        Ok(next)
     }
 
     async fn send_authed_as<B>(
