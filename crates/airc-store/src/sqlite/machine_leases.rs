@@ -31,11 +31,7 @@ impl SqliteEventStore {
                 .await?
             {
                 let held = stored_lease(held)?;
-                return Ok(if held.request_id == lease.request_id {
-                    LeaseAcquire::Granted
-                } else {
-                    LeaseAcquire::Held(held)
-                });
+                return Ok(held.answer(&lease));
             }
         }
         Err(StoreError::NotFound(

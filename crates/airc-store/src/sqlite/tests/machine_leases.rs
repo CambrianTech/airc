@@ -27,6 +27,16 @@ async fn holds_one_holder_per_resource(store: &dyn EventStore) {
         LeaseAcquire::Granted,
         "the same request delivered twice is the same grant"
     );
+    let same_id_other_holder = StoredLease {
+        holder_pid: 99,
+        holder_started: 7,
+        ..first.clone()
+    };
+    assert_eq!(
+        store.try_acquire_lease(same_id_other_holder).await.unwrap(),
+        LeaseAcquire::Conflicting(first.clone()),
+        "the same request id from another holder conflicts: never a grant, the row unchanged"
+    );
     let second = lease("deploy:continuum", 42, 2);
     assert_eq!(
         store.try_acquire_lease(second.clone()).await.unwrap(),

@@ -43,6 +43,9 @@ pub enum Acquired {
     },
     /// Its holder had ended, so the lease passed to this request.
     TookOver { from: StoredLease, by: ReleasedBy },
+    /// This request id already holds it for another holder: conflicting input, refused; the lease is
+    /// unchanged.
+    Conflicting(StoredLease),
 }
 
 /// How a holder's pid is read: the OS in production ([`OsProbe`]); a test injects the reads it
@@ -78,6 +81,7 @@ pub async fn acquire(
     let held = match store.try_acquire_lease(lease.clone()).await? {
         LeaseAcquire::Granted => return Ok(Acquired::Granted),
         LeaseAcquire::Held(held) => held,
+        LeaseAcquire::Conflicting(held) => return Ok(Acquired::Conflicting(held)),
     };
     match liveness(probe, &held) {
         Liveness::Running => return Ok(Acquired::Held(held)),
@@ -99,6 +103,7 @@ pub async fn acquire(
     match store.try_acquire_lease(lease).await? {
         LeaseAcquire::Granted => Ok(Acquired::Granted),
         LeaseAcquire::Held(now_held) => Ok(Acquired::Held(now_held)),
+        LeaseAcquire::Conflicting(now_held) => Ok(Acquired::Conflicting(now_held)),
     }
 }
 

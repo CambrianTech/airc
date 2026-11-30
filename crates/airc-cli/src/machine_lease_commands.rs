@@ -34,6 +34,11 @@ pub enum LeaseRefused {
     NoHolder(u32),
     #[error("{0}: a lease needs a holder that can be observed")]
     HolderUnobservable(Unobservable),
+    #[error("request {} already holds {resource} for pid {}: the same request id from another process is conflicting input", .lease.request_id, .lease.holder_pid)]
+    Conflicting {
+        resource: String,
+        lease: StoredLease,
+    },
     #[error("request {request_id} does not hold {resource}")]
     NotHolder { resource: String, request_id: Uuid },
 }
@@ -44,6 +49,7 @@ pub fn command_exit_code(error: &(dyn Error + 'static)) -> Option<u8> {
         LeaseRefused::Held { .. } | LeaseRefused::HeldUnobserved { .. } => Some(HELD_EXIT),
         LeaseRefused::NoHolder(_)
         | LeaseRefused::HolderUnobservable(_)
+        | LeaseRefused::Conflicting { .. }
         | LeaseRefused::NotHolder { .. } => Some(1),
     }
 }
@@ -83,6 +89,9 @@ async fn run_on(store: &dyn EventStore, action: LeaseAction) -> Result<(), Box<d
                     request.request_id, from.holder_pid
                 ),
                 Acquired::Held(lease) => return Err(LeaseRefused::Held { resource, lease }.into()),
+                Acquired::Conflicting(lease) => {
+                    return Err(LeaseRefused::Conflicting { resource, lease }.into())
+                }
                 Acquired::HeldUnobserved {
                     lease,
                     unobservable,

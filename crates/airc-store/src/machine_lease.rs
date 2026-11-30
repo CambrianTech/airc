@@ -21,8 +21,28 @@ pub struct StoredLease {
 /// What an acquire found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LeaseAcquire {
-    /// The resource was free, or already this request's (a duplicate delivery).
+    /// The resource was free, or already this request's for this same holder (a duplicate delivery).
     Granted,
     /// Another request holds it.
     Held(StoredLease),
+    /// This request id holds it for another holder: conflicting input, never a grant (Codex on #1705:
+    /// a retry from another process with the same id would otherwise succeed while the row still
+    /// names the first).
+    Conflicting(StoredLease),
+}
+
+impl StoredLease {
+    /// What `request` finds against this lease, already held for the same resource: one rule for
+    /// both backends.
+    pub fn answer(&self, request: &StoredLease) -> LeaseAcquire {
+        if self.request_id != request.request_id {
+            LeaseAcquire::Held(self.clone())
+        } else if (self.holder_pid, self.holder_started)
+            == (request.holder_pid, request.holder_started)
+        {
+            LeaseAcquire::Granted
+        } else {
+            LeaseAcquire::Conflicting(self.clone())
+        }
+    }
 }

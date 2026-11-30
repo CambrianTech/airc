@@ -445,8 +445,7 @@ impl EventStore for InMemoryEventStore {
             .lock()
             .map_err(|_| StoreError::LockPoisoned)?;
         match leases.get(&lease.resource) {
-            Some(held) if held.request_id == lease.request_id => Ok(LeaseAcquire::Granted),
-            Some(held) => Ok(LeaseAcquire::Held(held.clone())),
+            Some(held) => Ok(held.answer(&lease)),
             None => {
                 leases.insert(lease.resource.clone(), lease);
                 Ok(LeaseAcquire::Granted)

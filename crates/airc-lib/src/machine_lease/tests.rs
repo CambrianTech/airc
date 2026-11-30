@@ -169,3 +169,31 @@ async fn an_unobservable_holder_keeps_its_lease_and_a_confirmed_exit_passes_it()
         other => panic!("test: expected TookOver on a gone pid, got {other:?}"),
     }
 }
+
+// what this catches (Codex on #1705): a retry of one request id from another live process taken
+// as the same grant while the lease still names the first process.
+#[tokio::test]
+async fn the_same_request_id_from_another_holder_is_refused() {
+    let store = airc_store::memory::InMemoryEventStore::new();
+    let holder = me();
+    assert_eq!(
+        acquire(&store, &OsProbe, &request("gpu:1", holder, 1), 10)
+            .await
+            .unwrap(),
+        Acquired::Granted
+    );
+    let other = Incarnation {
+        pid: holder.pid.wrapping_add(1),
+        started: holder.started,
+    };
+    match acquire(&store, &OsProbe, &request("gpu:1", other, 1), 20)
+        .await
+        .unwrap()
+    {
+        Acquired::Conflicting(lease) => assert_eq!(
+            (lease.holder_pid, lease.holder_started),
+            (holder.pid, holder.started)
+        ),
+        other => panic!("test: expected Conflicting, got {other:?}"),
+    }
+}
