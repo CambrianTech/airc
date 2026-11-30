@@ -54,6 +54,12 @@ use crate::{PeerId, RoomId};
 /// (the local store of an attached scope never sees foreign peers' cards).
 pub const PEER_IDENTITY_STATE_KEY: &str = "identity.card";
 
+/// The well-known `scoped_state` key, under [`ScopeRef::UserInRoom`] (this peer, a room), holding the identity this
+/// scope last sent into that room (serialized [`crate::identity::Identity`] JSON). A card is state, not an event: an
+/// emit whose identity equals what the room already has from this peer sends nothing (card 79ca15dc), so a join, a
+/// re-join or a republish costs a frame only where the card is new or changed.
+pub const IDENTITY_SENT_STATE_KEY: &str = "identity.sent";
+
 /// What a piece of scoped state is attached to.
 ///
 /// The typed handle consumers pass to airc-lib; encodes to / decodes
