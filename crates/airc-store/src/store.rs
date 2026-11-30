@@ -7,10 +7,12 @@
 use async_trait::async_trait;
 
 use airc_core::{RoomId, TranscriptCursor, TranscriptEvent};
+use uuid::Uuid;
 
 use crate::beacon::StoredBeacon;
 use crate::error::StoreError;
 use crate::local_identity::StoredLocalIdentity;
+use crate::machine_lease::{LeaseAcquire, StoredLease};
 use crate::mesh_identity::StoredMeshIdentity;
 use crate::refresh_lock::StoredRefreshLockOutcome;
 use crate::scoped_state::StoredScopedState;
@@ -243,4 +245,32 @@ pub trait EventStore: crate::history_count::CountHistory + Send + Sync {
 
     /// Release the account-registry refresh lock. Idempotent.
     async fn release_refresh_lock(&self, mesh_identity: &str) -> Result<(), StoreError>;
+
+    /// Take `lease.resource` for `lease`'s holder if it is free, atomically. A lease already held by
+    /// the same request (a duplicate delivery) is `Granted`; one held by another request is
+    /// `Held`, with that holder, for the caller to judge alive or gone (MACHINE-WORKSPACE.md §4).
+    async fn try_acquire_lease(&self, lease: StoredLease) -> Result<LeaseAcquire, StoreError>;
+
+    /// Replace `held` with `lease`, only if `held` still holds the resource (compare and set on its
+    /// request): the caller proved `held` gone. Returns whether the swap happened.
+    async fn take_over_lease(
+        &self,
+        held: &StoredLease,
+        lease: StoredLease,
+    ) -> Result<bool, StoreError>;
+
+    /// Renew `resource` for `request_id` at `now_ms`. Returns false when that request no longer
+    /// holds it (it was taken over, or released), so a late renewal never revives a lease.
+    async fn renew_lease(
+        &self,
+        resource: &str,
+        request_id: Uuid,
+        now_ms: u64,
+    ) -> Result<bool, StoreError>;
+
+    /// Release `resource` if `request_id` holds it. Returns whether it did.
+    async fn release_lease(&self, resource: &str, request_id: Uuid) -> Result<bool, StoreError>;
+
+    /// The machine's leases, by resource, at most `limit` of them.
+    async fn machine_leases(&self, limit: u64) -> Result<Vec<StoredLease>, StoreError>;
 }

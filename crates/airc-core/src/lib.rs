@@ -47,6 +47,7 @@ pub mod identity;
 pub mod ids;
 pub mod persona;
 pub mod process;
+pub mod process_incarnation;
 pub mod receipt;
 pub mod retention;
 pub mod scoped_state;

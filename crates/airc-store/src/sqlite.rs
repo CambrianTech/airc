@@ -774,6 +774,7 @@ pub(crate) fn from_model(m: event::Model) -> Result<TranscriptEvent, StoreError>
 fn _json_value_keepalive(_: JsonValue) {}
 
 mod event_store;
+mod machine_leases;
 #[cfg(test)]
 mod tests;
 mod trust_ops;

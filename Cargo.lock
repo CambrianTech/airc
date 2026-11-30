@@ -264,12 +264,14 @@ dependencies = [
 name = "airc-core"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "regex",
  "schemars 0.8.22",
  "serde",
  "serde_json",
  "tempfile",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

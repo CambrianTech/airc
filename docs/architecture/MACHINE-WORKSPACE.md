@@ -210,8 +210,11 @@ They are `WorkEvent` variants (event.rs), with their arms in `codec/mod.rs`, `he
 
 ## 10. Slices, in order
 
-1. The lease table and the lifecycle events (§4, §7), with `airc lease acquire|renew|release`.
-2. The queue and `airc job run` (§3), aging and standing grants.
+1. The lease table and the holder as an incarnation (§4), with `airc lease acquire|renew|release|list`:
+   a lease ends when its holder's pid and start time no longer name a running process.
+2. The queue and `airc job run` (§3), aging and standing grants, with the lifecycle events (§7) and
+   the process-group rule (§4): a job is the runner's, which keeps its lease until the job's whole
+   process group has ended, so the events and the group arrive with the first holder that spawns.
 3. Ports (§5), then continuum's `ports.rs` moves onto it.
 4. Warm snapshots (§6) with the copy-on-write probe, and card checkouts cloned from them, keyed by (card, mind) for shared branches (§6a).
 5. continuum adopts deploys and builds (§8); the deploy claim and the build windows are deleted.

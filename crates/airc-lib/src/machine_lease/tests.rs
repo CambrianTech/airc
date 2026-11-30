@@ -1,0 +1,83 @@
+use super::*;
+
+fn request(resource: &str, holder: Incarnation, id: u128) -> LeaseRequest {
+    LeaseRequest {
+        resource: resource.into(),
+        holder,
+        request_id: Uuid::from_u128(id),
+    }
+}
+
+fn me() -> Incarnation {
+    Incarnation::current().expect("test: this process has an incarnation")
+}
+
+// what this catches: a running holder's exclusive resource handed to a second request.
+#[tokio::test]
+async fn a_running_holder_keeps_its_lease() {
+    let store = airc_store::memory::InMemoryEventStore::new();
+    assert_eq!(
+        acquire(&store, &request("deploy:continuum", me(), 1), 10)
+            .await
+            .unwrap(),
+        Acquired::Granted
+    );
+    match acquire(&store, &request("deploy:continuum", me(), 2), 20)
+        .await
+        .unwrap()
+    {
+        Acquired::Held(held) => assert_eq!(
+            held.request_id,
+            Uuid::from_u128(1),
+            "the running holder keeps it"
+        ),
+        other => panic!("test: expected Held, got {other:?}"),
+    }
+}
+
+// what this catches (Codex on #1703: PID reuse, a dead holder): a lease kept forever by a holder that
+// ended, or by a pid the OS reused for another process. A holder whose incarnation is not running is
+// taken over, typed HolderExited, and its late renewal is refused.
+#[tokio::test]
+async fn a_holder_that_ended_is_taken_over_and_cannot_renew() {
+    let store = airc_store::memory::InMemoryEventStore::new();
+    let gone = Incarnation {
+        pid: me().pid,
+        started: me().started.wrapping_sub(1),
+    }; // the same pid, another process
+    assert_eq!(
+        acquire(&store, &request("gpu:0", gone, 1), 10)
+            .await
+            .unwrap(),
+        Acquired::Granted
+    );
+    match acquire(&store, &request("gpu:0", me(), 2), 20)
+        .await
+        .unwrap()
+    {
+        Acquired::TookOver { from, by } => {
+            assert_eq!(
+                (from.request_id, by),
+                (Uuid::from_u128(1), ReleasedBy::HolderExited)
+            );
+        }
+        other => panic!("test: expected TookOver, got {other:?}"),
+    }
+    assert!(
+        !renew(&store, "gpu:0", Uuid::from_u128(1), 30)
+            .await
+            .unwrap(),
+        "the taken-over holder cannot renew"
+    );
+    assert!(
+        renew(&store, "gpu:0", Uuid::from_u128(2), 30)
+            .await
+            .unwrap(),
+        "the new holder renews"
+    );
+    assert!(release(&store, "gpu:0", Uuid::from_u128(2)).await.unwrap());
+    assert!(
+        list(&store, 10).await.unwrap().is_empty(),
+        "released, nothing is held"
+    );
+}

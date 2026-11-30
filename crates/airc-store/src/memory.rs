@@ -13,6 +13,7 @@ use crate::beacon::StoredBeacon;
 use crate::error::StoreError;
 use crate::history_count::CountHistory;
 use crate::local_identity::StoredLocalIdentity;
+use crate::machine_lease::{LeaseAcquire, StoredLease};
 use crate::mesh_identity::StoredMeshIdentity;
 use crate::refresh_lock::{StoredRefreshLock, StoredRefreshLockOutcome};
 use crate::scoped_state::StoredScopedState;
@@ -49,6 +50,7 @@ pub struct InMemoryEventStore {
     mesh_identities: Mutex<BTreeMap<String, StoredMeshIdentity>>,
     beacons: Mutex<BTreeMap<(String, Uuid), StoredBeacon>>,
     refresh_locks: Mutex<BTreeMap<String, StoredRefreshLock>>,
+    machine_leases: Mutex<BTreeMap<String, StoredLease>>,
     scoped_state: Mutex<BTreeMap<(String, String), StoredScopedState>>,
 }
 
@@ -62,6 +64,7 @@ impl InMemoryEventStore {
             mesh_identities: Mutex::new(BTreeMap::new()),
             beacons: Mutex::new(BTreeMap::new()),
             refresh_locks: Mutex::new(BTreeMap::new()),
+            machine_leases: Mutex::new(BTreeMap::new()),
             scoped_state: Mutex::new(BTreeMap::new()),
         }
     }
@@ -434,6 +437,81 @@ impl EventStore for InMemoryEventStore {
             .map_err(|_| StoreError::LockPoisoned)?;
         locks.remove(mesh_identity);
         Ok(())
+    }
+
+    async fn try_acquire_lease(&self, lease: StoredLease) -> Result<LeaseAcquire, StoreError> {
+        let mut leases = self
+            .machine_leases
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?;
+        match leases.get(&lease.resource) {
+            Some(held) if held.request_id == lease.request_id => Ok(LeaseAcquire::Granted),
+            Some(held) => Ok(LeaseAcquire::Held(held.clone())),
+            None => {
+                leases.insert(lease.resource.clone(), lease);
+                Ok(LeaseAcquire::Granted)
+            }
+        }
+    }
+
+    async fn take_over_lease(
+        &self,
+        held: &StoredLease,
+        lease: StoredLease,
+    ) -> Result<bool, StoreError> {
+        let mut leases = self
+            .machine_leases
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?;
+        let still_held = leases
+            .get(&held.resource)
+            .is_some_and(|current| current.request_id == held.request_id);
+        if still_held {
+            leases.insert(lease.resource.clone(), lease);
+        }
+        Ok(still_held)
+    }
+
+    async fn renew_lease(
+        &self,
+        resource: &str,
+        request_id: Uuid,
+        now_ms: u64,
+    ) -> Result<bool, StoreError> {
+        let mut leases = self
+            .machine_leases
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?;
+        match leases.get_mut(resource) {
+            Some(held) if held.request_id == request_id => {
+                held.renewed_at_ms = now_ms;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    async fn release_lease(&self, resource: &str, request_id: Uuid) -> Result<bool, StoreError> {
+        let mut leases = self
+            .machine_leases
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?;
+        let held = leases
+            .get(resource)
+            .is_some_and(|current| current.request_id == request_id);
+        if held {
+            leases.remove(resource);
+        }
+        Ok(held)
+    }
+
+    async fn machine_leases(&self, limit: u64) -> Result<Vec<StoredLease>, StoreError> {
+        let leases = self
+            .machine_leases
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?;
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX); // unwrap_or: a limit past the address space is no limit
+        Ok(leases.values().take(limit).cloned().collect())
     }
 }
 

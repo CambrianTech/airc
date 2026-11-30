@@ -640,4 +640,5 @@ async fn runtime_cursor_upserts_by_consumer_id() {
     }
 }
 
+mod machine_leases;
 mod peer_state;
