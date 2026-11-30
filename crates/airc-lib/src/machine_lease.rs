@@ -1,10 +1,12 @@
 //! Machine leases: one exclusive resource on this machine, one holder (MACHINE-WORKSPACE.md §4,
 //! card ff5d9be8). The store swaps holders atomically; this decides who may be taken over: a holder
-//! is its incarnation (pid and start time), and only one no longer running is replaced, so a lease
-//! ends because its holder ended, never because a timer guessed. A holder that spawns children is
-//! the job runner's (slice 2), which keeps its lease until its whole process group has ended.
+//! is its incarnation (pid and start time), and only one the OS says has ended is replaced, so a
+//! lease ends because its holder ended, never because a timer guessed, and never because a read
+//! could not tell (Codex on #1705: an access-denied read keeps the lease). A holder that spawns
+//! children is the job runner's (slice 2), which keeps its lease until its whole process group has
+//! ended.
 
-use airc_core::process_incarnation::Incarnation;
+use airc_core::process_incarnation::{Incarnation, Liveness, Observed, Unobservable};
 use airc_store::{EventStore, LeaseAcquire, StoreError, StoredLease};
 use uuid::Uuid;
 
@@ -33,13 +35,35 @@ pub enum Acquired {
     Granted,
     /// A running holder has it.
     Held(StoredLease),
+    /// Its holder could not be observed, so it keeps the lease: nothing is concluded from a read
+    /// that could not tell.
+    HeldUnobserved {
+        lease: StoredLease,
+        unobservable: Unobservable,
+    },
     /// Its holder had ended, so the lease passed to this request.
     TookOver { from: StoredLease, by: ReleasedBy },
+}
+
+/// How a holder's pid is read: the OS in production ([`OsProbe`]); a test injects the reads it
+/// needs (an access-denied one) rather than finding a process it cannot see.
+pub trait HolderProbe: Sync {
+    fn observe(&self, pid: u32) -> Observed;
+}
+
+/// The OS's own answer.
+pub struct OsProbe;
+
+impl HolderProbe for OsProbe {
+    fn observe(&self, pid: u32) -> Observed {
+        Incarnation::observe(pid)
+    }
 }
 
 /// Ask for `request.resource` at `now_ms`.
 pub async fn acquire(
     store: &dyn EventStore,
+    probe: &dyn HolderProbe,
     request: &LeaseRequest,
     now_ms: u64,
 ) -> Result<Acquired, StoreError> {
@@ -55,8 +79,15 @@ pub async fn acquire(
         LeaseAcquire::Granted => return Ok(Acquired::Granted),
         LeaseAcquire::Held(held) => held,
     };
-    if holder_of(&held).is_running() {
-        return Ok(Acquired::Held(held));
+    match liveness(probe, &held) {
+        Liveness::Running => return Ok(Acquired::Held(held)),
+        Liveness::Unknown(unobservable) => {
+            return Ok(Acquired::HeldUnobserved {
+                lease: held,
+                unobservable,
+            })
+        }
+        Liveness::Ended => {}
     }
     if store.take_over_lease(&held, lease.clone()).await? {
         return Ok(Acquired::TookOver {
@@ -64,7 +95,7 @@ pub async fn acquire(
             by: ReleasedBy::HolderExited,
         });
     }
-    // Another request took it over first: whoever holds it now is judged the same way.
+    // Another request took it over first: whoever holds it now is judged the same way next time.
     match store.try_acquire_lease(lease).await? {
         LeaseAcquire::Granted => Ok(Acquired::Granted),
         LeaseAcquire::Held(now_held) => Ok(Acquired::Held(now_held)),
@@ -91,27 +122,29 @@ pub async fn release(
     store.release_lease(resource, request_id).await
 }
 
-/// The machine's leases, at most `limit`, each with whether its holder is still running.
+/// The machine's leases, at most `limit`, each with its holder's liveness.
 pub async fn list(
     store: &dyn EventStore,
+    probe: &dyn HolderProbe,
     limit: u64,
-) -> Result<Vec<(StoredLease, bool)>, StoreError> {
+) -> Result<Vec<(StoredLease, Liveness)>, StoreError> {
     Ok(store
         .machine_leases(limit)
         .await?
         .into_iter()
         .map(|lease| {
-            let running = holder_of(&lease).is_running();
-            (lease, running)
+            let liveness = liveness(probe, &lease);
+            (lease, liveness)
         })
         .collect())
 }
 
-fn holder_of(lease: &StoredLease) -> Incarnation {
-    Incarnation {
+fn liveness(probe: &dyn HolderProbe, lease: &StoredLease) -> Liveness {
+    let holder = Incarnation {
         pid: lease.holder_pid,
         started: lease.holder_started,
-    }
+    };
+    holder.liveness_from(probe.observe(holder.pid))
 }
 
 #[cfg(test)]

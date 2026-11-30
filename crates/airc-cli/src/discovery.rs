@@ -128,11 +128,15 @@ pub fn forget(project_root_or_home: &Path) {
     }
 }
 
-/// Whether a process with `pid` is running, read by the one owner of process liveness
-/// (`airc_core::process_incarnation`). A daemon another OS user owns is out of view by construction:
+/// Whether a process with `pid` may be running, read by the one owner of process liveness
+/// (`airc_core::process_incarnation`): only the OS saying the pid is gone drops a daemon's file; a
+/// read that could not tell keeps it. A daemon another OS user owns is out of view by construction:
 /// the discovery dir is per user.
 fn pid_alive(pid: u32) -> bool {
-    airc_core::process_incarnation::Incarnation::of(pid).is_some()
+    !matches!(
+        airc_core::process_incarnation::Incarnation::observe(pid),
+        airc_core::process_incarnation::Observed::Gone
+    )
 }
 
 /// Read every `.json` file in the discovery dir, drop the ones whose

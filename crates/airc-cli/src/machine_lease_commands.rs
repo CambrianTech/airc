@@ -4,8 +4,8 @@
 use std::error::Error;
 use std::path::Path;
 
-use airc_core::process_incarnation::Incarnation;
-use airc_lib::machine_lease::{self, Acquired, LeaseRequest};
+use airc_core::process_incarnation::{Incarnation, Liveness, Observed, Unobservable};
+use airc_lib::machine_lease::{self, Acquired, LeaseRequest, OsProbe};
 use airc_store::{EventStore, SqliteEventStore, StoredLease};
 use uuid::Uuid;
 
@@ -24,8 +24,16 @@ pub enum LeaseRefused {
         resource: String,
         lease: StoredLease,
     },
+    #[error("{resource} is held by pid {} (request {}), whose process could not be observed ({unobservable}); the lease stays until its exit is confirmed", .lease.holder_pid, .lease.request_id)]
+    HeldUnobserved {
+        resource: String,
+        lease: StoredLease,
+        unobservable: Unobservable,
+    },
     #[error("no running process has pid {0}: a lease needs a live holder")]
     NoHolder(u32),
+    #[error("{0}: a lease needs a holder that can be observed")]
+    HolderUnobservable(Unobservable),
     #[error("request {request_id} does not hold {resource}")]
     NotHolder { resource: String, request_id: Uuid },
 }
@@ -33,8 +41,10 @@ pub enum LeaseRefused {
 /// The exit status for `error` when it is a lease refusal: 75 for a held resource, 1 otherwise.
 pub fn command_exit_code(error: &(dyn Error + 'static)) -> Option<u8> {
     match error.downcast_ref::<LeaseRefused>()? {
-        LeaseRefused::Held { .. } => Some(HELD_EXIT),
-        LeaseRefused::NoHolder(_) | LeaseRefused::NotHolder { .. } => Some(1),
+        LeaseRefused::Held { .. } | LeaseRefused::HeldUnobserved { .. } => Some(HELD_EXIT),
+        LeaseRefused::NoHolder(_)
+        | LeaseRefused::HolderUnobservable(_)
+        | LeaseRefused::NotHolder { .. } => Some(1),
     }
 }
 
@@ -52,13 +62,19 @@ async fn run_on(store: &dyn EventStore, action: LeaseAction) -> Result<(), Box<d
             holder_pid,
             request_id,
         } => {
-            let holder = Incarnation::of(holder_pid).ok_or(LeaseRefused::NoHolder(holder_pid))?;
+            let holder = match Incarnation::observe(holder_pid) {
+                Observed::Running(holder) => holder,
+                Observed::Gone => return Err(LeaseRefused::NoHolder(holder_pid).into()),
+                Observed::Unobservable(unobservable) => {
+                    return Err(LeaseRefused::HolderUnobservable(unobservable).into())
+                }
+            };
             let request = LeaseRequest {
                 resource: resource.clone(),
                 holder,
                 request_id: request_id.unwrap_or_else(Uuid::new_v4),
             };
-            match machine_lease::acquire(store, &request, now_ms()).await? {
+            match machine_lease::acquire(store, &OsProbe, &request, now_ms()).await? {
                 Acquired::Granted => {
                     println!("granted {resource} request_id={}", request.request_id)
                 }
@@ -67,6 +83,17 @@ async fn run_on(store: &dyn EventStore, action: LeaseAction) -> Result<(), Box<d
                     request.request_id, from.holder_pid
                 ),
                 Acquired::Held(lease) => return Err(LeaseRefused::Held { resource, lease }.into()),
+                Acquired::HeldUnobserved {
+                    lease,
+                    unobservable,
+                } => {
+                    return Err(LeaseRefused::HeldUnobserved {
+                        resource,
+                        lease,
+                        unobservable,
+                    }
+                    .into())
+                }
             }
         }
         LeaseAction::Renew {
@@ -96,12 +123,17 @@ async fn run_on(store: &dyn EventStore, action: LeaseAction) -> Result<(), Box<d
             println!("released {resource} request_id={request_id}");
         }
         LeaseAction::List { limit } => {
-            for (lease, running) in machine_lease::list(store, limit).await? {
+            for (lease, liveness) in machine_lease::list(store, &OsProbe, limit).await? {
+                let holder = match liveness {
+                    Liveness::Running => "running".to_string(),
+                    Liveness::Ended => "ended".to_string(),
+                    Liveness::Unknown(unobservable) => format!("unknown ({})", unobservable.reason),
+                };
                 println!(
                     "{}  pid={} {}  request_id={}  granted_at_ms={}  renewed_at_ms={}",
                     lease.resource,
                     lease.holder_pid,
-                    if running { "running" } else { "ended" },
+                    holder,
                     lease.request_id,
                     lease.granted_at_ms,
                     lease.renewed_at_ms

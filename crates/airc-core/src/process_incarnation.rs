@@ -1,6 +1,8 @@
 //! A process as one incarnation: its pid AND when it started, so a reused pid is never taken for
 //! the process that held something before it (card ff5d9be8, MACHINE-WORKSPACE.md §4). The logic
-//! is here; each OS file holds only the call that reads a process's start time.
+//! is here; each OS file holds only the call that reads a process's start time, and says which of
+//! three things it learned: the process is there, it is not, or the read could not tell (Codex on
+//! #1705: an access-denied read is not an exit).
 
 use serde::{Deserialize, Serialize};
 
@@ -13,24 +15,81 @@ pub struct Incarnation {
     pub started: u64,
 }
 
+/// A read of a pid that could not tell whether a process has it (access denied, a failed query).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unobservable {
+    pub pid: u32,
+    pub reason: String,
+}
+
+impl std::fmt::Display for Unobservable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "pid {} could not be observed: {}", self.pid, self.reason)
+    }
+}
+
+impl std::error::Error for Unobservable {}
+
+/// What one read of a pid learned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Observed {
+    /// A process has the pid, started then.
+    Running(Incarnation),
+    /// The OS says no process has the pid.
+    Gone,
+    /// The read could not tell.
+    Unobservable(Unobservable),
+}
+
+/// Whether one incarnation is still running.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Liveness {
+    Running,
+    /// Its pid is gone, or a process that started at another time has it.
+    Ended,
+    /// Its pid could not be observed: nothing is concluded from that.
+    Unknown(Unobservable),
+}
+
 impl Incarnation {
     /// This process.
-    pub fn current() -> Option<Self> {
-        Self::of(std::process::id())
-    }
-
-    /// The process `pid` is now, or `None` when no process this user can see has that pid.
-    pub fn of(pid: u32) -> Option<Self> {
-        if pid == 0 {
-            return None;
+    pub fn current() -> Result<Self, Unobservable> {
+        let pid = std::process::id();
+        match Self::observe(pid) {
+            Observed::Running(me) => Ok(me),
+            Observed::Gone => Err(Unobservable {
+                pid,
+                reason: "this process read as gone".into(),
+            }),
+            Observed::Unobservable(unobservable) => Err(unobservable),
         }
-        os::started(pid).map(|started| Self { pid, started })
     }
 
-    /// Whether this incarnation is still running: a process has its pid AND started when it did,
-    /// so a pid the OS reused for another process is not this one.
-    pub fn is_running(&self) -> bool {
-        Self::of(self.pid) == Some(*self)
+    /// What the OS says about `pid` now.
+    pub fn observe(pid: u32) -> Observed {
+        if pid == 0 {
+            return Observed::Gone;
+        }
+        match os::started(pid) {
+            Ok(Some(started)) => Observed::Running(Self { pid, started }),
+            Ok(None) => Observed::Gone,
+            Err(reason) => Observed::Unobservable(Unobservable { pid, reason }),
+        }
+    }
+
+    /// Whether this incarnation still runs: a process has its pid AND started when it did, so a
+    /// pid the OS reused for another process is not this one.
+    pub fn liveness(&self) -> Liveness {
+        self.liveness_from(Self::observe(self.pid))
+    }
+
+    /// This incarnation's liveness, given what a read of its pid learned.
+    pub fn liveness_from(&self, observed: Observed) -> Liveness {
+        match observed {
+            Observed::Running(now) if now == *self => Liveness::Running,
+            Observed::Running(_) | Observed::Gone => Liveness::Ended,
+            Observed::Unobservable(unobservable) => Liveness::Unknown(unobservable),
+        }
     }
 }
 

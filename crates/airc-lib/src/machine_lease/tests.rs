@@ -17,12 +17,12 @@ fn me() -> Incarnation {
 async fn a_running_holder_keeps_its_lease() {
     let store = airc_store::memory::InMemoryEventStore::new();
     assert_eq!(
-        acquire(&store, &request("deploy:continuum", me(), 1), 10)
+        acquire(&store, &OsProbe, &request("deploy:continuum", me(), 1), 10)
             .await
             .unwrap(),
         Acquired::Granted
     );
-    match acquire(&store, &request("deploy:continuum", me(), 2), 20)
+    match acquire(&store, &OsProbe, &request("deploy:continuum", me(), 2), 20)
         .await
         .unwrap()
     {
@@ -46,12 +46,12 @@ async fn a_holder_that_ended_is_taken_over_and_cannot_renew() {
         started: me().started.wrapping_sub(1),
     }; // the same pid, another process
     assert_eq!(
-        acquire(&store, &request("gpu:0", gone, 1), 10)
+        acquire(&store, &OsProbe, &request("gpu:0", gone, 1), 10)
             .await
             .unwrap(),
         Acquired::Granted
     );
-    match acquire(&store, &request("gpu:0", me(), 2), 20)
+    match acquire(&store, &OsProbe, &request("gpu:0", me(), 2), 20)
         .await
         .unwrap()
     {
@@ -77,7 +77,95 @@ async fn a_holder_that_ended_is_taken_over_and_cannot_renew() {
     );
     assert!(release(&store, "gpu:0", Uuid::from_u128(2)).await.unwrap());
     assert!(
-        list(&store, 10).await.unwrap().is_empty(),
+        list(&store, &OsProbe, 10).await.unwrap().is_empty(),
         "released, nothing is held"
     );
+}
+
+/// Every read of a pid answers `observed`.
+struct Answers(Observed);
+
+impl HolderProbe for Answers {
+    fn observe(&self, _pid: u32) -> Observed {
+        self.0.clone()
+    }
+}
+
+// what this catches (Codex on #1705): a holder whose pid could not be read (access denied, a
+// failed query) taken for one that exited, and its lease handed over. The lease stays, typed, and
+// list says Unknown; the same lease passes on a confirmed exit, and on a pid now another process's.
+#[tokio::test]
+async fn an_unobservable_holder_keeps_its_lease_and_a_confirmed_exit_passes_it() {
+    let store = airc_store::memory::InMemoryEventStore::new();
+    let holder = me();
+    assert_eq!(
+        acquire(&store, &OsProbe, &request("deploy:x", holder, 1), 10)
+            .await
+            .unwrap(),
+        Acquired::Granted
+    );
+    let denied = Unobservable {
+        pid: holder.pid,
+        reason: "access denied".into(),
+    };
+    match acquire(
+        &store,
+        &Answers(Observed::Unobservable(denied.clone())),
+        &request("deploy:x", holder, 2),
+        20,
+    )
+    .await
+    .unwrap()
+    {
+        Acquired::HeldUnobserved {
+            lease,
+            unobservable,
+        } => {
+            assert_eq!(
+                (lease.request_id, unobservable),
+                (Uuid::from_u128(1), denied.clone())
+            );
+        }
+        other => panic!("test: expected HeldUnobserved, got {other:?}"),
+    }
+    let listed = list(&store, &Answers(Observed::Unobservable(denied.clone())), 10)
+        .await
+        .unwrap();
+    assert_eq!(listed[0].1, Liveness::Unknown(denied));
+
+    let reused = Incarnation {
+        pid: holder.pid,
+        started: holder.started.wrapping_add(1),
+    };
+    match acquire(
+        &store,
+        &Answers(Observed::Running(reused)),
+        &request("deploy:x", holder, 3),
+        30,
+    )
+    .await
+    .unwrap()
+    {
+        Acquired::TookOver { from, by } => assert_eq!(
+            (from.request_id, by),
+            (Uuid::from_u128(1), ReleasedBy::HolderExited)
+        ),
+        other => panic!("test: expected TookOver on a reused pid, got {other:?}"),
+    }
+    match acquire(
+        &store,
+        &Answers(Observed::Gone),
+        &request("deploy:x", holder, 4),
+        40,
+    )
+    .await
+    .unwrap()
+    {
+        Acquired::TookOver { from, .. } => assert_eq!(
+            from.request_id,
+            Uuid::from_u128(3),
+            "a confirmed exit passes it on"
+        ),
+        other => panic!("test: expected TookOver on a gone pid, got {other:?}"),
+    }
 }
