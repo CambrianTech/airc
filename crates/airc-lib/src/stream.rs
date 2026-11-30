@@ -384,6 +384,29 @@ mod tests {
         assert!(!filter.matches(&event(other, TranscriptKind::Message)));
     }
 
+    // what this catches: a filter that says it selects what is addressed to me letting through a broadcast or a
+    // direct address to another peer (the hooks' "addressed to you" would then wake an agent for anyone's mail).
+    #[test]
+    fn addressed_to_me_selects_only_direct_addresses_to_me() {
+        let room = RoomId::from_u128(0x20);
+        let me = PeerId::from_u128(0xaaaa);
+        let someone_else = PeerId::from_u128(0xbbbb);
+        let filter = EventFilter::new(Rooms::Every, Kinds::Every, Addressed::ToMe(me));
+        let addressed = |target| {
+            let mut ev = event(room, TranscriptKind::Message);
+            ev.target = target;
+            ev
+        };
+
+        assert!(filter.matches(&addressed(MentionTarget::Peer(me))));
+        assert!(!filter.matches(&addressed(MentionTarget::Peer(someone_else))));
+        assert!(!filter.matches(&addressed(MentionTarget::All)));
+        assert!(
+            every_event().matches(&addressed(MentionTarget::Peer(someone_else))),
+            "Anyone selects every addressee"
+        );
+    }
+
     // what this catches: the DISPLAY-only self-echo suppression. An agent's
     // `airc join` feed must not render its own broadcasts back at it (the
     // Monitor-echo noise), but must still show peers — and the default filter
