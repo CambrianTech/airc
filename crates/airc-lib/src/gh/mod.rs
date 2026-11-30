@@ -19,3 +19,7 @@
 pub mod account_registry;
 pub mod client;
 pub mod governor;
+pub mod meter;
+pub mod reqwest_client;
+#[cfg(any(test, feature = "mock"))]
+pub mod scripted_github;

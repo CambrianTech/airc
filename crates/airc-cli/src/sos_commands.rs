@@ -19,7 +19,7 @@
 //!     LOUD — every failure returns a specific `Err`, never a silent
 //!     cache fallthrough, because a broken SOS channel must be visible.
 //!   - the gh governor (`gh_state::reserve_recovery_request` +
-//!     `record_backoff`) is honored so SOS shares the machine-wide gh
+//!     `GhBudget::note_rate_limit`) is honored so SOS shares the machine-wide gh
 //!     budget with the registry loop rather than racing it.
 //!   - the find-or-create-gist-by-marker + local-sentinel shape mirrors
 //!     `airc_lib::gh::account_registry` (which coordinates via gist
@@ -34,7 +34,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::gh_state::{now_seconds, record_backoff, reserve_recovery_request, wait_seconds};
+use airc_lib::gh::governor::{now_seconds, GhBudget};
+
+use crate::gh_state::reserve_recovery_request;
 
 /// Stable gist `description` marker identifying the account's SOS gist.
 /// The find path filters the account's gists by exact match on this.
@@ -291,7 +293,7 @@ fn post_comment(gist_id: &str, body: &str) -> Result<(), Box<dyn Error>> {
 ///     `/rate_limit` is itself free (it does not consume quota), which is
 ///     exactly why it is the right probe for a recovery channel.
 ///   - SECONDARY / abuse limit — surfaced as `retry-after`, already
-///     recorded into the shared governor by `record_backoff`. It is
+///     recorded into the shared governor by `GhBudget::note_rate_limit`. It is
 ///     authoritative and outranks any pacing we compute.
 ///
 /// A budget we could not read is announced, never silently defaulted: the
@@ -300,7 +302,7 @@ fn post_comment(gist_id: &str, body: &str) -> Result<(), Box<dyn Error>> {
 /// indistinguishable from "healthy".
 fn next_poll_interval() -> (Duration, String) {
     let now = now_seconds();
-    let backoff = wait_seconds(now);
+    let backoff = GhBudget::account_default().backoff_wait_secs(now);
     if backoff > 0 {
         // Secondary limit / explicit retry-after wins outright.
         let secs = (backoff as u64).max(WATCH_POLL_FLOOR.as_secs());
@@ -569,7 +571,7 @@ fn gh_capture(args: &[&str], stdin: Option<&str>) -> Result<String, Box<dyn Erro
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     // Feed GitHub's own rate-limit signal back into the shared governor.
-    record_backoff(&format!("{stderr}{stdout}"));
+    GhBudget::account_default().note_rate_limit(&format!("{stderr}{stdout}"));
     if !output.status.success() {
         return Err(format!(
             "airc sos: `gh {}` failed: {}",

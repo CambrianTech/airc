@@ -229,7 +229,7 @@ mod ownership_tests {
             include_str!("../../airc-cli/src/client_id.rs"),
             include_str!("../../airc-cli/src/doctor/binary.rs"),
             include_str!("../../airc-cli/src/gh_commands.rs"),
-            include_str!("../../airc-cli/src/gh_reqwest.rs"),
+            include_str!("../../airc-lib/src/gh/reqwest_client.rs"),
             include_str!("../../airc-cli/src/sos_commands.rs"),
             include_str!("../../airc-cli/src/work_commands_gh.rs"),
             include_str!("../../airc-cli/src/work_commands_git.rs"),

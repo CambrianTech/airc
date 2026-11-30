@@ -42,10 +42,10 @@ mod envelope_cli;
 mod event_render;
 mod events_cli;
 mod events_commands;
+mod gh_backend;
 mod gh_cli;
 mod gh_client;
 mod gh_commands;
-mod gh_reqwest;
 mod gh_state;
 mod gist_cli;
 mod gist_commands;
@@ -237,6 +237,9 @@ fn exit_code(result: Result<(), Box<dyn std::error::Error>>) -> ExitCode {
                 return ExitCode::from(code);
             }
             if let Some(code) = identity_commands::command_exit_code(error.as_ref()) {
+                return ExitCode::from(code);
+            }
+            if let Some(code) = gh_commands::command_exit_code(error.as_ref()) {
                 return ExitCode::from(code);
             }
             #[cfg(windows)]

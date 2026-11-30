@@ -81,8 +81,8 @@ pub async fn run(
     // knows which impl it's on. Card c1090a24: the impl is selected
     // by production_gh_client — ReqwestGhClient by default (no
     // per-call gh spawn), ShellGhClient only via explicit
-    // AIRC_GH_BACKEND=shell or a loudly-warned construction fallback.
-    let gh = crate::gh_reqwest::production_gh_client();
+    // AIRC_GH_BACKEND=shell; either way governed (card 73e67eb6).
+    let gh = crate::gh_backend::production_gh_client(airc_lib::gh::governor::GhClass::Interactive)?;
 
     let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
