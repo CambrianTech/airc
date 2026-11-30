@@ -35,7 +35,7 @@ use airc_core::RoomId;
 
 use crate::error::AircError;
 use crate::room::Room;
-use crate::stream::EventFilter;
+use crate::stream::{EventFilter, RoomSet, Rooms};
 use crate::Airc;
 
 const SUBSCRIPTIONS_VERSION: u32 = 1;
@@ -651,10 +651,12 @@ impl Airc {
         &self,
         mut filter: EventFilter,
     ) -> Result<EventFilter, AircError> {
-        if filter.channel.is_some() || !filter.channels.is_empty() {
+        if !matches!(filter.rooms, Rooms::Every) {
             return Ok(filter);
         }
-        filter.channels = self.subscribed_room_ids().await?.into_iter().collect();
+        if let Some(rooms) = RoomSet::new(self.subscribed_room_ids().await?.into_iter().collect()) {
+            filter.rooms = Rooms::Set(rooms);
+        }
         Ok(filter)
     }
 

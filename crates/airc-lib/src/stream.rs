@@ -5,7 +5,8 @@ use std::task::{Context, Poll};
 
 use airc_core::transcript::TranscriptKind;
 use airc_core::{
-    ClientId, HeaderFilter, PeerId, RoomId, SelfFilter, TranscriptCursor, TranscriptEvent,
+    ClientId, HeaderFilter, MentionTarget, PeerId, RoomId, SelfFilter, TranscriptCursor,
+    TranscriptEvent,
 };
 use futures::stream::Stream;
 use tokio::sync::{broadcast, mpsc};
@@ -125,29 +126,120 @@ impl std::error::Error for LiveLag {}
 
 /// Consumer-facing filter over persisted transcript events.
 ///
-/// This intentionally mirrors the wire-level subscription shape but
-/// operates on `TranscriptEvent`, which is what hooks, monitors, and
-/// Continuum consume after signatures have been verified and frames
-/// have crossed into the durable store.
+/// Every field a consumer selects on is required and typed (card 79ca15dc; Joel, 2026-11-30: "routing fields we use to
+/// filter need to be required not optional ... you can still default on the cli and other api callers"). There is no
+/// `Default` and no field whose absence means "everything": a caller states the rooms, the kinds and the addressee it
+/// wants, so a feed selects at the source and nothing downstream parses or drops text. "The current room" is resolved
+/// by the caller (the CLI) before a filter is built.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventFilter {
-    pub channel: Option<RoomId>,
-    pub channels: HashSet<RoomId>,
-    pub kinds: BTreeSet<TranscriptKind>,
+    pub rooms: Rooms,
+    pub kinds: Kinds,
+    pub addressed: Addressed,
     pub headers_filter: HeaderFilter,
-    /// DISPLAY-only suppression of the receiver's own broadcasts. `None`
-    /// (the default) shows everything — so RAG, Continuum, and any other
-    /// consumer that does not opt in is completely unaffected. Only a live
-    /// display feed (e.g. `airc join`) sets this, and only to stop
-    /// rendering its own sends back at itself. Suppression is purely a
-    /// view concern: events are durably stored BEFORE any filter runs, and
-    /// `page_recent` (the persona-RAG path) applies no `EventFilter` at
-    /// all, so a persona always retains its own turns in recall.
-    pub self_echo: Option<SelfEcho>,
+    /// DISPLAY-only suppression of the receiver's own broadcasts: only a live display feed (e.g. `airc join`) hides
+    /// its own sends; events are durably stored before any filter runs, and `page_recent` applies none.
+    pub echo: Echo,
+}
+
+/// Which rooms a filter selects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rooms {
+    One(RoomId),
+    /// Two or more rooms (never empty: see [`RoomSet::new`]).
+    Set(RoomSet),
+    /// Every room the stream carries (the scope's subscriptions).
+    Every,
+}
+
+impl Rooms {
+    /// The single room a store read can be narrowed to at the source; `None` for a set or every room, which the
+    /// caller's `matches` then selects.
+    pub fn single(&self) -> Option<RoomId> {
+        match self {
+            Self::One(room) => Some(*room),
+            Self::Set(_) | Self::Every => None,
+        }
+    }
+}
+
+/// A non-empty set of rooms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomSet(HashSet<RoomId>);
+
+impl RoomSet {
+    /// `None` for an empty set: a filter over no room is a caller's mistake, never "every room".
+    pub fn new(rooms: HashSet<RoomId>) -> Option<Self> {
+        match rooms.is_empty() {
+            true => None,
+            false => Some(Self(rooms)),
+        }
+    }
+
+    pub fn contains(&self, room: &RoomId) -> bool {
+        self.0.contains(room)
+    }
+}
+
+/// Which transcript kinds a filter selects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Kinds {
+    /// These kinds only (never empty: see [`KindSet::new`]).
+    Only(KindSet),
+    Every,
+}
+
+/// A non-empty set of transcript kinds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KindSet(BTreeSet<TranscriptKind>);
+
+impl KindSet {
+    /// `None` for an empty set: selecting no kind is a caller's mistake, never "every kind".
+    pub fn new(kinds: BTreeSet<TranscriptKind>) -> Option<Self> {
+        match kinds.is_empty() {
+            true => None,
+            false => Some(Self(kinds)),
+        }
+    }
+
+    pub fn contains(&self, kind: &TranscriptKind) -> bool {
+        self.0.contains(kind)
+    }
+
+    /// The set holding exactly `kind` (non-empty by construction).
+    pub fn one(kind: TranscriptKind) -> Self {
+        Self(BTreeSet::from([kind]))
+    }
+
+    /// This set plus `kind`.
+    pub fn with(mut self, kind: TranscriptKind) -> Self {
+        self.0.insert(kind);
+        self
+    }
+
+    pub fn kinds(&self) -> &BTreeSet<TranscriptKind> {
+        &self.0
+    }
+}
+
+/// Whom the events a filter selects are addressed to (the event's [`MentionTarget`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Addressed {
+    /// Only events addressed to this peer directly.
+    ToMe(PeerId),
+    /// Any addressee: broadcasts, direct addresses to anyone, cross-room references.
+    Anyone,
+}
+
+/// Whether a display feed shows the receiver's own sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Echo {
+    Shown,
+    Hidden(SelfEcho),
 }
 
 /// Receiver identity + policy for hiding the receiver's own events from a
-/// display feed. See [`EventFilter::self_echo`] — display-only, never a
+/// display feed. See [`EventFilter::echo`] — display-only, never a
 /// persistence or RAG concern.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SelfEcho {
@@ -156,35 +248,37 @@ pub struct SelfEcho {
     pub filter: SelfFilter,
 }
 
-impl Default for EventFilter {
-    fn default() -> Self {
+impl EventFilter {
+    /// A filter over `rooms`, `kinds` and `addressed`, every header and the receiver's own sends shown: each field
+    /// stated by the caller.
+    pub fn new(rooms: Rooms, kinds: Kinds, addressed: Addressed) -> Self {
         Self {
-            channel: None,
-            channels: HashSet::new(),
-            kinds: BTreeSet::new(),
+            rooms,
+            kinds,
+            addressed,
             headers_filter: HeaderFilter::Any,
-            self_echo: None,
+            echo: Echo::Shown,
         }
     }
-}
 
-impl EventFilter {
-    pub fn current_room() -> Self {
-        Self::default()
+    /// Only events whose headers match `headers_filter`.
+    pub fn with_headers(mut self, headers_filter: HeaderFilter) -> Self {
+        self.headers_filter = headers_filter;
+        self
     }
 
     /// Opt this (display) feed into suppressing the receiver's own
     /// broadcasts. Use [`SelfFilter::ExcludeSamePeer`] for an agent's own
     /// live feed (hide all of my sends regardless of which CLI process
     /// emitted them) or [`SelfFilter::ExcludeSameClient`] to keep cross-tab
-    /// visibility. Builder so existing call sites are untouched.
+    /// visibility.
     pub fn excluding_self_echo(
         mut self,
         peer_id: PeerId,
         client_id: ClientId,
         filter: SelfFilter,
     ) -> Self {
-        self.self_echo = Some(SelfEcho {
+        self.echo = Echo::Hidden(SelfEcho {
             peer_id,
             client_id,
             filter,
@@ -193,23 +287,24 @@ impl EventFilter {
     }
 
     pub fn matches(&self, event: &TranscriptEvent) -> bool {
-        if let Some(channel) = self.channel {
-            if event.room_id != channel {
-                return false;
-            }
-        }
-        if !self.channels.is_empty() && !self.channels.contains(&event.room_id) {
-            return false;
-        }
-        if !self.kinds.is_empty() && !self.kinds.contains(&event.kind) {
-            return false;
-        }
-        if let Some(se) = self.self_echo {
-            if event.is_self_echo(&se.peer_id, &se.client_id, se.filter) {
-                return false;
-            }
-        }
-        self.headers_filter.matches(&event.headers)
+        let in_rooms = match &self.rooms {
+            Rooms::One(room) => event.room_id == *room,
+            Rooms::Set(rooms) => rooms.contains(&event.room_id),
+            Rooms::Every => true,
+        };
+        let of_kind = match &self.kinds {
+            Kinds::Only(kinds) => kinds.contains(&event.kind),
+            Kinds::Every => true,
+        };
+        let addressed = match self.addressed {
+            Addressed::ToMe(me) => event.target == MentionTarget::Peer(me),
+            Addressed::Anyone => true,
+        };
+        let shown = match self.echo {
+            Echo::Hidden(se) => !event.is_self_echo(&se.peer_id, &se.client_id, se.filter),
+            Echo::Shown => true,
+        };
+        in_rooms && of_kind && addressed && shown && self.headers_filter.matches(&event.headers)
     }
 }
 
@@ -271,14 +366,19 @@ mod tests {
         ev
     }
 
+    fn every_event() -> EventFilter {
+        EventFilter::new(Rooms::Every, Kinds::Every, Addressed::Anyone)
+    }
+
     #[test]
     fn event_filter_uses_channel_membership_set() {
         let admitted = RoomId::from_u128(0x01);
         let other = RoomId::from_u128(0x02);
-        let filter = EventFilter {
-            channels: HashSet::from([admitted]),
-            ..EventFilter::default()
-        };
+        let filter = EventFilter::new(
+            Rooms::Set(RoomSet::new(HashSet::from([admitted])).expect("test: non-empty set")),
+            Kinds::Every,
+            Addressed::Anyone,
+        );
 
         assert!(filter.matches(&event(admitted, TranscriptKind::Message)));
         assert!(!filter.matches(&event(other, TranscriptKind::Message)));
@@ -304,17 +404,14 @@ mod tests {
 
         // Default filter: shows everything, including our own send (so RAG and
         // any non-opted-in consumer is untouched).
-        let default = EventFilter::default();
+        let default = every_event();
         assert!(default.matches(&my_send));
         assert!(default.matches(&peer_send));
 
         // Agent feed: ExcludeSamePeer hides our own send even though it came
         // from a DIFFERENT client id than the join feed, and still shows peers.
-        let agent_feed = EventFilter::default().excluding_self_echo(
-            me,
-            my_join_client,
-            SelfFilter::ExcludeSamePeer,
-        );
+        let agent_feed =
+            every_event().excluding_self_echo(me, my_join_client, SelfFilter::ExcludeSamePeer);
         assert!(
             !agent_feed.matches(&my_send),
             "own broadcast must be hidden"
