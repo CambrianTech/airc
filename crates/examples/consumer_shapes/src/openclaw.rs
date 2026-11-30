@@ -16,9 +16,8 @@
 //!
 //! Wire-level body hint: `forge.openclaw.event.v1`.
 
-use airc_lib::{Body, EventFilter, HeaderFilter, Headers};
+use airc_lib::{Addressed, Body, EventFilter, HeaderFilter, Headers, Kinds, Rooms};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashSet};
 
 pub const BODY_HINT_FORGE_OPENCLAW_EVENT: &str = "forge.openclaw.event.v1";
 
@@ -170,28 +169,18 @@ pub fn decode_openclaw_event(
 }
 
 pub fn any_openclaw_event_filter() -> EventFilter {
-    EventFilter {
-        // #1271 added EventFilter.self_echo; consumers see everything (None).
-        self_echo: None,
-        channel: None,
-        channels: HashSet::new(),
-        kinds: BTreeSet::new(),
-        headers_filter: HeaderFilter::Exact {
+    EventFilter::new(Rooms::Every, Kinds::Every, Addressed::Anyone).with_headers(
+        HeaderFilter::Exact {
             key: HEADER_FORGE_BODY_HINT.to_string(),
             value: BODY_HINT_FORGE_OPENCLAW_EVENT.to_string(),
         },
-    }
+    )
 }
 
 /// Scope by workspace — common cross-thread routing requirement.
 pub fn workspace_event_filter(workspace_id: &str) -> EventFilter {
-    EventFilter {
-        // #1271 added EventFilter.self_echo; consumers see everything (None).
-        self_echo: None,
-        channel: None,
-        channels: HashSet::new(),
-        kinds: BTreeSet::new(),
-        headers_filter: HeaderFilter::All(vec![
+    EventFilter::new(Rooms::Every, Kinds::Every, Addressed::Anyone).with_headers(HeaderFilter::All(
+        vec![
             HeaderFilter::Exact {
                 key: HEADER_FORGE_BODY_HINT.to_string(),
                 value: BODY_HINT_FORGE_OPENCLAW_EVENT.to_string(),
@@ -200,6 +189,6 @@ pub fn workspace_event_filter(workspace_id: &str) -> EventFilter {
                 key: HEADER_FORGE_OPENCLAW_WORKSPACE_ID.to_string(),
                 value: workspace_id.to_string(),
             },
-        ]),
-    }
+        ],
+    ))
 }

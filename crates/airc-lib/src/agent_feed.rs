@@ -1,4 +1,5 @@
 //! Shared settled agent feed: typed stream exclusion, bounded snapshot paging.
+use crate::stream::{Addressed, Kinds, Rooms};
 use crate::{Airc, AircError, EventFilter, EventScan, FilteredEventStream};
 use airc_core::{EventId, HeaderFilter, TranscriptCursor};
 use airc_ipc::{IpcCursor, COUNTER_BITS, COUNTER_MASK};
@@ -48,10 +49,7 @@ impl Airc {
             ]);
         }
         self.subscribe_subscribed_delivery(
-            EventFilter {
-                headers_filter: predicate,
-                ..EventFilter::default()
-            },
+            EventFilter::new(Rooms::Every, Kinds::Every, Addressed::Anyone).with_headers(predicate),
             Some(vec![airc_ipc::IpcDelivery::Durable]),
         )
         .await

@@ -15,13 +15,12 @@ pub mod settings;
 mod tests;
 mod wake;
 
-use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
 use airc_core::{TranscriptEvent, TranscriptKind};
-use airc_lib::{AgentDeliveryTurn, Airc, EventFilter, LiveLag};
+use airc_lib::{Addressed, AgentDeliveryTurn, Airc, EventFilter, KindSet, Kinds, LiveLag, Rooms};
 use futures::StreamExt;
 
 use crate::client_id::{agent_process_client_id, current_client_id, explicit_client_id};
@@ -81,10 +80,11 @@ pub struct DeliverySelection {
 impl Default for DeliverySelection {
     fn default() -> Self {
         Self {
-            filter: EventFilter {
-                kinds: BTreeSet::from([TranscriptKind::Message, TranscriptKind::System]),
-                ..EventFilter::default()
-            },
+            filter: EventFilter::new(
+                Rooms::Every,
+                Kinds::Only(KindSet::one(TranscriptKind::Message).with(TranscriptKind::System)),
+                Addressed::Anyone,
+            ),
             include_self: false,
         }
     }

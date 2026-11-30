@@ -27,12 +27,12 @@
 //! [`Airc::await_reply`] resolves with the `TurnEmitted` event.
 
 use airc_lib::{
-    Airc, AircError, Body, CapabilityCandidate, CapabilityQuery, CapabilityRegistry, EventFilter,
-    HeaderFilter, Headers, MentionTarget, PeerId, PendingCommand, PersonaCapabilities, TrustTier,
-    HEADER_AIRC_CORRELATION_ID, HEADER_AIRC_DEADLINE, HEADER_AIRC_REPLY_TO,
+    Addressed, Airc, AircError, Body, CapabilityCandidate, CapabilityQuery, CapabilityRegistry,
+    EventFilter, HeaderFilter, Headers, Kinds, MentionTarget, PeerId, PendingCommand,
+    PersonaCapabilities, Rooms, TrustTier, HEADER_AIRC_CORRELATION_ID, HEADER_AIRC_DEADLINE,
+    HEADER_AIRC_REPLY_TO,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashSet};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -512,17 +512,12 @@ pub fn decode_capability_offer(
 
 /// Subscription filter admitting capability offers (and only those).
 pub fn capability_offer_filter() -> EventFilter {
-    EventFilter {
-        // #1271 added EventFilter.self_echo; consumers see everything (None).
-        self_echo: None,
-        channel: None,
-        channels: HashSet::new(),
-        kinds: BTreeSet::new(),
-        headers_filter: HeaderFilter::Exact {
+    EventFilter::new(Rooms::Every, Kinds::Every, Addressed::Anyone).with_headers(
+        HeaderFilter::Exact {
             key: HEADER_FORGE_BODY_HINT.to_string(),
             value: BODY_HINT_FORGE_PERSONA_CAPABILITY_OFFER.to_string(),
         },
-    }
+    )
 }
 
 /// Ingest a decoded [`CapabilityOffer`] into a [`CapabilityRegistry`].
@@ -725,29 +720,19 @@ pub async fn request_inference_remote(
 /// with header constants via [`HeaderFilter::All`] to scope to a
 /// specific persona or activity at subscribe time.
 pub fn any_persona_event_filter() -> EventFilter {
-    EventFilter {
-        // #1271 added EventFilter.self_echo; consumers see everything (None).
-        self_echo: None,
-        channel: None,
-        channels: HashSet::new(),
-        kinds: BTreeSet::new(),
-        headers_filter: HeaderFilter::Exact {
+    EventFilter::new(Rooms::Every, Kinds::Every, Addressed::Anyone).with_headers(
+        HeaderFilter::Exact {
             key: HEADER_FORGE_BODY_HINT.to_string(),
             value: BODY_HINT_FORGE_PERSONA_EVENT.to_string(),
         },
-    }
+    )
 }
 
 /// Scope to one activity: events whose body-hint is `forge.persona.event.v1`
 /// AND whose `forge.continuum.activity_id` equals the given id.
 pub fn activity_event_filter(activity_id: &str) -> EventFilter {
-    EventFilter {
-        // #1271 added EventFilter.self_echo; consumers see everything (None).
-        self_echo: None,
-        channel: None,
-        channels: HashSet::new(),
-        kinds: BTreeSet::new(),
-        headers_filter: HeaderFilter::All(vec![
+    EventFilter::new(Rooms::Every, Kinds::Every, Addressed::Anyone).with_headers(HeaderFilter::All(
+        vec![
             HeaderFilter::Exact {
                 key: HEADER_FORGE_BODY_HINT.to_string(),
                 value: BODY_HINT_FORGE_PERSONA_EVENT.to_string(),
@@ -756,8 +741,8 @@ pub fn activity_event_filter(activity_id: &str) -> EventFilter {
                 key: HEADER_FORGE_CONTINUUM_ACTIVITY_ID.to_string(),
                 value: activity_id.to_string(),
             },
-        ]),
-    }
+        ],
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -919,17 +904,12 @@ pub fn decode_embedding_event(
 /// A consumer-side filter admitting any embedding event (e.g. the facility
 /// bridge subscribing only to embedding traffic).
 pub fn any_embedding_event_filter() -> EventFilter {
-    EventFilter {
-        // #1271 added EventFilter.self_echo; consumers see everything (None).
-        self_echo: None,
-        channel: None,
-        channels: HashSet::new(),
-        kinds: BTreeSet::new(),
-        headers_filter: HeaderFilter::Exact {
+    EventFilter::new(Rooms::Every, Kinds::Every, Addressed::Anyone).with_headers(
+        HeaderFilter::Exact {
             key: HEADER_FORGE_BODY_HINT.to_string(),
             value: BODY_HINT_FORGE_AI_EMBEDDING.to_string(),
         },
-    }
+    )
 }
 
 /// Send an [`EmbeddingRequested`] through the command-bus request path. Await

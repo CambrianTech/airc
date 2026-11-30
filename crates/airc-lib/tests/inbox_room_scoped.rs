@@ -117,3 +117,33 @@ async fn reading_another_subscribed_room_does_not_move_the_default_room_pointer(
         "the default-room pointer changed on disk across a room-scoped read"
     );
 }
+
+// what this catches: `Rooms::Every` read as "every room in the store" (or as the current room) when the scope is
+// subscribed to none. Every means this scope's subscriptions; with none there is nothing to read, refused by name.
+#[tokio::test]
+async fn every_room_with_no_subscription_is_refused_not_widened() {
+    use airc_lib::{Addressed, AircError, EventFilter, Kinds, Rooms};
+
+    let dir = tempdir().unwrap();
+    let airc = Airc::open_with_wire_root_for_test(
+        &dir.path().join("machine/.airc"),
+        &dir.path().join("wire"),
+    )
+    .await
+    .expect("open scope");
+    let here = airc.current_room().await.expect("current room");
+    airc.part_channel(Some(&here.name))
+        .await
+        .expect("part the only room");
+
+    let read = airc
+        .page_recent_filtered(
+            EventFilter::new(Rooms::Every, Kinds::Every, Addressed::Anyone),
+            10,
+        )
+        .await;
+    assert!(
+        matches!(&read, Err(AircError::Route(why)) if why.contains("subscribed to no room")),
+        "a scope with no subscription must refuse Every by name, got {read:?}"
+    );
+}

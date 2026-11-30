@@ -338,7 +338,7 @@ impl Airc {
     pub(crate) async fn daemon_page_recent_of_kinds(
         &self,
         channel: RoomId,
-        kinds: &std::collections::BTreeSet<TranscriptKind>,
+        kinds: &crate::stream::KindSet,
         limit: usize,
     ) -> Result<Vec<TranscriptEvent>, AircError> {
         let response = self
@@ -347,7 +347,7 @@ impl Airc {
                 since: None,
                 channel: Some(channel),
                 limit: Some(limit),
-                kinds: Some(transcript_kinds_to_ipc(kinds)),
+                kinds: Some(transcript_kinds_to_ipc(kinds.kinds())),
                 before: None,
             })
             .await?;

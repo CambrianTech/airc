@@ -15,7 +15,7 @@
 
 mod common;
 
-use airc_lib::ChannelName;
+use airc_lib::{Addressed, ChannelName, KindSet, Kinds, Rooms};
 use common::Machine;
 
 #[tokio::test]
@@ -129,8 +129,11 @@ async fn attached_filtered_page_pushes_kinds_down_to_the_daemon() {
 
     // Bob never wrote to his local store; only the kinds push-down can
     // find the buried messages.
-    let mut filter = EventFilter::current_room();
-    filter.kinds.insert(TranscriptKind::Message);
+    let filter = EventFilter::new(
+        Rooms::One(channel),
+        Kinds::Only(KindSet::one(TranscriptKind::Message)),
+        Addressed::Anyone,
+    );
     let page = bob
         .page_recent_filtered(filter, 50)
         .await
@@ -190,7 +193,11 @@ async fn attached_subscribed_resume_merges_rooms_by_full_cursor_before_limit() {
     };
     for expected_ids in [[10, 20], [30, 40], [60, 70]] {
         let page = observer
-            .scan_subscribed_events(&cursor, EventFilter::default(), 2)
+            .scan_subscribed_events(
+                &cursor,
+                EventFilter::new(Rooms::Every, Kinds::Every, Addressed::Anyone),
+                2,
+            )
             .await
             .expect("daemon subscribed scan");
         assert_eq!(

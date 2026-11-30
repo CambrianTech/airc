@@ -72,7 +72,11 @@ async fn a_subscriber_of_two_rooms_holds_one_attach_socket_and_hears_both() {
     let socket = machine.daemon.socket.clone();
     let before = daemon_connections(&socket).await;
     let mut bob_stream = bob
-        .subscribe_subscribed_filtered(airc_lib::EventFilter::default())
+        .subscribe_subscribed_filtered(airc_lib::EventFilter::new(
+            airc_lib::Rooms::Every,
+            airc_lib::Kinds::Every,
+            airc_lib::Addressed::Anyone,
+        ))
         .await
         .expect("bob subscribes to both rooms");
     let after = daemon_connections(&socket).await;
