@@ -130,7 +130,7 @@ async fn attached_filtered_page_pushes_kinds_down_to_the_daemon() {
     // Bob never wrote to his local store; only the kinds push-down can
     // find the buried messages.
     let filter = EventFilter::new(
-        Rooms::Every,
+        Rooms::One(channel),
         Kinds::Only(KindSet::one(TranscriptKind::Message)),
         Addressed::Anyone,
     );

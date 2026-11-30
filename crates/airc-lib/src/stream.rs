@@ -146,9 +146,9 @@ pub struct EventFilter {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rooms {
     One(RoomId),
-    /// Two or more rooms (never empty: see [`RoomSet::new`]).
+    /// One or more rooms (never empty: see [`RoomSet::new`]).
     Set(RoomSet),
-    /// Every room the stream carries (the scope's subscriptions).
+    /// Every room this scope is subscribed to: every read resolves it to the subscription set, never to the current room alone and never to every room in the store.
     Every,
 }
 

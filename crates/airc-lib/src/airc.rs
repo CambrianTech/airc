@@ -1086,9 +1086,10 @@ impl Airc {
         &self,
         room: Option<airc_core::RoomId>,
     ) -> Result<Option<airc_core::doctrine::RoomDoctrinePublished>, AircError> {
+        // no room named: this API caller's default is the current room, resolved here, never left to the filter
         let rooms = match room {
             Some(room) => crate::stream::Rooms::One(room),
-            None => crate::stream::Rooms::Every,
+            None => crate::stream::Rooms::One(self.current_room().await?.channel),
         };
         let filter = crate::EventFilter::new(
             rooms,

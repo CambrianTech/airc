@@ -654,9 +654,15 @@ impl Airc {
         if !matches!(filter.rooms, Rooms::Every) {
             return Ok(filter);
         }
-        if let Some(rooms) = RoomSet::new(self.subscribed_room_ids().await?.into_iter().collect()) {
-            filter.rooms = Rooms::Set(rooms);
-        }
+        // every room this scope is subscribed to; a scope subscribed to none reads nothing, refused by name, never every
+        // room in the store
+        let Some(rooms) = RoomSet::new(self.subscribed_room_ids().await?.into_iter().collect())
+        else {
+            return Err(AircError::Route(
+                "this scope is subscribed to no room: there is nothing to read".into(),
+            ));
+        };
+        filter.rooms = Rooms::Set(rooms);
         Ok(filter)
     }
 
@@ -670,18 +676,6 @@ impl Airc {
             }
         }
 
-        if room_ids.is_empty() {
-            let identity = self.mesh_identity().await?;
-            let room_id = Subscription::new_with_wire_root(
-                &self.inner.wire_root,
-                &identity,
-                ChannelName::new("general").map_err(SubscriptionError::from)?,
-            )?
-            .room_id;
-            if seen.insert(room_id) {
-                room_ids.push(room_id);
-            }
-        }
         Ok(room_ids)
     }
 }

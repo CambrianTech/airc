@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::error::AircError;
 use crate::route::{RouteClass, RouteDecision, TransportResolver, TransportRoute};
-use crate::stream::{EventFilter, EventScan, EventStream, FilteredEventStream, Kinds, Rooms};
+use crate::stream::{EventFilter, EventScan, EventStream, FilteredEventStream, Kinds};
 use crate::time::now_ms;
 use crate::Airc;
 
@@ -340,7 +340,7 @@ impl Airc {
         &self,
         filter: EventFilter,
     ) -> Result<FilteredEventStream, AircError> {
-        let filter = self.scope_filter_to_current_room(filter).await?;
+        let filter = self.subscribed_event_filter(filter).await?;
         Ok(FilteredEventStream {
             inner: self.subscribe().await?,
             filter,
@@ -451,7 +451,7 @@ impl Airc {
         filter: EventFilter,
         limit: usize,
     ) -> Result<Vec<TranscriptEvent>, AircError> {
-        let filter = self.scope_filter_to_current_room(filter).await?;
+        let filter = self.subscribed_event_filter(filter).await?;
         // Route to the DAEMON whenever one is attached — the kinds filter
         // selects WHICH daemon read, it does not decide whether to use one.
         //
@@ -596,7 +596,7 @@ impl Airc {
         filter: EventFilter,
         limit: usize,
     ) -> Result<Vec<TranscriptEvent>, AircError> {
-        let filter = self.scope_filter_to_current_room(filter).await?;
+        let filter = self.subscribed_event_filter(filter).await?;
         Ok(self
             .inner
             .store
@@ -661,31 +661,6 @@ impl Airc {
     /// Append a `TranscriptEvent` to the durable store directly.
     pub async fn append_event(&self, event: TranscriptEvent) -> Result<(), AircError> {
         Ok(self.inner.store.append(event).await?)
-    }
-
-    async fn scope_filter_to_current_room(
-        &self,
-        mut filter: EventFilter,
-    ) -> Result<EventFilter, AircError> {
-        let narrowed = match &filter.rooms {
-            Rooms::Every => Some(self.current_room().await?.channel),
-            // The current room narrows a set that holds it; a set without it selects nothing, a caller's mistake,
-            // refused by name rather than widened or emptied silently.
-            Rooms::Set(rooms) => {
-                let current = self.current_room().await?.channel;
-                if !rooms.contains(&current) {
-                    return Err(AircError::Route(format!(
-                        "a room set without the current room {current} selects nothing in a current-room read"
-                    )));
-                }
-                Some(current)
-            }
-            Rooms::One(_) => None,
-        };
-        if let Some(room) = narrowed {
-            filter.rooms = Rooms::One(room);
-        }
-        Ok(filter)
     }
 }
 
