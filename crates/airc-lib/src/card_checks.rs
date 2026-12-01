@@ -92,28 +92,30 @@ pub struct ChecksAtHead {
 }
 
 impl ChecksAtHead {
-    /// `card`'s pull request checks: kept when finished at its latest submission's head, otherwise
-    /// read now. `None` for a card with no linked pull request, or one that has ended.
+    /// `card`'s pull request checks at its latest submission's head (what review judges; a finished
+    /// rollup there never changes, so it is kept), or at the PR's head for a submission that recorded
+    /// none. `None` for a card with no linked pull request, or one that has ended.
     pub async fn read(&self, card: &WorkCard) -> Option<CardChecks> {
         if matches!(card.state, CardState::Merged | CardState::Closed) {
             return None;
         }
         let pull_request = card.pull_request.as_ref()?;
-        let key = (card.repo.as_str().to_string(), pull_request.number);
+        let repo = card.repo.as_str();
         let submitted = card.latest_submission().and_then(|s| match &s.head {
             SubmissionHead::At(head) => Some(head.to_string()),
             SubmissionHead::Unrecorded => None,
         });
-        if let Some(head) = &submitted {
-            if let Some((kept_at, kept)) = self.lock().get(&key) {
-                if kept_at == head {
-                    return Some(kept.clone());
-                }
+        let Some(head) = submitted else {
+            return Some(read_pr_head(repo, pull_request.number).await);
+        };
+        let key = (repo.to_string(), pull_request.number);
+        if let Some((kept_at, kept)) = self.lock().get(&key) {
+            if *kept_at == head {
+                return Some(kept.clone());
             }
         }
-        let read = read_now(card.repo.as_str(), pull_request.number).await;
+        let read = read_at(repo, pull_request.number, head.clone()).await;
         if let CardChecks::AtHead {
-            head,
             failed,
             running,
             passed,
@@ -121,7 +123,7 @@ impl ChecksAtHead {
         } = &read
         {
             if running.is_empty() && (!failed.is_empty() || *passed > 0) {
-                self.lock().insert(key, (head.clone(), read.clone()));
+                self.lock().insert(key, (head, read.clone()));
             }
         }
         Some(read)
@@ -133,8 +135,49 @@ impl ChecksAtHead {
     }
 }
 
-/// Pull request `number` in `repo`, read now through the governed client.
-async fn read_now(repo: &str, number: u64) -> CardChecks {
+/// Failed names, running names and the passed count of a rollup.
+fn tally(checks: impl IntoIterator<Item = GhCheck>) -> (Vec<String>, Vec<String>, u64) {
+    let (mut failed, mut running, mut passed) = (Vec::new(), Vec::new(), 0u64);
+    for check in checks {
+        let name = match check.name.clone() {
+            Some(name) => name,
+            None => "(unnamed check)".to_string(),
+        };
+        match stands(&check) {
+            Stands::Failed => failed.push(name),
+            Stands::Running => running.push(name),
+            Stands::Passed => passed += 1,
+            Stands::Skipped => {}
+        }
+    }
+    (failed, running, passed)
+}
+
+/// The check runs at commit `head` of pull request `number`, read now through the governed client.
+async fn read_at(repo: &str, number: u64, head: String) -> CardChecks {
+    let checks = match ReqwestGhClient::new(GhClass::Interactive) {
+        Ok(client) => client.checks_at(repo, &head).await,
+        Err(unbuilt) => Err(unbuilt),
+    };
+    match checks {
+        Ok(checks) => {
+            let (failed, running, passed) = tally(checks);
+            CardChecks::AtHead {
+                number,
+                head,
+                failed,
+                running,
+                passed,
+            }
+        }
+        Err(unread) => CardChecks::Unread {
+            why: unread.to_string(),
+        },
+    }
+}
+
+/// Pull request `number`'s checks at its current head, read now through the governed client.
+async fn read_pr_head(repo: &str, number: u64) -> CardChecks {
     let viewed = match ReqwestGhClient::new(GhClass::Interactive) {
         Ok(client) => {
             client
@@ -155,19 +198,7 @@ async fn read_now(repo: &str, number: u64) -> CardChecks {
             }
         }
     };
-    let (mut failed, mut running, mut passed) = (Vec::new(), Vec::new(), 0u64);
-    for check in view.status_check_rollup.into_iter().flatten() {
-        let name = match check.name.clone() {
-            Some(name) => name,
-            None => "(unnamed check)".to_string(),
-        };
-        match stands(&check) {
-            Stands::Failed => failed.push(name),
-            Stands::Running => running.push(name),
-            Stands::Passed => passed += 1,
-            Stands::Skipped => {}
-        }
-    }
+    let (failed, running, passed) = tally(view.status_check_rollup.into_iter().flatten());
     match view.head_ref_oid {
         Some(head) => CardChecks::AtHead {
             number,
