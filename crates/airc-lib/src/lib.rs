@@ -45,6 +45,7 @@ pub mod airc;
 pub mod backfill;
 mod broadcast_deduper;
 pub mod capability_registry;
+pub mod card_checks;
 pub mod command_bus;
 pub mod coordinator;
 mod daemon;
