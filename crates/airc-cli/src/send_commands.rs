@@ -330,7 +330,7 @@ pub async fn run_msg(
     // unchanged.
     let room = mesh_publish_room(&airc, room).await?;
     let to = match to {
-        Some(handle) => Some(mesh_recipient(&airc, handle, &room).await?),
+        Some(handle) => Some(mesh_recipient(home, &airc, handle, &room).await?),
         None => None,
     };
     let target = airc_lib::PublishTarget::RoomByName(room.channel.to_string());

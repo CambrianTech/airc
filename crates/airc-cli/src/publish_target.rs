@@ -4,6 +4,7 @@
 //! other; the id stays what the wire carries).
 
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -34,11 +35,11 @@ pub(crate) async fn mesh_publish_target(
     Ok(PublishTarget::RoomByName(room.channel.to_string()))
 }
 
-/// Who is a room's audience: every peer seen in it within this horizon. Generous on purpose: a peer
-/// that reads the room between heartbeats still counts. One horizon for addressing a peer by name and
-/// for the @mention audience check, so the two never disagree about who is here.
+/// Who is present in a room: every peer whose presence (live state) the room holds within this
+/// horizon. One horizon for breaking a name's tie by room and for the @mention audience check, so the
+/// two never disagree about who is here.
 pub(crate) const ROOM_AUDIENCE_WITHIN: Duration = Duration::from_secs(48 * 60 * 60);
-/// Presence events scanned for a room's audience.
+/// Kept for the roster call's signature; presence is live state, so it bounds nothing.
 pub(crate) const ROOM_AUDIENCE_WINDOW: usize = 4096;
 
 /// A peer as `--to` names it: its id, or its name (an optional leading `@`, any case).
@@ -55,7 +56,10 @@ impl FromStr for PeerHandle {
         if let Ok(id) = uuid::Uuid::parse_str(text) {
             return Ok(Self::Id(PeerId::from_uuid(id)));
         }
-        let name = text.strip_prefix('@').unwrap_or(text);
+        let name = match text.strip_prefix('@') {
+            Some(name) => name,
+            None => text,
+        };
         if name.is_empty() || name.chars().any(char::is_whitespace) {
             return Err(format!(
                 "`{text}` is neither a peer id nor a name (a name is one word, as `airc whois` shows it)"
@@ -65,16 +69,16 @@ impl FromStr for PeerHandle {
     }
 }
 
-/// Why a name addresses nobody: it must name exactly one peer in the room.
+/// Why a name addresses nobody: it must name exactly one peer, or one peer present in the room.
 #[derive(Debug, PartialEq, Eq)]
 pub enum RecipientRefusal {
-    /// No peer in the room's audience has the name.
+    /// No peer whose identity card this node holds has the name.
     NoneNamed {
         name: String,
         room: String,
-        names: Vec<String>,
+        present: Vec<String>,
     },
-    /// Several peers in the room's audience have it.
+    /// Several peers have it, and the room does not tell them apart (none or several are present).
     Ambiguous {
         name: String,
         room: String,
@@ -85,21 +89,22 @@ pub enum RecipientRefusal {
 impl std::fmt::Display for RecipientRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NoneNamed { name, room, names } => {
-                write!(f, "nobody seen in #{room} in the last 48 h is named {name}")?;
-                if !names.is_empty() {
-                    write!(f, " (named here: {})", names.join(", "))?;
+            Self::NoneNamed {
+                name,
+                room,
+                present,
+            } => {
+                write!(f, "no peer this node knows is named {name}")?;
+                if !present.is_empty() {
+                    write!(f, " (present in #{room}: {})", present.join(", "))?;
                 }
-                write!(
-                    f,
-                    "; address a peer that has not been here by its id: `--to <peer id>`"
-                )
+                write!(f, "; `airc whois <peer id>` shows a peer's name")
             }
             Self::Ambiguous { name, room, peers } => {
                 let ids: Vec<String> = peers.iter().map(ToString::to_string).collect();
                 write!(
                     f,
-                    "{} peers in #{room} are named {name}: {}; address one by its id: `--to <peer id>`",
+                    "{} peers are named {name} and #{room} does not tell them apart: {}; address one by its id: `--to <peer id>`",
                     peers.len(),
                     ids.join(", ")
                 )
@@ -110,59 +115,87 @@ impl std::fmt::Display for RecipientRefusal {
 
 impl std::error::Error for RecipientRefusal {}
 
-/// The peer `handle` names in `room`: an id as given; a name resolved against the room's audience.
+/// One peer this node holds an identity card for, by its published name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct KnownName {
+    pub peer: PeerId,
+    pub name: String,
+}
+
+/// The peer `handle` names: an id as given; a name resolved against every identity card this node
+/// holds (the peer trust store's peers), with the room's presence breaking a tie.
 pub(crate) async fn mesh_recipient(
+    home: &Path,
     airc: &Airc,
     handle: PeerHandle,
     room: &Room,
 ) -> Result<PeerId, Box<dyn std::error::Error>> {
-    match handle {
-        PeerHandle::Id(peer) => Ok(peer),
-        PeerHandle::Name(name) => {
-            let roster = airc
-                .room_roster_in(
-                    Some(room.channel),
-                    ROOM_AUDIENCE_WITHIN,
-                    ROOM_AUDIENCE_WINDOW,
-                )
-                .await?;
-            Ok(named_in(&name, &roster, &room.name)?)
+    let name = match handle {
+        PeerHandle::Id(peer) => return Ok(peer),
+        PeerHandle::Name(name) => name,
+    };
+    let mut known = Vec::new();
+    for peer in airc_lib::peer_trust_snapshot(home).await? {
+        if let Some(card) = airc.peer_identity_card(peer.peer_id).await? {
+            if !card.identity.name.is_empty() {
+                known.push(KnownName {
+                    peer: peer.peer_id,
+                    name: card.identity.name,
+                });
+            }
         }
     }
+    let present = airc
+        .room_roster_in(
+            Some(room.channel),
+            ROOM_AUDIENCE_WITHIN,
+            ROOM_AUDIENCE_WINDOW,
+        )
+        .await?;
+    Ok(resolve(&name, &known, &present, &room.name)?)
 }
 
-/// The one peer in `roster` named `name` (case-insensitive). A roster has a row per client session,
-/// so peers are counted distinctly: two sessions of one peer are one peer.
-fn named_in(name: &str, roster: &[RoomMember], room: &str) -> Result<PeerId, RecipientRefusal> {
+/// The one peer named `name` (any case): the only one with it, or, when several have it, the only
+/// one of those present in the room. Two sessions of one peer are one peer.
+fn resolve(
+    name: &str,
+    known: &[KnownName],
+    present: &[RoomMember],
+    room: &str,
+) -> Result<PeerId, RecipientRefusal> {
     let folded = name.to_lowercase();
     let mut named: Vec<PeerId> = Vec::new();
-    for member in roster {
-        let matches = member
-            .display_name
-            .as_deref()
-            .is_some_and(|shown| shown.to_lowercase() == folded);
-        if matches && !named.contains(&member.peer_id) {
-            named.push(member.peer_id);
+    for entry in known {
+        if entry.name.to_lowercase() == folded && !named.contains(&entry.peer) {
+            named.push(entry.peer);
         }
     }
-    let mut peers = named.into_iter();
-    match (peers.next(), peers.next()) {
-        (Some(peer), None) => Ok(peer),
-        (None, _) => Err(RecipientRefusal::NoneNamed {
+    let here = |peer: &PeerId| present.iter().any(|member| member.peer_id == *peer);
+    match named.as_slice() {
+        [] => Err(RecipientRefusal::NoneNamed {
             name: name.to_string(),
             room: room.to_string(),
-            names: roster
+            present: present
                 .iter()
                 .filter_map(|member| member.display_name.clone())
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect(),
         }),
-        (Some(first), Some(second)) => Err(RecipientRefusal::Ambiguous {
-            name: name.to_string(),
-            room: room.to_string(),
-            peers: [first, second].into_iter().chain(peers).collect(),
-        }),
+        [one] => Ok(*one),
+        several => match several
+            .iter()
+            .filter(|peer| here(peer))
+            .collect::<Vec<_>>()
+            .as_slice()
+        {
+            [one] => Ok(**one),
+            _ => Err(RecipientRefusal::Ambiguous {
+                name: name.to_string(),
+                room: room.to_string(),
+                peers: several.to_vec(),
+            }),
+        },
     }
 }
 
@@ -180,41 +213,54 @@ mod tests {
         }
     }
 
+    fn known(peer: PeerId, name: &str) -> KnownName {
+        KnownName {
+            peer,
+            name: name.to_string(),
+        }
+    }
+
     // what this catches: a name that sends to someone other than the one peer it names (a guess
-    // between two Codexes, or a misread uuid: the M5, 2026-12-01, a reply to Codex went to Atlas),
-    // and two sessions of one peer read as two peers.
+    // between two Codexes, or a misread uuid: the M5, 2026-12-01, a reply to Codex went to Atlas); a
+    // name that fails because its peer is not beating in the room right now (live on the M5
+    // 2026-12-01, 919b45ba: `--to codex` refused while Codex's card was held, since the room's
+    // presence held only two peers); and two sessions of one peer read as two.
     #[test]
-    fn a_name_addresses_exactly_one_peer_in_the_room_or_nobody() {
+    fn a_name_is_resolved_from_identity_cards_and_the_room_only_breaks_a_tie() {
         let codex = PeerId::from_uuid(uuid::Uuid::new_v4());
         let atlas = PeerId::from_uuid(uuid::Uuid::new_v4());
-        let roster = vec![
-            member(codex, Some("Codex")),
-            member(codex, Some("Codex")),
-            member(atlas, Some("Atlas")),
-            member(PeerId::from_uuid(uuid::Uuid::new_v4()), None),
+        let cards = vec![
+            known(codex, "Codex"),
+            known(codex, "Codex"),
+            known(atlas, "Atlas"),
         ];
         assert_eq!(
-            named_in("codex", &roster, "general"),
+            resolve("codex", &cards, &[], "general"),
             Ok(codex),
-            "any case, one peer"
+            "one card with the name resolves, any case, present or not"
         );
         assert_eq!(
-            named_in("Benchy", &roster, "general"),
+            resolve("Benchy", &cards, &[member(atlas, Some("Atlas"))], "general"),
             Err(RecipientRefusal::NoneNamed {
                 name: "Benchy".into(),
                 room: "general".into(),
-                names: vec!["Atlas".into(), "Codex".into()],
+                present: vec!["Atlas".into()],
             })
         );
         let other = PeerId::from_uuid(uuid::Uuid::new_v4());
-        let mut twice = roster.clone();
-        twice.push(member(other, Some("CODEX")));
-        match named_in("Codex", &twice, "general") {
+        let mut two = cards.clone();
+        two.push(known(other, "CODEX"));
+        assert_eq!(
+            resolve("Codex", &two, &[member(other, Some("CODEX"))], "general"),
+            Ok(other),
+            "of two Codexes, the one present in the room"
+        );
+        match resolve("Codex", &two, &[], "general") {
             Err(RecipientRefusal::Ambiguous { peers, .. }) => {
                 assert_eq!(peers.len(), 2);
                 assert!(peers.contains(&codex) && peers.contains(&other));
             }
-            other => panic!("two peers named Codex is ambiguous, got {other:?}"),
+            other => panic!("two Codexes, neither present, is ambiguous, got {other:?}"),
         }
     }
 
