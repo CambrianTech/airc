@@ -384,7 +384,7 @@ mod tests {
             .await
             .unwrap();
         fault::arm(Fault::AfterAddressingDdl);
-        assert!(apply_migrations(&db).await.is_err());
+        assert!(apply_migrations(&db, None).await.is_err());
         assert!(
             !SchemaManager::new(&db)
                 .has_column("events", "addressed_peer")

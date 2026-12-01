@@ -139,7 +139,7 @@ impl SqliteEventStore {
         let db = Database::connect(opts).await?;
         // Migrate forward atomically (schema only) and refuse a DB migrated
         // AHEAD of this binary (`StoreError::AheadOfBinary`).
-        crate::migration::apply_migrations(&db).await?;
+        crate::migration::apply_migrations(&db, None).await?;
         crate::derive::settle_at_open(&db, &gate).await?;
         drop(write);
         Ok(Self {

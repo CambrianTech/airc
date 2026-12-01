@@ -166,7 +166,7 @@ impl From<StoreError> for PeersStoreError {
             | StoreError::Database(_)
             | StoreError::LockPoisoned
             | StoreError::Migration(_)
-            | StoreError::AheadOfBinary { .. }
+            | StoreError::AheadOfBinary(_)
             | StoreError::NotAdmitted(_)
             | StoreError::DuplicateEventId(_)
             | StoreError::UnknownTranscriptKind(_)
