@@ -100,8 +100,7 @@ impl SqliteDurableSink {
             .map_err(BusError::sink_source)?;
         // Migrate forward atomically (schema only) and refuse a DB migrated
         // AHEAD of this binary (`StoreError::AheadOfBinary`).
-        crate::migration::apply_migrations(&db,
-            None)
+        crate::migration::apply_migrations(&db, None)
             .await
             .map_err(BusError::sink_source)?;
         crate::derive::settle_at_open(&db, &gate)

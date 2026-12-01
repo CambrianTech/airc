@@ -7,12 +7,11 @@
 //! forward; a NEWER one (migrations this binary does not know) is refused for
 //! writing ([`crate::StoreError::AheadOfBinary`]).
 
-use std::path::Path;
 use sea_orm::{ConnectionTrait, DatabaseConnection, EntityTrait, PaginatorTrait, TransactionTrait};
 use sea_orm_migration::prelude::*;
 use sea_orm_migration::seaql_migrations;
+use std::path::Path;
 
-use crate::consumer_registry;
 use crate::error::{AheadOfBinary, StoreError};
 pub(crate) mod fault;
 
@@ -201,9 +200,9 @@ mod tests {
     #[tokio::test]
     async fn a_database_ahead_of_this_binary_is_refused_for_writing() {
         let db = memory_db().await;
-                apply_migrations(&db, None).await.expect("initial migrate");
+        apply_migrations(&db, None).await.expect("initial migrate");
         record(&db, "m99999999_999999_future").await;
-                match apply_migrations(&db, None).await {
+        match apply_migrations(&db, None).await {
             Err(StoreError::AheadOfBinary(inner)) => {
                 assert_eq!(inner.versions, ["m99999999_999999_future"]);
             }
@@ -211,4 +210,3 @@ mod tests {
         }
     }
 }
-

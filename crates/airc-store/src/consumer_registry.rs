@@ -19,11 +19,9 @@
 //! `min_migration_version` is the highest migration number this consumer supports.
 //! A value of `0` means "all known migrations" (the consumer keeps up).
 
-use std::collections::HashMap;
-use std::fs;
-use std::path::{Path, PathBuf};
-
 use crate::error::{AheadOfBinary, StoreError};
+use std::fs;
+use std::path::Path;
 
 /// The registry file name in the home directory.
 pub const CONSUMER_REGISTRY_FILE: &str = "consumers.json";
@@ -67,7 +65,8 @@ pub fn read_consumer_registry(home: &Path) -> Result<Vec<ConsumerRegistration>, 
 
     // Parse JSON array of registrations. Be tolerant: if parsing fails, return
     // an empty list rather than blocking the entire store open.
-    let registrations: Vec<ConsumerRegistration> = serde_json::from_str(&contents).unwrap_or_default();
+    let registrations: Vec<ConsumerRegistration> =
+        serde_json::from_str(&contents).unwrap_or_default();
 
     Ok(registrations)
 }
@@ -93,11 +92,9 @@ pub fn register_consumer(
     // Write back
     let path = home.join(CONSUMER_REGISTRY_FILE);
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| StoreError::Io(e))?;
+        fs::create_dir_all(parent).map_err(StoreError::Io)?;
     }
-    let contents = serde_json::to_string_pretty(&consumers).map_err(|e| {
-        StoreError::Codec(e)
-    })?;
+    let contents = serde_json::to_string_pretty(&consumers).map_err(StoreError::Codec)?;
     fs::write(&path, contents).map_err(StoreError::Io)?;
 
     Ok(())
@@ -122,13 +119,7 @@ pub fn check_consumer_compatibility(
     // We extract the NNNNNN part as the version number.
     let max_pending = pending_versions
         .iter()
-        .filter_map(|v| {
-            v.strip_prefix("m")?
-                .split('_')
-                .nth(1)?
-                .parse::<u32>()
-                .ok()
-        })
+        .filter_map(|v| v.strip_prefix("m")?.split('_').nth(1)?.parse::<u32>().ok())
         .max();
 
     let Some(max_pending) = max_pending else {
@@ -199,11 +190,7 @@ mod tests {
 
         // Write registry manually since register_consumer would need to parse migrations first
         let path = temp.path().join(CONSUMER_REGISTRY_FILE);
-        fs::write(
-            &path,
-            serde_json::to_string_pretty(&vec![reg]).unwrap(),
-        )
-        .unwrap();
+        fs::write(&path, serde_json::to_string_pretty(&vec![reg]).unwrap()).unwrap();
 
         let pending = vec!["m20261201_000024_create_foo".to_string()];
         let result = check_consumer_compatibility(temp.path(), &pending);
@@ -224,11 +211,7 @@ mod tests {
         let reg = ConsumerRegistration::new("continuum", 0);
 
         let path = temp.path().join(CONSUMER_REGISTRY_FILE);
-        fs::write(
-            &path,
-            serde_json::to_string_pretty(&vec![reg]).unwrap(),
-        )
-        .unwrap();
+        fs::write(&path, serde_json::to_string_pretty(&vec![reg]).unwrap()).unwrap();
 
         let pending = vec!["m20261201_000024_create_foo".to_string()];
         assert!(check_consumer_compatibility(temp.path(), &pending).is_ok());
