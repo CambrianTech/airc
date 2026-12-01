@@ -73,6 +73,7 @@ mod network_commands;
 mod pending_cli;
 mod pending_commands;
 mod publish_commands;
+mod publish_target;
 mod queue_card_cli;
 mod queue_card_commands;
 mod queue_card_plan;
@@ -529,14 +530,7 @@ async fn dispatch(parsed: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         .into())
                 }
             };
-            send_commands::run_msg(
-                &home,
-                default_or(socket, &home),
-                room.named(),
-                &body,
-                to.map(airc_core::PeerId::from_uuid),
-            )
-            .await
+            send_commands::run_msg(&home, default_or(socket, &home), room.named(), &body, to).await
         }
         Command::Publish {
             room,

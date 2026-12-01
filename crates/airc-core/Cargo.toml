@@ -15,12 +15,12 @@ uuid = { version = "1", features = ["v4", "serde"] }
 # The JSON schema a Shown id is offered under, at the version continuum's tool surface uses.
 schemars = { version = "0.8", optional = true }
 
-# A process's incarnation (pid and start time), read from the OS (process_incarnation).
+# A process's incarnation (pid and start time), its parent and its exit, read from the OS (process_incarnation).
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp"] }
 
 [features]
 schemars = ["dep:schemars"]
