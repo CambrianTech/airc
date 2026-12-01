@@ -5,15 +5,18 @@
 //! tests). The receipt's reach rule changes in a follow-up, in this file.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use airc_core::RoomId;
 use airc_ipc::DaemonClient;
 use airc_lib::{Airc, PeerSpec};
 
 use crate::commands::{
-    attached_airc, ensure_daemon_running, mesh_publish_target, reject_recovery_room,
-    runtime_headers, sync_daemon_peers_for_current_rooms,
+    attached_airc, ensure_daemon_running, reject_recovery_room, runtime_headers,
+    sync_daemon_peers_for_current_rooms,
+};
+use crate::publish_target::{
+    mesh_publish_room, mesh_publish_target, mesh_recipient, PeerHandle, ROOM_AUDIENCE_WINDOW,
+    ROOM_AUDIENCE_WITHIN,
 };
 
 /// Honest one-line receipt for a completed `send`/`msg`/`publish`.
@@ -107,14 +110,6 @@ fn format_send_receipt(
     }
 }
 
-/// Presence horizon for the @mention audience check. Generous on
-/// purpose: a peer who reads this room but is between heartbeats must
-/// still count as audience — this warning exists to catch a peer who
-/// has NEVER been seen here, not to police liveness.
-const MENTION_AUDIENCE_WITHIN: Duration = Duration::from_secs(48 * 60 * 60);
-/// Presence-scan window for the @mention audience check (events).
-const MENTION_AUDIENCE_WINDOW: usize = 4096;
-
 /// The leading `@name` of a message body — the human addressing
 /// convention (`airc msg @peer …`). The `@` is a label, not routing:
 /// delivery is still room broadcast, which is exactly why the audience
@@ -147,11 +142,7 @@ async fn mention_audience_warning(
 ) -> Option<String> {
     let mention = leading_mention(text)?;
     let roster = airc
-        .room_roster_in(
-            Some(channel),
-            MENTION_AUDIENCE_WITHIN,
-            MENTION_AUDIENCE_WINDOW,
-        )
+        .room_roster_in(Some(channel), ROOM_AUDIENCE_WITHIN, ROOM_AUDIENCE_WINDOW)
         .await
         .ok()?;
     mention_audience_verdict(mention, &roster, airc.peer_id(), channel_name)
@@ -164,7 +155,7 @@ async fn mention_audience_warning(
 /// honest when the roster could have answered the question at all — every
 /// OTHER peer in the window is named, so a failed match really does mean
 /// "not seen in this window". (Never "not subscribed": a peer quieter than
-/// [`MENTION_AUDIENCE_WITHIN`] is absent from the roster entirely, which is
+/// [`ROOM_AUDIENCE_WITHIN`] is absent from the roster entirely, which is
 /// why the emitted string says "not seen" and hedges the rest.)
 /// `RoomMember::display_name` is documented as `None` for a peer that is
 /// PRESENT but has not published an identity card; a mention that matches
@@ -326,7 +317,7 @@ pub async fn run_msg(
     socket: PathBuf,
     room: Option<&str>,
     text: &str,
-    to: Option<airc_core::PeerId>,
+    to: Option<PeerHandle>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     reject_recovery_room(room)?;
     let socket = ensure_daemon_running(home, socket, Vec::new()).await?;
@@ -337,7 +328,12 @@ pub async fn run_msg(
     // scope's default-room pointer. Same shape as `airc publish`.
     // Without `--room`, the historical "current room" path runs
     // unchanged.
-    let target = mesh_publish_target(&airc, room).await?;
+    let room = mesh_publish_room(&airc, room).await?;
+    let to = match to {
+        Some(handle) => Some(mesh_recipient(&airc, handle, &room).await?),
+        None => None,
+    };
+    let target = airc_lib::PublishTarget::RoomByName(room.channel.to_string());
     let target = match to {
         Some(peer) => target.to_peer(peer),
         None => target,
