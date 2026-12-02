@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
-use airc_deploy_hold;
 use crate::update_shutdown::{status as daemon_status, stop as stop_daemon};
 
 /// Public setup already built and installed the binary. Reuse the updater's
@@ -907,6 +906,50 @@ fn command_error(label: &str, output: &Output) -> String {
     format!("{label} failed: {detail}")
 }
 
+/// Take a deploy hold on the given build SHA. Writes the hold file at
+/// `~/.airc/deploy-hold` with a default duration of 24 hours.
+pub fn take_deploy_hold(home: &Path, build: &str) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(hold_path) = airc_deploy_hold::default_hold_path() {
+        // Try to get the current identity name from the home directory
+        let identity_name = resolve_identity_name(home).unwrap_or_else(|| "unknown".to_string());
+        airc_deploy_hold::take_hold(
+            &hold_path,
+            build.to_string(),
+            identity_name,
+            24 * 3600, // 24 hours default
+        )?;
+        println!("Deploy hold taken: {build} (expires in 24h)");
+    }
+    Ok(())
+}
+
+/// Release any active deploy hold by deleting the hold file.
+pub fn release_deploy_hold(_home: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(hold_path) = airc_deploy_hold::default_hold_path() {
+        airc_deploy_hold::release_hold(&hold_path)?;
+        println!("Deploy hold released");
+    }
+    Ok(())
+}
+
+/// Resolve the current identity name from the home directory.
+pub fn resolve_identity_name(home: &Path) -> Option<String> {
+    // Try reading from identity.json if it exists
+    let identity_file = home.join("identity.json");
+    if identity_file.exists() {
+        if let Ok(contents) = std::fs::read_to_string(&identity_file) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&contents) {
+                if let Some(name) = val.get("name").and_then(|v| v.as_str()) {
+                    return Some(name.to_string());
+                }
+            }
+        }
+    }
+    // Fallback to username
+    std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .ok()
+}
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1473,49 +1516,4 @@ mod tests {
             "a moved source never runs the smoke test before the build"
         );
     }
-}
-
-/// Take a deploy hold on the given build SHA. Writes the hold file at
-/// `~/.airc/deploy-hold` with a default duration of 24 hours.
-pub fn take_deploy_hold(home: &Path, build: &str) -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(hold_path) = airc_deploy_hold::default_hold_path() {
-        // Try to get the current identity name from the home directory
-        let identity_name = resolve_identity_name(home).unwrap_or_else(|| "unknown".to_string());
-        airc_deploy_hold::take_hold(
-            &hold_path,
-            build.to_string(),
-            identity_name,
-            24 * 3600, // 24 hours default
-        )?;
-        println!("Deploy hold taken: {build} (expires in 24h)");
-    }
-    Ok(())
-}
-
-/// Release any active deploy hold by deleting the hold file.
-pub fn release_deploy_hold(_home: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(hold_path) = airc_deploy_hold::default_hold_path() {
-        airc_deploy_hold::release_hold(&hold_path)?;
-        println!("Deploy hold released");
-    }
-    Ok(())
-}
-
-/// Resolve the current identity name from the home directory.
-pub fn resolve_identity_name(home: &Path) -> Option<String> {
-    // Try reading from identity.json if it exists
-    let identity_file = home.join("identity.json");
-    if identity_file.exists() {
-        if let Ok(contents) = std::fs::read_to_string(&identity_file) {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&contents) {
-                if let Some(name) = val.get("name").and_then(|v| v.as_str()) {
-                    return Some(name.to_string());
-                }
-            }
-        }
-    }
-    // Fallback to username
-    std::env::var("USER")
-        .or_else(|_| std::env::var("USERNAME"))
-        .ok()
 }

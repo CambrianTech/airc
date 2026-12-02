@@ -99,9 +99,8 @@ pub fn read_hold(path: &Path) -> Result<Option<Hold>, HoldError> {
         return Ok(None);
     }
     let contents = fs::read_to_string(path)?;
-    let hold: Hold = serde_json::from_str(&contents).map_err(|e| {
-        HoldError::InvalidFormat(format!("Failed to parse deploy-hold JSON: {e}"))
-    })?;
+    let hold: Hold = serde_json::from_str(&contents)
+        .map_err(|e| HoldError::InvalidFormat(format!("Failed to parse deploy-hold JSON: {e}")))?;
     Ok(Some(hold))
 }
 
@@ -110,9 +109,8 @@ pub fn write_hold(path: &Path, hold: &Hold) -> Result<(), HoldError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let contents = serde_json::to_string_pretty(hold).map_err(|e| {
-        HoldError::InvalidFormat(format!("Failed to serialize deploy-hold: {e}"))
-    })?;
+    let contents = serde_json::to_string_pretty(hold)
+        .map_err(|e| HoldError::InvalidFormat(format!("Failed to serialize deploy-hold: {e}")))?;
     fs::write(path, contents)?;
     Ok(())
 }
@@ -129,16 +127,17 @@ pub fn default_hold_path() -> Option<PathBuf> {
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
         .ok()?;
-    Some(PathBuf::from(home).join(".airc").join(DEFAULT_HOLD_FILENAME))
+    Some(
+        PathBuf::from(home)
+            .join(".airc")
+            .join(DEFAULT_HOLD_FILENAME),
+    )
 }
 
 /// Check if there is an active hold blocking the given target build.
 /// Returns `Ok(true)` if a hold exists and blocks, `Ok(false)` if no hold or it's expired/mismatched.
 /// Returns `Err` only on IO errors reading the file.
-pub fn check_hold_blocking(
-    path: &Path,
-    target_build: &str,
-) -> Result<bool, HoldError> {
+pub fn check_hold_blocking(path: &Path, target_build: &str) -> Result<bool, HoldError> {
     match read_hold(path)? {
         Some(hold) => hold.active_and_matches(target_build).map(|()| true),
         None => Ok(false),
@@ -178,8 +177,13 @@ mod tests {
     fn test_hold_creation_and_expiry() {
         let p = temp_path();
         // Hold with 1 hour duration
-        take_hold(&p, "abcdef1234567890abcdef1234567890abcdef12".to_string(), "test-user".to_string(), 3600)
-            .unwrap();
+        take_hold(
+            &p,
+            "abcdef1234567890abcdef1234567890abcdef12".to_string(),
+            "test-user".to_string(),
+            3600,
+        )
+        .unwrap();
 
         let hold = read_hold(&p).unwrap().unwrap();
         assert_eq!(hold.build, "abcdef1234567890abcdef1234567890abcdef12");
@@ -193,11 +197,15 @@ mod tests {
     fn test_expired_hold_does_not_block() {
         let p = temp_path();
         // Hold that expired 1 second ago
-        write_hold(&p, &Hold {
-            build: "abcdef1234567890abcdef1234567890abcdef12".to_string(),
-            holder: "test-user".to_string(),
-            expires_at: (Utc::now().timestamp() as u64).saturating_sub(1),
-        }).unwrap();
+        write_hold(
+            &p,
+            &Hold {
+                build: "abcdef1234567890abcdef1234567890abcdef12".to_string(),
+                holder: "test-user".to_string(),
+                expires_at: (Utc::now().timestamp() as u64).saturating_sub(1),
+            },
+        )
+        .unwrap();
 
         let blocking = check_hold_blocking(&p, "abcdef1234567890abcdef1234567890abcdef12").unwrap();
         assert!(!blocking, "expired hold should not block updates");
@@ -208,11 +216,15 @@ mod tests {
     #[test]
     fn test_mismatched_build_does_not_block() {
         let p = temp_path();
-        write_hold(&p, &Hold {
-            build: "0000000000000000000000000000000000000000".to_string(),
-            holder: "test-user".to_string(),
-            expires_at: (Utc::now().timestamp() as u64).saturating_add(3600),
-        }).unwrap();
+        write_hold(
+            &p,
+            &Hold {
+                build: "0000000000000000000000000000000000000000".to_string(),
+                holder: "test-user".to_string(),
+                expires_at: (Utc::now().timestamp() as u64).saturating_add(3600),
+            },
+        )
+        .unwrap();
 
         let blocking = check_hold_blocking(&p, "abcdef1234567890abcdef1234567890abcdef12").unwrap();
         assert!(!blocking, "mismatched build should not block updates");
@@ -223,11 +235,15 @@ mod tests {
     #[test]
     fn test_active_hold_blocks_matching_build() {
         let p = temp_path();
-        write_hold(&p, &Hold {
-            build: "abcdef1234567890abcdef1234567890abcdef12".to_string(),
-            holder: "test-user".to_string(),
-            expires_at: (Utc::now().timestamp() as u64).saturating_add(3600),
-        }).unwrap();
+        write_hold(
+            &p,
+            &Hold {
+                build: "abcdef1234567890abcdef1234567890abcdef12".to_string(),
+                holder: "test-user".to_string(),
+                expires_at: (Utc::now().timestamp() as u64).saturating_add(3600),
+            },
+        )
+        .unwrap();
 
         let blocking = check_hold_blocking(&p, "abcdef1234567890abcdef1234567890abcdef12").unwrap();
         assert!(blocking, "active matching hold should block updates");
@@ -245,8 +261,14 @@ mod tests {
     #[test]
     fn test_release_hold() {
         let p = temp_path();
-        take_hold(&p, "abcdef1234567890abcdef1234567890abcdef12".to_string(), "user".to_string(), 3600).unwrap();
-        
+        take_hold(
+            &p,
+            "abcdef1234567890abcdef1234567890abcdef12".to_string(),
+            "user".to_string(),
+            3600,
+        )
+        .unwrap();
+
         // Verify hold exists
         assert!(read_hold(&p).unwrap().is_some());
 

@@ -28,6 +28,7 @@ airc-lib = { path = "../airc-lib" }
 airc-work = { path = "../airc-work" }
     airc-blobs = { path = "../airc-blobs" }
     airc-deploy-hold = { path = "../airc-deploy-hold" }
+clap = { version = "4", features = ["derive"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "fs", "signal", "net", "io-util", "sync"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
