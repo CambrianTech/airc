@@ -139,7 +139,7 @@ pub fn default_hold_path() -> Option<PathBuf> {
 /// Returns `Err` only on IO errors reading the file.
 pub fn check_hold_blocking(path: &Path, target_build: &str) -> Result<bool, HoldError> {
     match read_hold(path)? {
-        Some(hold) => hold.active_and_matches(target_build).map(|()| true),
+        Some(hold) => Ok(hold.is_active() && hold.build == target_build),
         None => Ok(false),
     }
 }
@@ -167,16 +167,18 @@ mod tests {
     use super::*;
     use std::fs;
 
-    fn temp_path() -> PathBuf {
-        let dir = std::env::temp_dir().join("airc-deploy-hold-test");
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    fn unique_temp_path() -> PathBuf {
+        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("airc-deploy-hold-test-{id}"));
         let _ = fs::create_dir_all(&dir);
         dir.join("hold.json")
     }
 
     #[test]
     fn test_hold_creation_and_expiry() {
-        let p = temp_path();
-        // Hold with 1 hour duration
+        let p = unique_temp_path();
         take_hold(
             &p,
             "abcdef1234567890abcdef1234567890abcdef12".to_string(),
@@ -195,8 +197,7 @@ mod tests {
 
     #[test]
     fn test_expired_hold_does_not_block() {
-        let p = temp_path();
-        // Hold that expired 1 second ago
+        let p = unique_temp_path();
         write_hold(
             &p,
             &Hold {
@@ -215,7 +216,7 @@ mod tests {
 
     #[test]
     fn test_mismatched_build_does_not_block() {
-        let p = temp_path();
+        let p = unique_temp_path();
         write_hold(
             &p,
             &Hold {
@@ -234,7 +235,7 @@ mod tests {
 
     #[test]
     fn test_active_hold_blocks_matching_build() {
-        let p = temp_path();
+        let p = unique_temp_path();
         write_hold(
             &p,
             &Hold {
@@ -253,14 +254,14 @@ mod tests {
 
     #[test]
     fn test_no_hold_file() {
-        let p = temp_path().join("nonexistent.json");
+        let p = unique_temp_path().join("nonexistent.json");
         let blocking = check_hold_blocking(&p, "anything").unwrap();
         assert!(!blocking, "missing hold file means no block");
     }
 
     #[test]
     fn test_release_hold() {
-        let p = temp_path();
+        let p = unique_temp_path();
         take_hold(
             &p,
             "abcdef1234567890abcdef1234567890abcdef12".to_string(),
