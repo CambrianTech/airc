@@ -26,8 +26,8 @@ airc-daemon = { path = "../airc-daemon" }
 airc-store = { path = "../airc-store" }
 airc-lib = { path = "../airc-lib" }
 airc-work = { path = "../airc-work" }
-airc-blobs = { path = "../airc-blobs" }
-clap = { version = "4", features = ["derive"] }
+    airc-blobs = { path = "../airc-blobs" }
+    airc-deploy-hold = { path = "../airc-deploy-hold" }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "fs", "signal", "net", "io-util", "sync"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
