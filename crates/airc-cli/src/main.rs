@@ -728,9 +728,15 @@ async fn dispatch(parsed: Cli) -> Result<(), Box<dyn std::error::Error>> {
             auto,
             revision,
             adopt_installed,
+            hold_build,
+            release_hold,
         } => {
             let socket = cli::default_socket_path_in(&home);
-            if adopt_installed {
+            if release_hold {
+                update_commands::release_deploy_hold(&home)
+            } else if let Some(build) = hold_build {
+                update_commands::take_deploy_hold(&home, &build)
+            } else if adopt_installed {
                 update_commands::adopt_installed(&home, socket)
             } else {
                 #[cfg(windows)]
