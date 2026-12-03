@@ -50,8 +50,8 @@ fn card_claim_heartbeat_and_stale_detection_project_from_events() {
     let card = projection.card(card_id).unwrap();
     assert_eq!(card.state, CardState::Claimed);
     assert_eq!(card.claim_expires_at_ms, Some(210));
-    assert!(projection.stale_claims(209).is_empty());
-    assert_eq!(projection.stale_claims(210).len(), 1);
+    assert!(projection.stale_claims(209, |_| false).is_empty());
+    assert_eq!(projection.stale_claims(210, |_| false).len(), 1);
 
     projection
         .apply(&WorkEvent::ClaimHeartbeat(ClaimHeartbeat {
@@ -62,8 +62,8 @@ fn card_claim_heartbeat_and_stale_detection_project_from_events() {
             heartbeat_at_ms: 200,
         }))
         .unwrap();
-    assert!(projection.stale_claims(299).is_empty());
-    assert_eq!(projection.stale_claims(300)[0].claim_id, claim_id);
+    assert!(projection.stale_claims(299, |_| false).is_empty());
+    assert_eq!(projection.stale_claims(300, |_| false)[0].claim_id, claim_id);
 
     // d6e8b4cd: heartbeat/card recency cannot turn a pulled lease into a
     // chosen lease. A losing explicit claim cannot overwrite its provenance.
@@ -307,7 +307,7 @@ fn terminal_cards_do_not_surface_stale_claims() {
     ])
     .unwrap();
 
-    assert!(projection.stale_claims(121).is_empty());
+    assert!(projection.stale_claims(121, |_| false).is_empty());
 }
 
 #[test]
@@ -593,7 +593,7 @@ fn expired_claim_can_be_superseded_by_new_claim() {
     assert_eq!(card.owner, Some(new_owner));
     assert_eq!(card.claim_id, Some(new_claim));
     assert_eq!(card.claim_expires_at_ms, Some(310));
-    assert!(projection.stale_claims(309).is_empty());
+    assert!(projection.stale_claims(309, |_| false).is_empty());
 }
 
 #[test]
