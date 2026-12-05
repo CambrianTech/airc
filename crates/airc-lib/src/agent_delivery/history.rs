@@ -38,6 +38,9 @@ pub(super) struct HistoryProgress {
     pub(super) counted_shown: bool,
     /// The unsearched ranges once this turn's page is emitted; empty: settle.
     pub(super) unsearched: Vec<Unsearched>,
+    /// The events the summary hands out (its newest page and its addressed page): once the
+    /// caller says it showed them, they are answered with read receipts (card bc947b16).
+    pub(super) shown: Vec<TranscriptEvent>,
 }
 impl AgentDeliveryTurn {
     /// One turn of the unsettled pre-attachment history. The ambient count is
@@ -87,6 +90,7 @@ impl AgentDeliveryTurn {
         self.progress = Some(HistoryProgress {
             counted_shown: !self.state.history_counted,
             unsearched: page.unsearched,
+            shown: recent.iter().chain(&page.shown).cloned().collect(),
         });
         if counted.is_none() && page.shown.is_empty() {
             return Ok(None);

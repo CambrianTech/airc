@@ -33,6 +33,14 @@ pub fn wants_receipt(event: &TranscriptEvent, me: PeerId) -> bool {
 }
 
 impl Airc {
+    /// This identity's consumer was shown `shown`: the one verb every consumer calls (the agent
+    /// hooks through `AgentDeliveryTurn::acknowledge`, a resident's perception once her turn
+    /// holds them), so a read receipt has one owner on every surface.
+    pub async fn mark_shown(&self, shown: &[TranscriptEvent]) -> Result<ReceiptsSent, AircError> {
+        let me = self.addressee().await?;
+        self.send_read_receipts(&me, shown).await
+    }
+
     /// Answer each message in `shown` addressed to `me` with a read receipt to its sender. Call it
     /// once the events were handed to the agent (after its output is flushed), never before.
     pub async fn send_read_receipts<'a>(

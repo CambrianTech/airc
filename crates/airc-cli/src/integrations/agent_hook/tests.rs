@@ -556,8 +556,20 @@ async fn burst_larger_than_a_turn_becomes_bounded_history_and_keeps_its_requests
     append(&airc, room, 10, Body::text("after"), false, false).await;
     let next = airc.prepare_agent_delivery("burst", 3, 3).await.unwrap();
     assert!(!next.has_history(), "settled once both were emitted");
+    // The turn that showed requests 6 and 3 answered each with a read receipt (card bc947b16):
+    // those are this agent's own sends on the live page, beside the arrival.
+    let (receipts, arrivals): (Vec<TranscriptEvent>, Vec<TranscriptEvent>) =
+        next.live_events().iter().cloned().partition(|e| e.kind == TranscriptKind::Receipt);
+    let mut answered: Vec<String> = receipts
+        .iter()
+        .filter_map(|e| e.headers.get(airc_protocol::HEADER_AIRC_RECEIPT_FOR).cloned())
+        .collect();
+    answered.sort();
+    let mut asked = vec![EventId::from_u128(3).to_string(), EventId::from_u128(6).to_string()];
+    asked.sort();
+    assert_eq!(answered, asked, "each shown request answered once");
     assert_eq!(
-        lamports(next.live_events()),
+        lamports(&arrivals),
         [10],
         "delivered live, promptly"
     );
