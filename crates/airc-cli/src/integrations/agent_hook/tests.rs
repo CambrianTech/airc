@@ -47,6 +47,20 @@ fn lease_renewals_do_not_bury_peer_messages_and_remain_in_raw_output() {
     .contains("claim_heartbeat failed"));
 }
 
+// what this catches (card bc947b16): a read receipt is reported to its sender as a read line,
+// never counted as an unread message; beside messages it follows them.
+#[test]
+fn a_read_receipt_is_a_read_line_not_an_unread_message() {
+    let mut receipt = event(Body::Binary(Vec::new()));
+    receipt.kind = TranscriptKind::Receipt;
+    receipt.headers.insert(airc_protocol::HEADER_AIRC_RECEIPT_FOR.into(), "f2763dd0-725c-4c0c-a6d5-8ab19e599faf".into());
+    let alone = render_digest(std::slice::from_ref(&receipt), 4, "claude-hook");
+    assert!(alone.starts_with("AIRC read: ") && alone.contains("f2763dd0-725c-4c0c-a6d5-8ab19e599faf"), "{alone}");
+    assert!(!alone.contains("unread"), "{alone}");
+    let both = render_digest(&[event(Body::text("review #6334")), receipt], 4, "claude-hook");
+    assert!(both.starts_with("AIRC: 1 unread") && both.ends_with(&alone), "{both}");
+}
+
 // what this catches: the adapters differ only in their verb; a session's cursor
 // is named by its runtime client, and Codex keeps its existing checkpoint names.
 #[test]

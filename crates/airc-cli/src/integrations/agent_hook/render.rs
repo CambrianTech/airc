@@ -130,9 +130,12 @@ pub(super) fn render_digest<'a>(
     max_items: usize,
     verb: &str,
 ) -> String {
-    let messages = digest_messages(events);
+    let (receipts, others): (Vec<&TranscriptEvent>, Vec<&TranscriptEvent>) =
+        events.into_iter().partition(|event| event.kind == airc_core::TranscriptKind::Receipt);
+    let read = receipts.into_iter().map(read_line).collect::<Vec<_>>().join("\n");
+    let messages = digest_messages(others);
     if messages.is_empty() {
-        return String::new();
+        return read;
     }
 
     let max_items = max_items.max(1);
@@ -171,7 +174,16 @@ pub(super) fn render_digest<'a>(
     if hidden > 0 {
         lines.push(format!("continue: airc {verb} poll"));
     }
+    if !read.is_empty() {
+        lines.push(read);
+    }
     lines.join("\n")
+}
+
+/// A read receipt for the sender (card bc947b16): who was shown which of its messages, when.
+fn read_line(event: &TranscriptEvent) -> String {
+    let message = event.headers.get(airc_protocol::HEADER_AIRC_RECEIPT_FOR).map_or("an unnamed message", String::as_str);
+    format!("AIRC read: {} was shown {message} [{}]", event.peer_id, original_time(event.occurred_at_ms))
 }
 
 struct DigestMessage {
