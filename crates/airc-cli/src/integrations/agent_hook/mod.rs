@@ -82,7 +82,7 @@ impl Default for DeliverySelection {
     fn default() -> Self {
         Self {
             filter: EventFilter {
-                kinds: BTreeSet::from([TranscriptKind::Message, TranscriptKind::System]),
+                kinds: BTreeSet::from([TranscriptKind::Message, TranscriptKind::System, TranscriptKind::Receipt]),
                 ..EventFilter::default()
             },
             include_self: false,
@@ -183,6 +183,7 @@ pub async fn run_hook(
         (Some(context), Some(line)) => Some(format!("{context}\n\n{line}")),
         (context, line) => context.or(line),
     };
+    let shown = context.as_ref().map(|_| turn.live_events()[..live_end].to_vec());
     if let Some(context) = context {
         io::print_hook_payload(&context, event.name())?;
         std::io::stdout().flush()?;
@@ -194,7 +195,24 @@ pub async fn run_hook(
     }
     // Output is flushed (or there was nothing to show): the history summary is settled.
     turn.acknowledge(live_end, true).await?;
+    answer_shown(&airc, shown).await;
     Ok(())
+}
+
+/// Tell each sender whose addressed message this turn printed that its reader was shown it
+/// (card bc947b16). Only after the output is flushed and the turn acknowledged; a refusal is
+/// said and never fails the hook, since the agent already has the message.
+async fn answer_shown(airc: &airc_lib::Airc, shown: Option<Vec<TranscriptEvent>>) {
+    let Some(shown) = shown else { return };
+    let sent = match airc.addressee().await {
+        Ok(me) => airc.send_read_receipts(&me, &shown).await,
+        Err(error) => Err(error),
+    };
+    match sent {
+        Ok(sent) if sent.unroutable > 0 => eprintln!("airc: {} read receipt(s) had no subscribed room to answer through", sent.unroutable),
+        Ok(_) => {}
+        Err(error) => eprintln!("airc: read receipts not sent: {error}"),
+    }
 }
 
 pub async fn run_poll(
@@ -221,12 +239,14 @@ pub async fn run_poll(
         None,
     )
     .await?;
+    let shown = context.as_ref().map(|_| turn.live_events()[..live_end].to_vec());
     if let Some(context) = context {
         let mut output = std::io::stdout().lock();
         writeln!(output, "{context}")?;
         output.flush()?;
     }
     turn.acknowledge(live_end, true).await?;
+    answer_shown(&airc, shown).await;
     Ok(())
 }
 

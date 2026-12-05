@@ -33,13 +33,24 @@ impl Addressee {
         Self { peer, names }
     }
 
+    /// The peer this identity is addressed as.
+    pub fn peer(&self) -> PeerId {
+        self.peer
+    }
+
     /// The store-side candidate pre-filter for this addressee: a superset of
     /// what [`Self::is_addressed`] keeps, answered from indexed columns.
     pub fn filter(&self) -> AddresseeFilter {
         AddresseeFilter { peer: self.peer }
     }
 
+    /// Whether `event` asks something of this identity. A read receipt is addressed to its
+    /// sender but asks nothing, so it is never owed, never paged as a request and never wakes.
     pub fn is_addressed(&self, event: &TranscriptEvent) -> bool {
+        event.kind != airc_core::TranscriptKind::Receipt && self.targets(event)
+    }
+
+    fn targets(&self, event: &TranscriptEvent) -> bool {
         event.target == MentionTarget::Peer(self.peer)
             || event
                 .body
@@ -113,5 +124,23 @@ mod tests {
             MentionTarget::Peer(PeerId::from_u128(0x7711fe60 << 96)),
         );
         assert!(fable.is_addressed(&typed));
+    }
+
+    // what this catches (card bc947b16): a read receipt addressed back to its sender woke the
+    // sender and paged as a request owed; and which messages earn a receipt: a typed message
+    // from another peer does, a broadcast @mention, an own send and a receipt do not.
+    #[test]
+    fn a_receipt_is_never_owed_and_only_a_typed_message_earns_one() {
+        let me = PeerId::from_u128(0x7711fe60 << 96);
+        let fable = Addressee::new(me, ["Fable".into()]);
+        let mut receipt = text("", MentionTarget::Peer(me));
+        receipt.kind = TranscriptKind::Receipt;
+        assert!(!fable.is_addressed(&receipt), "a receipt asks nothing");
+        assert!(!crate::wants_receipt(&receipt, me));
+        assert!(crate::wants_receipt(&text("review #6334", MentionTarget::Peer(me)), me));
+        assert!(!crate::wants_receipt(&text("@Fable review #6334", MentionTarget::All), me), "a broadcast carries none");
+        let mut own = text("to myself", MentionTarget::Peer(me));
+        own.peer_id = me;
+        assert!(!crate::wants_receipt(&own, me));
     }
 }
