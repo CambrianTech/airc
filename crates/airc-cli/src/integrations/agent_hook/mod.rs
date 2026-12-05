@@ -163,7 +163,7 @@ pub async fn run_hook(
             }
         };
     let resume_text = resume.as_ref().map(|delivery| delivery.text.clone());
-    let (context, live_end) = compose(
+    let (context, live_end, from_history) = compose(
         runtime,
         &airc,
         &mut turn,
@@ -183,7 +183,7 @@ pub async fn run_hook(
         (Some(context), Some(line)) => Some(format!("{context}\n\n{line}")),
         (context, line) => context.or(line),
     };
-    let shown = context.as_ref().map(|_| turn.live_events()[..live_end].to_vec());
+    let shown = context.as_ref().map(|_| shown_events(&turn, live_end, from_history));
     if let Some(context) = context {
         io::print_hook_payload(&context, event.name())?;
         std::io::stdout().flush()?;
@@ -199,10 +199,15 @@ pub async fn run_hook(
     Ok(())
 }
 
+/// What a turn printed: its live prefix and the history events beside it.
+pub(super) fn shown_events(turn: &AgentDeliveryTurn, live_end: usize, from_history: Vec<TranscriptEvent>) -> Vec<TranscriptEvent> {
+    turn.live_events()[..live_end].iter().cloned().chain(from_history).collect()
+}
+
 /// Tell each sender whose addressed message this turn printed that its reader was shown it
 /// (card bc947b16). Only after the output is flushed and the turn acknowledged; a refusal is
 /// said and never fails the hook, since the agent already has the message.
-async fn answer_shown(airc: &airc_lib::Airc, shown: Option<Vec<TranscriptEvent>>) {
+pub(super) async fn answer_shown(airc: &airc_lib::Airc, shown: Option<Vec<TranscriptEvent>>) {
     let Some(shown) = shown else { return };
     let sent = match airc.addressee().await {
         Ok(me) => airc.send_read_receipts(&me, &shown).await,
@@ -230,7 +235,7 @@ pub async fn run_poll(
         wait_for_one_event(&airc, wait_ms).await?;
         turn = prepare(&airc, &consumer, options).await?;
     }
-    let (context, live_end) = compose(
+    let (context, live_end, from_history) = compose(
         runtime,
         &airc,
         &mut turn,
@@ -239,7 +244,7 @@ pub async fn run_poll(
         None,
     )
     .await?;
-    let shown = context.as_ref().map(|_| turn.live_events()[..live_end].to_vec());
+    let shown = context.as_ref().map(|_| shown_events(&turn, live_end, from_history));
     if let Some(context) = context {
         let mut output = std::io::stdout().lock();
         writeln!(output, "{context}")?;
@@ -262,7 +267,8 @@ async fn prepare(
     Ok(turn)
 }
 
-/// The context one turn shows, and the live prefix it covers.
+/// The context one turn shows, the live prefix it covers, and the history events it shows
+/// beside that prefix (its newest page and its addressed page), which earn read receipts too.
 async fn compose(
     runtime: &HookRuntime,
     airc: &Airc,
@@ -270,7 +276,7 @@ async fn compose(
     runtime_client: Option<&str>,
     options: &HookOptions,
     resume: Option<String>,
-) -> Result<(Option<String>, usize), Box<dyn std::error::Error>> {
+) -> Result<(Option<String>, usize, Vec<TranscriptEvent>), Box<dyn std::error::Error>> {
     let self_filter = airc_core::RuntimeSelf::new(airc.client_id(), runtime_client);
     let shows = |e: &TranscriptEvent| options.selection.shows(e, &self_filter);
     let live_end = delivery_end(turn, options.raw, shows);
@@ -306,7 +312,11 @@ async fn compose(
         shows,
     );
     let context = continuation(runtime, context, turn.has_pending(live_end), runtime_client);
-    Ok((context, live_end))
+    let from_history = match history {
+        Some(shown) => shown.recent.into_iter().chain(shown.addressed).collect(),
+        None => Vec::new(), // no history range this turn: it shows none
+    };
+    Ok((context, live_end, from_history))
 }
 
 fn delivery_end(
