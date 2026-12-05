@@ -182,8 +182,14 @@ pub(super) fn render_digest<'a>(
 
 /// A read receipt for the sender (card bc947b16): who was shown which of its messages, when.
 fn read_line(event: &TranscriptEvent) -> String {
-    let message = event.headers.get(airc_protocol::HEADER_AIRC_RECEIPT_FOR).map_or("an unnamed message", String::as_str);
-    format!("AIRC read: {} was shown {message} [{}]", event.peer_id, original_time(event.occurred_at_ms))
+    let at = original_time(event.occurred_at_ms);
+    match event.body.as_ref() {
+        Some(airc_core::Body::Binary(bytes)) => match airc_core::Receipt::decode(bytes) {
+            Ok(receipt) => format!("AIRC read: {} was shown {} [{at}]", event.peer_id, receipt.event_id),
+            Err(error) => format!("AIRC read: {} sent a receipt this build cannot read ({error}) [{at}]", event.peer_id),
+        },
+        Some(_) | None => format!("AIRC read: {} sent a receipt with no receipt payload [{at}]", event.peer_id),
+    }
 }
 
 struct DigestMessage {

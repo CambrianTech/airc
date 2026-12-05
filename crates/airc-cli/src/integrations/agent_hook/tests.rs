@@ -51,9 +51,15 @@ fn lease_renewals_do_not_bury_peer_messages_and_remain_in_raw_output() {
 // never counted as an unread message; beside messages it follows them.
 #[test]
 fn a_read_receipt_is_a_read_line_not_an_unread_message() {
-    let mut receipt = event(Body::Binary(Vec::new()));
+    let read = airc_core::Receipt {
+        event_id: EventId::from_u128(0xf2763dd0_725c_4c0c_a6d5_8ab19e599faf),
+        peer_id: airc_core::PeerId::new(),
+        client_id: airc_core::ClientId::new(),
+        kind: airc_core::ReceiptKind::Read,
+        received_at_ms: 1,
+    };
+    let mut receipt = event(Body::Binary(read.encode().unwrap()));
     receipt.kind = TranscriptKind::Receipt;
-    receipt.headers.insert(airc_protocol::HEADER_AIRC_RECEIPT_FOR.into(), "f2763dd0-725c-4c0c-a6d5-8ab19e599faf".into());
     let alone = render_digest(std::slice::from_ref(&receipt), 4, "claude-hook");
     assert!(alone.starts_with("AIRC read: ") && alone.contains("f2763dd0-725c-4c0c-a6d5-8ab19e599faf"), "{alone}");
     assert!(!alone.contains("unread"), "{alone}");
@@ -562,7 +568,10 @@ async fn burst_larger_than_a_turn_becomes_bounded_history_and_keeps_its_requests
         next.live_events().iter().cloned().partition(|e| e.kind == TranscriptKind::Receipt);
     let mut answered: Vec<String> = receipts
         .iter()
-        .filter_map(|e| e.headers.get(airc_protocol::HEADER_AIRC_RECEIPT_FOR).cloned())
+        .map(|e| match &e.body {
+            Some(Body::Binary(bytes)) => airc_core::Receipt::decode(bytes).unwrap().event_id.to_string(),
+            other => panic!("a receipt carries its typed payload, got {other:?}"),
+        })
         .collect();
     answered.sort();
     let mut asked = vec![EventId::from_u128(3).to_string(), EventId::from_u128(6).to_string()];

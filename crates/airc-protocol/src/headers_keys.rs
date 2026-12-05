@@ -61,11 +61,6 @@ pub const HEADER_AIRC_COMMAND_KIND: &str = "airc.command_kind";
 /// headers/metadata map, mirroring [`HEADER_AIRC_REPLY_TO`].
 pub const HEADER_AIRC_MEDIA: &str = "airc.media";
 
-/// A read receipt (card bc947b16): the event id of the addressed message this frame says
-/// its recipient's agent was shown. An `Event` frame carrying it is transcribed as
-/// `TranscriptKind::Receipt`, routed by this header, never by reading the body. Receipts
-/// are never shown as messages and never wake an agent; the sender's digest reports them.
-pub const HEADER_AIRC_RECEIPT_FOR: &str = "airc.receipt.for_event";
 
 // ---------------------------------------------------------------------------
 // Body-encryption convention — card 1224aac2 slice 2

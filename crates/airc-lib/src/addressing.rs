@@ -136,11 +136,15 @@ mod tests {
         let mut receipt = text("", MentionTarget::Peer(me));
         receipt.kind = TranscriptKind::Receipt;
         assert!(!fable.is_addressed(&receipt), "a receipt asks nothing");
-        assert!(!crate::wants_receipt(&receipt, me));
-        assert!(crate::wants_receipt(&text("review #6334", MentionTarget::Peer(me)), me));
-        assert!(!crate::wants_receipt(&text("@Fable review #6334", MentionTarget::All), me), "a broadcast carries none");
+        assert_eq!(crate::Owed::of(&receipt, me), None);
+        let asked = text("review #6334", MentionTarget::Peer(me));
+        assert_eq!(
+            crate::Owed::of(&asked, me),
+            Some(crate::Owed { event: asked.event_id, room: asked.room_id, sender: asked.peer_id })
+        );
+        assert_eq!(crate::Owed::of(&text("@Fable review #6334", MentionTarget::All), me), None, "a broadcast carries none");
         let mut own = text("to myself", MentionTarget::Peer(me));
         own.peer_id = me;
-        assert!(!crate::wants_receipt(&own, me));
+        assert_eq!(crate::Owed::of(&own, me), None);
     }
 }

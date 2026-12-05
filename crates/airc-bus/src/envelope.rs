@@ -90,6 +90,9 @@ pub enum Kind {
     /// Out-of-band control — e.g. a cancellation addressed to a
     /// `correlation_id` (§3.9 long-running ops). Slice-1 placeholder.
     Control,
+    /// A reader's acknowledgment of one earlier event (`airc_core::Receipt` as its
+    /// payload): routed by this kind, its payload read only by whoever shows it.
+    Receipt,
 }
 
 /// How an envelope is delivered + retained (§2, §3.3, §3.4).

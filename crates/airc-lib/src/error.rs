@@ -37,6 +37,9 @@ pub enum AircError {
     #[error("room state: {0}")]
     Room(#[from] crate::room::RoomError),
 
+    #[error("receipt: {0}")]
+    Receipt(#[from] airc_core::ReceiptUnreadable),
+
     #[error("mind store: {0}")]
     Mind(#[from] airc_identity::mind::MindError),
 
@@ -269,6 +272,7 @@ impl AircError {
                 airc_ipc::ClientError::NotConnected(_) | airc_ipc::ClientError::Io(_),
             ) => Some(DaemonReach::Absent),
             AircError::DaemonClient(airc_ipc::ClientError::Timeout) => Some(DaemonReach::Slow),
+            AircError::Receipt(_) => None,
             // The daemon answered, but the answer was wrong: about the request, not the daemon.
             AircError::DaemonClient(
                 airc_ipc::ClientError::Codec(_)
