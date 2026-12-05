@@ -182,14 +182,16 @@ pub async fn run_stop(
         .iter()
         .any(|event| me.is_addressed(event));
     let reason = if addressed {
-        let (context, live_end) =
+        let (context, live_end, from_history) =
             compose(runtime, &airc, &mut turn, client.as_deref(), options, None).await?;
         let held = context
             .map(|text| format!("Before you stop: messages addressed to you arrived.\n\n{text}"));
+        let shown = held.as_ref().map(|_| super::shown_events(&turn, live_end, from_history));
         if let Some(reason) = &held {
             io::print_stop_block(reason)?;
         }
         turn.acknowledge(live_end, held.is_some()).await?;
+        super::answer_shown(&airc, shown).await;
         return Ok(());
     } else if input.stop_hook_active {
         None
