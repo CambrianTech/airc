@@ -8,15 +8,15 @@
 //!
 //! The receipt that matters to a sender is "shown to the agent", and the one place an event is
 //! shown is a delivery turn's acknowledgment. There, each message addressed to this identity
-//! from someone else is answered with one `Event` frame addressed back to its sender in the
-//! message's room, carrying [`HEADER_AIRC_RECEIPT_FOR`]; it is transcribed as
-//! `TranscriptKind::Receipt` by that header. It is durable, so a sender reads it whenever its
-//! next turn comes.
+//! from someone else is answered with one frame addressed back to its sender in the
+//! message's room: a frame of its own kind (`FrameKind::Receipt`, routed by that kind on every
+//! layer) whose payload is the typed `airc_core::Receipt`, read only by whoever shows it. It is
+//! durable, so a sender reads it whenever its next turn comes.
 
-use airc_core::{Body, Headers, MentionTarget, PeerId, TranscriptEvent, TranscriptKind};
-use airc_protocol::{FrameKind, HEADER_AIRC_RECEIPT_FOR};
+use airc_core::{Body, EventId, Headers, MentionTarget, PeerId, Receipt, ReceiptKind, RoomId, TranscriptEvent, TranscriptKind};
+use airc_protocol::FrameKind;
 
-use crate::{Addressee, Airc, AircError, PublishTarget};
+use crate::{Airc, AircError, PublishTarget};
 
 /// What one acknowledgment answered.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -26,43 +26,66 @@ pub struct ReceiptsSent {
     pub unroutable: usize,
 }
 
-/// Whether `event` is a message addressed to `me` by its typed target, from another peer. A
-/// broadcast that mentions `me` carries no receipt: a receipt answers a message sent to one reader.
-pub fn wants_receipt(event: &TranscriptEvent, me: PeerId) -> bool {
-    event.kind == TranscriptKind::Message && event.target == MentionTarget::Peer(me) && event.peer_id != me
+/// A receipt one shown event is owed: only what answering it needs, taken when it was shown, so
+/// the events themselves are never copied to be answered later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Owed {
+    pub event: EventId,
+    pub room: RoomId,
+    pub sender: PeerId,
+}
+
+impl Owed {
+    /// What `event` is owed when shown to `me`: a receipt only for a message addressed to `me` by
+    /// its typed target, from another peer. A broadcast that names `me` in its text is owed none:
+    /// a receipt answers a message sent to one reader, decided by fields, never by reading a body.
+    pub fn of(event: &TranscriptEvent, me: PeerId) -> Option<Self> {
+        match (event.kind, &event.target) {
+            (TranscriptKind::Message, MentionTarget::Peer(to)) if *to == me && event.peer_id != me => {
+                Some(Self { event: event.event_id, room: event.room_id, sender: event.peer_id })
+            }
+            _ => None,
+        }
+    }
 }
 
 impl Airc {
-    /// This identity's consumer was shown `shown`: the one verb every consumer calls (the agent
-    /// hooks through `AgentDeliveryTurn::acknowledge`, a resident's perception once her turn
-    /// holds them), so a read receipt has one owner on every surface.
-    pub async fn mark_shown(&self, shown: &[TranscriptEvent]) -> Result<ReceiptsSent, AircError> {
-        let me = self.addressee().await?;
-        self.send_read_receipts(&me, shown).await
-    }
-
-    /// Answer each message in `shown` addressed to `me` with a read receipt to its sender. Call it
-    /// once the events were handed to the agent (after its output is flushed), never before.
-    pub async fn send_read_receipts<'a>(
+    /// This identity's consumer was shown `shown`: the verb a consumer outside a delivery turn
+    /// calls (a resident's perception once her turn holds them). A delivery turn answers through
+    /// [`Self::send_read_receipts`] from `AgentDeliveryTurn::acknowledge`.
+    pub async fn mark_shown<'a>(
         &self,
-        me: &Addressee,
         shown: impl IntoIterator<Item = &'a TranscriptEvent>,
     ) -> Result<ReceiptsSent, AircError> {
-        let wanted: Vec<&TranscriptEvent> = shown.into_iter().filter(|event| wants_receipt(event, me.peer())).collect();
+        let me = self.peer_id();
+        self.send_read_receipts(shown.into_iter().filter_map(|event| Owed::of(event, me))).await
+    }
+
+    /// Answer each owed receipt with one receipt frame addressed back to its sender in the
+    /// message's room. Call it once the events were handed to the consumer, never before.
+    pub async fn send_read_receipts(&self, owed: impl IntoIterator<Item = Owed>) -> Result<ReceiptsSent, AircError> {
+        let mut owed = owed.into_iter().peekable();
         let mut done = ReceiptsSent::default();
-        if wanted.is_empty() {
+        if owed.peek().is_none() {
             return Ok(done);
         }
         let rooms = self.subscription_set().await?;
-        for event in wanted {
-            let Some(room) = rooms.all().find(|sub| sub.room_id == event.room_id) else {
+        let shown_at_ms = crate::time::now_ms()?;
+        for one in owed {
+            let Some(room) = rooms.all().find(|sub| sub.room_id == one.room) else {
                 done.unroutable += 1;
                 continue;
             };
-            let mut headers = Headers::new();
-            headers.insert(HEADER_AIRC_RECEIPT_FOR.to_string(), event.event_id.to_string());
-            let target = PublishTarget::RoomByName(room.name.to_string()).to_peer(event.peer_id);
-            self.publish(target, FrameKind::Event, Body::Binary(Vec::new()) /* the header is the receipt */, headers).await?;
+            let receipt = Receipt {
+                event_id: one.event,
+                peer_id: self.peer_id(),
+                client_id: self.client_id(),
+                kind: ReceiptKind::Read,
+                received_at_ms: shown_at_ms,
+            };
+            let bytes = receipt.encode()?;
+            let target = PublishTarget::RoomByName(room.name.to_string()).to_peer(one.sender);
+            self.publish(target, FrameKind::Receipt, Body::Binary(bytes), Headers::new()).await?;
             done.sent += 1;
         }
         Ok(done)

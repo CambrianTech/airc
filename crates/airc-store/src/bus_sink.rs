@@ -722,6 +722,7 @@ fn kind_to_text(kind: Kind) -> &'static str {
         Kind::Signal => "signal",
         Kind::StreamChunk => "stream_chunk",
         Kind::Control => "control",
+        Kind::Receipt => "receipt",
     }
 }
 
@@ -734,6 +735,7 @@ fn kind_from_text(text: &str) -> Result<Kind, BusError> {
         "signal" => Ok(Kind::Signal),
         "stream_chunk" => Ok(Kind::StreamChunk),
         "control" => Ok(Kind::Control),
+        "receipt" => Ok(Kind::Receipt),
         other => Err(BusError::Sink(format!("unknown bus_events.kind: {other}"))),
     }
 }

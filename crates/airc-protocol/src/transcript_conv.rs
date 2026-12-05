@@ -49,9 +49,7 @@ impl Frame {
         let kind = match kind {
             FrameKind::Addressed => return Err(NotTranscribable),
             FrameKind::Message => TranscriptKind::Message,
-            FrameKind::Event if envelope.headers.contains_key(crate::HEADER_AIRC_RECEIPT_FOR) => {
-                TranscriptKind::Receipt
-            }
+            FrameKind::Receipt => TranscriptKind::Receipt,
             FrameKind::Event => {
                 if envelope
                     .body
@@ -184,11 +182,11 @@ mod tests {
             "event-kind preserves as system rather than message"
         );
 
-        // A read receipt is routed by its header, never by reading its body (card bc947b16).
+        // A read receipt is its own kind, never an event told apart by a header or its body
+        // (card bc947b16).
         let mut frame = message_frame();
-        frame.kind = FrameKind::Event;
+        frame.kind = FrameKind::Receipt;
         frame.envelope.body = None;
-        frame.envelope.headers.insert(crate::HEADER_AIRC_RECEIPT_FOR.to_string(), EventId::from_u128(0x02).to_string());
         assert_eq!(frame.into_transcript_event().unwrap().kind, TranscriptKind::Receipt);
 
         let mut frame = message_frame();
