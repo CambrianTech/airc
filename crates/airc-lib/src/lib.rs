@@ -131,7 +131,7 @@ pub use coordinator::{
     DEFAULT_HEARTBEAT_TTL_MS as COORDINATOR_HEARTBEAT_TTL_MS,
     DEFAULT_REFRESH_INTERVAL_MS as COORDINATOR_REFRESH_INTERVAL_MS,
 };
-pub use daemon::decode_wire_event;
+pub use daemon::{decode_wire_event, NewerEvent, WireEvent};
 pub use delivery_ack::DeliverySendOutcome;
 pub use diagnostic_event_sink::{
     AircEventDiagnosticSink, RecentDiagnostics, HEADER_DIAG_CODE, HEADER_DIAG_COMPONENT,
@@ -258,4 +258,6 @@ pub use airc_work::{
 mod addressing;
 mod agent_delivery;
 pub use addressing::Addressee;
+mod read_receipt;
 pub use agent_delivery::{AddressedWindow, AgentDeliveryTurn, HistorySummary};
+pub use read_receipt::{Owed, ReceiptsSent};

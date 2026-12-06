@@ -1298,3 +1298,68 @@ fn try_lock(home: &Path, consumer: &str) -> Result<DeliveryLock, AircError> {
     fs2::FileExt::try_lock_exclusive(&file).map_err(fail)?;
     Ok(DeliveryLock(file))
 }
+// what this catches (card bc947b16): a consumer shown messages addressed to it never told their
+// senders. Acknowledging a turn that handed out addressed history answers each request from
+// another peer with one receipt addressed back to that sender, keyed by the request's id; a
+// turn that showed nothing (settle_history false) answers none.
+#[tokio::test]
+async fn acknowledging_shown_requests_sends_each_sender_a_read_receipt() {
+    let (_dir, airc, room) = fixture().await;
+    let sender = airc_core::PeerId::new();
+    for n in 1..=3 {
+        let mut asked = request(&airc, room, n);
+        asked.peer_id = sender;
+        airc.append_event(asked).await.unwrap();
+    }
+    let receipts = |airc: Airc| async move {
+        let there = airc
+            .room_by_name_or_channel("delivery-test", "read")
+            .await
+            .unwrap();
+        let mut found: Vec<(String, MentionTarget)> = airc
+            .page_recent_in(&there, 64)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.kind == TranscriptKind::Receipt)
+            .map(|event| match &event.body {
+                Some(Body::Binary(bytes)) => (
+                    airc_core::Receipt::decode(bytes)
+                        .unwrap()
+                        .event_id
+                        .to_string(),
+                    event.target,
+                ),
+                other => panic!("a receipt carries its typed payload, got {other:?}"),
+            })
+            .collect();
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        found
+    };
+    let mut unshown = airc
+        .prepare_agent_delivery("receipts", 64, 8)
+        .await
+        .unwrap();
+    summary(&mut unshown, &airc).await.unwrap();
+    unshown.acknowledge(0, false).await.unwrap();
+    assert!(
+        receipts(airc.clone()).await.is_empty(),
+        "nothing shown: no receipts"
+    );
+    let mut turn = airc
+        .prepare_agent_delivery("receipts", 64, 8)
+        .await
+        .unwrap();
+    assert_eq!(summary(&mut turn, &airc).await.unwrap().addressed.len(), 3);
+    turn.acknowledge(0, true).await.unwrap();
+    let mut expected: Vec<(String, MentionTarget)> = (1..=3)
+        .map(|n| {
+            (
+                EventId::from_u128(n).to_string(),
+                MentionTarget::Peer(sender),
+            )
+        })
+        .collect();
+    expected.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(receipts(airc).await, expected);
+}

@@ -4,7 +4,7 @@ use std::path::Path;
 
 use airc_core::{Body, MentionTarget, RoomId, TranscriptEvent, TranscriptKind};
 use airc_ipc::{codec::read_response_frame, AttachRequest, AttachStart, DaemonClient, Response};
-use airc_lib::{decode_wire_event, Airc};
+use airc_lib::{decode_wire_event, Airc, WireEvent};
 use airc_protocol::HEADER_AIRC_CLIENT;
 
 use super::render::{normalize_channel, xml_escape, Sandbox};
@@ -116,10 +116,11 @@ pub(crate) async fn run(
                     while let Ok(Some(response)) = read_response_frame(&mut stream).await {
                         match response {
                             Response::Event { envelope } => match decode_wire_event(envelope) {
-                                Ok(event) => {
+                                // A kind newer than this build: not in its view.
+                                Ok(WireEvent::Newer(_)) => got_frame = true,
+                                Ok(WireEvent::Event(event)) => {
                                     got_frame = true;
-                                    if tx.send(MonitorFrame::Event(Box::new(event))).await.is_err()
-                                    {
+                                    if tx.send(MonitorFrame::Event(event)).await.is_err() {
                                         return;
                                     }
                                 }

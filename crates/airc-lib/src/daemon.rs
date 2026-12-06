@@ -68,6 +68,7 @@ fn kind_to_transcript(kind: Kind) -> TranscriptKind {
         Kind::Message => TranscriptKind::Message,
         Kind::Command => TranscriptKind::Command,
         Kind::CommandResult => TranscriptKind::CommandResult,
+        Kind::Receipt => TranscriptKind::Receipt,
         // Non-command event categories retain their coarse System projection.
         Kind::Event | Kind::Signal | Kind::StreamChunk | Kind::Control => TranscriptKind::System,
     }
@@ -163,15 +164,66 @@ pub(crate) fn project(env: &Envelope) -> TranscriptEvent {
     }
 }
 
+/// A daemon event as this build reads it: the event, or an envelope of a kind a newer build wrote.
+/// The newer one is typed, never a failed read: a page leaves it out and a live subscription steps
+/// past its cursor (card 66a5efb0; M5 2026-12-06 one `receipt` envelope failed every #general board
+/// read on a core whose airc-lib predated the kind, and killed its live subscription).
+pub enum WireEvent {
+    Event(Box<TranscriptEvent>),
+    Newer(NewerEvent),
+}
+
+/// Where an envelope of a newer kind sits, so a reader moves past it.
+pub struct NewerEvent {
+    pub event_id: airc_core::EventId,
+    pub room_id: airc_core::RoomId,
+    pub lamport: u64,
+    pub tag: i128,
+}
+
+impl WireEvent {
+    /// The event, when this build reads its kind.
+    pub fn readable(self) -> Option<TranscriptEvent> {
+        match self {
+            WireEvent::Event(event) => Some(*event),
+            WireEvent::Newer(_) => None,
+        }
+    }
+}
+
 /// Decode an airc-wire envelope buffer (as carried by `Response::Event`
 /// / `InboxResponse.envelopes`) and project it to the SDK transcript
 /// shape. A malformed buffer is surfaced as an error, never silently
-/// dropped. Public so live-feed consumers (the CLI monitor) decode
-/// daemon events without re-implementing the projection.
-pub fn decode_wire_event(bytes: Vec<u8>) -> Result<TranscriptEvent, AircError> {
-    let env = airc_wire::decode(bytes.into())
-        .map_err(|e| AircError::Route(format!("daemon event decode: {e}")))?;
-    Ok(project(&env))
+/// dropped; a kind newer than this build is [`WireEvent::Newer`]. Public so live-feed consumers (the
+/// CLI monitor) decode daemon events without re-implementing the projection.
+pub fn decode_wire_event(bytes: Vec<u8>) -> Result<WireEvent, AircError> {
+    let bytes = bytes::Bytes::from(bytes);
+    let route = |e: airc_wire::WireError| AircError::Route(format!("daemon event decode: {e}"));
+    match airc_wire::decode(bytes.clone()) {
+        Ok(env) => Ok(WireEvent::Event(Box::new(project(&env)))),
+        Err(airc_wire::WireError::NewerKind { tag }) => {
+            let view = airc_wire::WireEnvelope::read(&bytes).map_err(route)?;
+            let seq = view.seq().map_err(route)?;
+            Ok(WireEvent::Newer(NewerEvent {
+                event_id: view.event_id().map_err(route)?,
+                room_id: view.channel().map_err(route)?,
+                lamport: pack_seq(seq.epoch, seq.counter),
+                tag,
+            }))
+        }
+        Err(e) => Err(route(e)),
+    }
+}
+
+/// Decode a daemon page: the events this build reads, a newer kind left out.
+fn readable_page(envelopes: Vec<Vec<u8>>) -> Result<Vec<TranscriptEvent>, AircError> {
+    let mut events = Vec::with_capacity(envelopes.len());
+    for bytes in envelopes {
+        if let Some(event) = decode_wire_event(bytes)?.readable() {
+            events.push(event);
+        }
+    }
+    Ok(events)
 }
 
 impl Airc {
@@ -306,11 +358,7 @@ impl Airc {
                 before: None,
             })
             .await?;
-        response
-            .envelopes
-            .into_iter()
-            .map(decode_wire_event)
-            .collect()
+        readable_page(response.envelopes)
     }
 
     /// airc#1341: the channel's live presence from the daemon's router
@@ -323,11 +371,7 @@ impl Airc {
             .require_daemon_client()?
             .presence(airc_ipc::PresenceRequest { channel })
             .await?;
-        response
-            .envelopes
-            .into_iter()
-            .map(decode_wire_event)
-            .collect()
+        readable_page(response.envelopes)
     }
 
     /// Continuum #297: [`Airc::daemon_page_recent`] with the consumer's
@@ -351,11 +395,7 @@ impl Airc {
                 before: None,
             })
             .await?;
-        response
-            .envelopes
-            .into_iter()
-            .map(decode_wire_event)
-            .collect()
+        readable_page(response.envelopes)
     }
 
     pub(crate) async fn daemon_resume_from(
@@ -379,11 +419,7 @@ impl Airc {
                 before: None,
             })
             .await?;
-        response
-            .envelopes
-            .into_iter()
-            .map(decode_wire_event)
-            .collect()
+        readable_page(response.envelopes)
     }
 
     /// Most-recent `limit` events across ALL subscribed rooms, via the
@@ -466,9 +502,7 @@ impl Airc {
                 .await?;
             let count = response.envelopes.len();
             let has_more = response.has_more;
-            for bytes in response.envelopes {
-                all.push(decode_wire_event(bytes)?);
-            }
+            all.extend(readable_page(response.envelopes)?);
             // A page cut by BYTES (has_more) continues from its newest cursor; a
             // short page from a daemon that never cuts is the channel exhausted.
             if !has_more && count < page_size {
@@ -728,9 +762,17 @@ async fn spawn_channel_reader(
                 match read_response_frame(&mut stream).await {
                     Ok(Some(Response::Event { envelope })) => {
                         match decode_wire_event(envelope) {
-                            Ok(event) => {
+                            Ok(WireEvent::Newer(newer)) => {
+                                let (epoch, counter) = unpack_seq(newer.lamport);
+                                from = Some(IpcCursor {
+                                    epoch,
+                                    counter,
+                                    event_id: newer.event_id,
+                                });
+                            }
+                            Ok(WireEvent::Event(event)) => {
                                 from = Some(cursor_after(&event));
-                                if tx.send(Arc::new(event)).await.is_err() {
+                                if tx.send(Arc::new(*event)).await.is_err() {
                                     return; // consumer gone
                                 }
                                 backoff_ms = RECONNECT_BACKOFF_START_MS;
@@ -890,9 +932,20 @@ impl Airc {
                     match read_response_frame(&mut stream).await {
                         Ok(Some(Response::Event { envelope })) => match decode_wire_event(envelope)
                         {
-                            Ok(event) => {
+                            Ok(WireEvent::Newer(newer)) => {
+                                let (epoch, counter) = unpack_seq(newer.lamport);
+                                cursors.insert(
+                                    newer.room_id,
+                                    IpcCursor {
+                                        epoch,
+                                        counter,
+                                        event_id: newer.event_id,
+                                    },
+                                );
+                            }
+                            Ok(WireEvent::Event(event)) => {
                                 cursors.insert(event.room_id, cursor_after(&event));
-                                if tx.send(Arc::new(event)).await.is_err() {
+                                if tx.send(Arc::new(*event)).await.is_err() {
                                     return; // consumer gone
                                 }
                                 backoff_ms = RECONNECT_BACKOFF_START_MS;
@@ -1080,6 +1133,53 @@ fn attach_ack(ack: std::io::Result<Option<Response>>, what: &str) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // what this catches: an envelope of a kind a newer build wrote failed the whole page it rode in
+    // and killed the live subscription (M5 2026-12-06: `Unknown enum (tag = 7)` on every #general
+    // board read). It decodes as Newer with its place, so a page leaves it out and a reader steps past.
+    #[test]
+    fn a_kind_newer_than_this_build_is_typed_with_its_cursor_never_a_failed_decode() {
+        let mut env = Envelope::new(
+            airc_core::RoomId::from_u128(0x5eed),
+            (
+                PeerId::from_u128(0xa1),
+                airc_core::ClientId::from_u128(0xc1),
+            ),
+            // not Message: the schema default is left out of the table, so its layout differs
+            Kind::Event,
+            airc_bus::envelope::DeliveryClass::Durable,
+            bytes::Bytes::from_static(b"x"),
+        )
+        .with_event_id(airc_core::EventId::from_u128(0xe1));
+        env.seq = airc_bus::Seq::new(3, 9);
+        let event = airc_wire::encode(&env).to_vec();
+        env.kind = Kind::Receipt;
+        let receipt = airc_wire::encode(&env).to_vec();
+        // the one byte the kind changes is the kind's tag; give it a value no build has
+        let at: Vec<usize> = (0..event.len())
+            .filter(|&i| event[i] != receipt[i])
+            .collect();
+        assert_eq!(at.len(), 1, "the kinds differ in one tag byte");
+        let mut newer = event.clone();
+        newer[at[0]] = 0x63;
+
+        match decode_wire_event(newer.clone()).unwrap() {
+            WireEvent::Newer(n) => {
+                assert_eq!(
+                    (n.event_id, n.room_id, n.tag),
+                    (env.event_id, env.channel, 0x63)
+                );
+                assert_eq!(n.lamport, pack_seq(3, 9));
+            }
+            WireEvent::Event(_) => panic!("a tag this build lacks decoded as an event"),
+        }
+        let page = readable_page(vec![event, newer, receipt]).unwrap();
+        assert_eq!(
+            page.len(),
+            2,
+            "the newer kind is left out, the page still reads"
+        );
+    }
 
     #[test]
     fn command_categories_survive_projection_and_filter_pushdown() {

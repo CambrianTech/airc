@@ -457,16 +457,9 @@ async fn persists_across_handles_on_disk() {
 fn kind_and_delivery_text_round_trip_every_variant() {
     // The enum<->text mapping must cover every variant both ways so a
     // future variant can't silently corrupt the durable tier.
-    for kind in [
-        Kind::Message,
-        Kind::Event,
-        Kind::Command,
-        Kind::CommandResult,
-        Kind::Signal,
-        Kind::StreamChunk,
-        Kind::Control,
-    ] {
+    for kind in Kind::ALL {
         assert_eq!(kind_from_text(kind_to_text(kind)).unwrap(), kind);
+        assert_eq!(Kind::ALL[kind.index()], kind);
     }
     for delivery in [
         DeliveryClass::Durable,
@@ -739,4 +732,58 @@ async fn a_feed_scan_has_no_delivery_predicate() {
         assert!(!predicate.contains("delivery"), "{}", built.sql);
         assert!(predicate.contains("room_id"), "{}", built.sql);
     }
+}
+
+// what this catches: a row of a kind this build does not know (written by a newer build) failed every
+// read of its room: M5 2026-12-05 23:56Z-01:00Z an older daemon read one `receipt` row and every
+// resident's board read died with "unknown bus_events.kind". Such a row is outside this build's view:
+// page, the reverse page, the matched page and the count all skip it and still fill their limit.
+#[tokio::test]
+async fn a_kind_from_a_newer_build_is_outside_the_view_never_a_failed_read() {
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+    let sink = SqliteDurableSink::in_memory().await.unwrap();
+    let ch = RoomId::from_u128(0x0e1);
+    let rows: Vec<_> = (0..6u64).map(|c| durable_at(ch, 1, c)).collect();
+    sink.append_batch(&rows.iter().collect::<Vec<_>>())
+        .await
+        .unwrap();
+    let newer = [rows[1].event_id, rows[4].event_id].map(|id| id.as_uuid());
+    bus_event::Entity::update_many()
+        .col_expr(
+            bus_event::Column::Kind,
+            sea_orm::sea_query::Expr::value("a_kind_from_a_newer_build"),
+        )
+        .filter(bus_event::Column::EventId.is_in(newer))
+        .exec(&sink.db)
+        .await
+        .unwrap();
+    let known = |page: &[Envelope]| page.iter().map(|e| e.seq.counter).collect::<Vec<u64>>();
+
+    assert_eq!(known(&sink.page(ch, None, 3).await.unwrap()), vec![0, 2, 3]);
+    assert_eq!(
+        known(&sink.page_tail(ch, None, 3).await.unwrap()),
+        vec![2, 3, 5]
+    );
+    let origin = Cursor::new(Seq::new(0, 0), EventId::from_u128(0));
+    let through = rows[5].cursor();
+    let any = airc_core::HeaderFilter::Any;
+    let page = sink
+        .page_matching(
+            ch,
+            origin,
+            through,
+            airc_core::HistoryMatch::headers(&any),
+            10,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(known(&page.rows), vec![0, 2, 3, 5]);
+    assert_eq!(
+        sink.count_matching(ch, origin, through, &any, None)
+            .await
+            .unwrap()
+            .count,
+        4
+    );
 }

@@ -345,7 +345,13 @@ impl AgentDeliveryTurn {
             }
             turn.state.live = delivered;
             advance_read_marker(&turn.airc, &turn.state.live).await?;
+            let me = turn.airc.peer_id();
+            let mut owed: Vec<crate::Owed> = turn.live.events[..live_end]
+                .iter()
+                .filter_map(|event| crate::Owed::of(event, me))
+                .collect();
             if let (true, Some(progress)) = (settle_history, turn.progress.take()) {
+                owed.extend(progress.owed);
                 turn.state.history_counted |= progress.counted_shown;
                 if turn.state.one_page {
                     // One page shown: the rest of the backlog is settled, never walked.
@@ -361,7 +367,20 @@ impl AgentDeliveryTurn {
                     turn.state.unsearched = progress.unsearched;
                 }
             }
-            persist(&turn.airc, &turn.consumer, &turn.state).await
+            persist(&turn.airc, &turn.consumer, &turn.state).await?;
+            // The consumer was shown these: their senders hear so. The delivery itself is
+            // settled above, so a refused receipt is said and never undoes it.
+            if let Err(error) = turn.airc.send_read_receipts(owed).await {
+                turn.airc.emit_diag(
+                    airc_diagnostics::DiagnosticEvent::error(
+                        airc_diagnostics::DiagnosticComponent::Subscriber,
+                        airc_diagnostics::DiagnosticCode::DeliveryAckSendFailed,
+                        "read receipts not sent for a shown delivery turn",
+                    )
+                    .with_field("error", error),
+                );
+            }
+            Ok(())
         })
         .await
         .map_err(fail)?

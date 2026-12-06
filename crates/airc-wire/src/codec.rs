@@ -62,6 +62,7 @@ fn kind_to_fb(kind: Kind) -> fb::Kind {
         Kind::Signal => fb::Kind::Signal,
         Kind::StreamChunk => fb::Kind::StreamChunk,
         Kind::Control => fb::Kind::Control,
+        Kind::Receipt => fb::Kind::Receipt,
     }
 }
 
@@ -74,6 +75,7 @@ fn kind_from_fb(kind: fb::Kind) -> Kind {
         fb::Kind::Signal => Kind::Signal,
         fb::Kind::StreamChunk => Kind::StreamChunk,
         fb::Kind::Control => Kind::Control,
+        fb::Kind::Receipt => Kind::Receipt,
     }
 }
 
@@ -273,7 +275,14 @@ impl<'buf> WireEnvelope<'buf> {
 
     /// Envelope category (§2).
     pub fn kind(&self) -> Result<Kind, WireError> {
-        Ok(kind_from_fb(self.inner.kind()?))
+        match self.inner.kind() {
+            Ok(kind) => Ok(kind_from_fb(kind)),
+            Err(planus::Error {
+                error_kind: planus::errors::ErrorKind::UnknownEnumTag { source },
+                ..
+            }) => Err(WireError::NewerKind { tag: source.tag }),
+            Err(malformed) => Err(WireError::Malformed(malformed)),
+        }
     }
 
     /// Delivery / retention class (§2, §3.3, §3.4).
