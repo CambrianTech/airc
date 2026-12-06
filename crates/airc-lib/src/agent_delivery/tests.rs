@@ -878,22 +878,26 @@ async fn a_consumer_further_behind_than_a_turn_reattaches_at_the_present() {
     );
 }
 // what this catches (Codex on the addressee index): the store pre-filter keeps
-// the exact Addressee semantics. A typed-target request, my name in another case
-// and my shown id are shown; `@Codex` (a store candidate, someone else's) and my
-// name mid-sentence are not, under a range of ambient events.
+// the exact Addressee semantics. Only a typed-target request or broadcast with
+// addressed-peers header is shown; broadcasts without the header are ambient.
 #[tokio::test]
 async fn the_addressee_index_keeps_exact_addressing() {
     let (_dir, airc, room) = fixture().await;
-    let name = airc.agent_name().to_uppercase();
-    let shown = airc.peer_id().shown();
+    // Event 1: direct peer-targeted request → addressed.
     airc.append_event(request(&airc, room, 1)).await.unwrap();
-    say(&airc, room, 2, &format!("@{name} please look")).await;
-    say(&airc, room, 3, &format!(" ,@{shown} ping")).await;
+    // Events 2-3: typed DM to self (the new way to address).
+    addressed(&airc, room, 2, "please look").await;
+    addressed(&airc, room, 3, "ping").await;
+    // Event 4: broadcast with @Codex in body — no addressing info → ambient.
     say(&airc, room, 4, "@Codex not for you").await;
+    // Event 5: broadcast with @name mid-sentence — still ambient (no header).
+    let name = airc.agent_name();
     say(&airc, room, 5, &format!("ask @{name} later")).await;
     for n in 6..=200 {
         append(&airc, room, n).await;
     }
+    // Only peer-targeted events 1, 2, 3 are addressed; broadcasts without
+    // addressing headers (4, 5) and ambient events (6+) are not.
     assert_eq!(walk(&airc, "exact", WINDOW, false).await, vec![3, 2, 1]);
 }
 // what this catches (Codex on #1618): an addressed obligation survives output
@@ -1297,4 +1301,25 @@ fn try_lock(home: &Path, consumer: &str) -> Result<DeliveryLock, AircError> {
     let file = lock_file(home, consumer)?;
     fs2::FileExt::try_lock_exclusive(&file).map_err(fail)?;
     Ok(DeliveryLock(file))
+}
+
+/// Event `n` saying `text` to this specific peer (typed DM target).
+async fn addressed(airc: &Airc, room: RoomId, n: u64, text: &str) {
+    airc.append_event(TranscriptEvent {
+        event_id: EventId::from_u128(n as u128),
+        room_id: room,
+        peer_id: airc.peer_id(),
+        client_id: airc.client_id(),
+        kind: TranscriptKind::Message,
+        occurred_at_ms: n,
+        lamport: n,
+        target: MentionTarget::Peer(airc.peer_id()),
+        headers: Headers::new(),
+        body: Some(Body::text(text)),
+        attachment: None,
+        receipt: None,
+        metadata: serde_json::Value::Null,
+    })
+    .await
+    .unwrap();
 }

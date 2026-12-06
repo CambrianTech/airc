@@ -54,6 +54,9 @@ impl Addressee {
 
     /// Check whether a short-peer-id string (8 hex chars) matches my own id.
     fn matches_peer_short(&self, short: &str) -> bool {
+        if short.is_empty() {
+            return false;
+        }
         let mine = self.peer.to_string();
         if mine.len() < short.len() {
             return false;
@@ -142,34 +145,41 @@ mod tests {
     #[test]
     fn broadcast_with_addressed_peers_header() {
         let fable = Addressee::new(PeerId::from_u128(0x7711fe60 << 96), ["Fable".into()]);
-        // First 8 hex chars of PeerId::from_u128(0x7711fe60 << 96)
+        let codex = Addressee::new(PeerId::from_u128(0xdeadbeef << 96), ["Codex".into()]);
+        // Short IDs for the two peers.
         let fable_short = PeerId::from_u128(0x7711fe60 << 96).to_string();
-        let mut headers = Headers::new();
-        headers.insert(
+        let codex_short = PeerId::from_u128(0xdeadbeef << 96).to_string();
+
+        // Header with only fable's ID.
+        let mut fable_header = Headers::new();
+        fable_header.insert(
             HEADER_AIRC_ADDRESSED_PEERS.to_string(),
-            format!("{},deadbeef0000", &fable_short[..8]),
+            format!("{}", &fable_short[..8]),
         );
         // My id is in the header → addressed.
         assert!(fable.is_addressed(&with_headers(
             "@Fable review #1",
             MentionTarget::All,
-            headers.clone(),
+            fable_header.clone(),
         )));
 
-        let codex = Addressee::new(PeerId::from_u128(0xdeadbeef << 96), ["Codex".into()]);
-        // My id is NOT in the header → not addressed.
+        // Codex not in that header → not addressed.
         assert!(!codex.is_addressed(&with_headers(
             "@Fable review #1",
             MentionTarget::All,
-            headers.clone(),
+            fable_header.clone(),
         )));
 
-        let both = Addressee::new(PeerId::from_u128(0xdeadbeef << 96), ["Codex".into()]);
-        // Both ids in header → codex is addressed.
-        assert!(both.is_addressed(&with_headers(
+        // Header with both IDs → codex is now addressed too.
+        let mut both_header = Headers::new();
+        both_header.insert(
+            HEADER_AIRC_ADDRESSED_PEERS.to_string(),
+            format!("{},{}", &fable_short[..8], &codex_short[..8]),
+        );
+        assert!(codex.is_addressed(&with_headers(
             "@Fable @Codex, review",
             MentionTarget::All,
-            headers.clone(),
+            both_header.clone(),
         )));
 
         // Header present but empty → not addressed.
