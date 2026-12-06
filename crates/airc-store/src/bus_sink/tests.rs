@@ -455,19 +455,15 @@ async fn persists_across_handles_on_disk() {
 
 #[test]
 fn kind_and_delivery_text_round_trip_every_variant() {
-    // The enum<->text mapping must cover every variant both ways so a
-    // future variant can't silently corrupt the durable tier.
-    for kind in [
-        Kind::Message,
-        Kind::Event,
-        Kind::Command,
-        Kind::CommandResult,
-        Kind::Signal,
-        Kind::StreamChunk,
-        Kind::Control,
-    ] {
-        assert_eq!(kind_from_text(kind_to_text(kind)).unwrap(), kind);
+    // BusEventKind round-trip via ActiveEnum (TEXT-backed).
+    for variant in crate::entities::bus_event_kind::BusEventKind::ALL {
+        assert_eq!(
+            crate::entities::bus_event_kind::BusEventKind::from_str(variant.as_str()).unwrap(),
+            variant,
+            "text round-trip must preserve the enum value"
+        );
     }
+    // DeliveryClass still uses text mapping (not yet an ActiveEnum).
     for delivery in [
         DeliveryClass::Durable,
         DeliveryClass::EphemeralLatest,

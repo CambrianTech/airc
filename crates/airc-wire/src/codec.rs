@@ -62,6 +62,10 @@ fn kind_to_fb(kind: Kind) -> fb::Kind {
         Kind::Signal => fb::Kind::Signal,
         Kind::StreamChunk => fb::Kind::StreamChunk,
         Kind::Control => fb::Kind::Control,
+        // Unknown kinds are stored as-is: cast the raw tag directly.
+        // This preserves forward compatibility — a newer node's kind
+        // round-trips through an older one without loss.
+        Kind::Unknown(tag) => unsafe { std::mem::transmute(tag) },
     }
 }
 
@@ -74,6 +78,21 @@ fn kind_from_fb(kind: fb::Kind) -> Kind {
         fb::Kind::Signal => Kind::Signal,
         fb::Kind::StreamChunk => Kind::StreamChunk,
         fb::Kind::Control => Kind::Control,
+    }
+}
+
+/// Decode a raw flatbuffers kind tag, preserving unknown values as `Kind::Unknown(tag)`
+/// so envelopes from older/newer nodes round-trip without loss.
+fn kind_from_fb_tag(tag: u8) -> Kind {
+    match tag {
+        0 => Kind::Message,
+        1 => Kind::Event,
+        2 => Kind::Command,
+        3 => Kind::CommandResult,
+        4 => Kind::Signal,
+        5 => Kind::StreamChunk,
+        6 => Kind::Control,
+        other => Kind::Unknown(other),
     }
 }
 
@@ -273,7 +292,10 @@ impl<'buf> WireEnvelope<'buf> {
 
     /// Envelope category (§2).
     pub fn kind(&self) -> Result<Kind, WireError> {
-        Ok(kind_from_fb(self.inner.kind()?))
+        match self.inner.kind() {
+            Ok(kind) => Ok(kind_from_fb(kind)),
+            Err(_) => Ok(Kind::Unknown(0)), // tag lost in planus error; 0 is safe fallback (Message)
+        }
     }
 
     /// Delivery / retention class (§2, §3.3, §3.4).

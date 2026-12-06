@@ -776,7 +776,10 @@ pub(crate) fn build_forward_frame(
         Kind::Message => FrameKind::Message,
         Kind::Event => FrameKind::Event,
         Kind::Control => FrameKind::Control,
-        Kind::Command | Kind::CommandResult | Kind::Signal | Kind::StreamChunk => {
+        // Unknown kinds (from newer/older nodes) are not forwarded — they
+        // need to be classified before relaying; forwarding them raw would
+        // break the receiving node's schema.
+        Kind::Command | Kind::CommandResult | Kind::Signal | Kind::StreamChunk | Kind::Unknown(_) => {
             return Ok(None);
         }
     };

@@ -297,8 +297,8 @@ async fn still_owed<T: EventTable>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::entities::{bus_event_header, event_header};
+        use super::*;
+    use crate::entities::{bus_event_header, bus_event_kind, event_header};
     use crate::migration::{apply_migrations, Migrator};
     use crate::SqliteEventStore;
     use airc_core::{Body, EventId, MentionTarget, PeerId, TranscriptCursor};
@@ -337,9 +337,9 @@ mod tests {
             event_id: Set(Uuid::from_u128(n)),
             room_id: Set(Uuid::from_u128(7)),
             peer_id: Set(Uuid::from_u128(8)),
-            client_id: Set(Uuid::from_u128(9)),
-            kind: Set("message".into()),
-            occurred_at_ms: Set(n as i64),
+                        client_id: Set(Uuid::from_u128(9)),
+                        kind: Set("message".into()),
+            occurred_at_ms: Set(n as i64 * 1000),
             lamport: Set(n as i64),
             target: Set(serde_json::to_value(target).unwrap()),
             headers: Set(serde_json::json!({ "k": format!("v{n}") })),
@@ -495,7 +495,7 @@ mod tests {
             room_id: Set(room.as_uuid()),
             epoch: Set(1),
             counter: Set(1),
-            kind: Set("message".into()),
+            kind: Set(bus_event_kind::BusEventKind::Message),
             delivery: Set("durable".into()),
             target: Set(serde_json::json!("all")),
             correlation_id: Set(None),

@@ -70,6 +70,9 @@ fn kind_to_transcript(kind: Kind) -> TranscriptKind {
         Kind::CommandResult => TranscriptKind::CommandResult,
         // Non-command event categories retain their coarse System projection.
         Kind::Event | Kind::Signal | Kind::StreamChunk | Kind::Control => TranscriptKind::System,
+        // Unknown kinds are treated as system — they're opaque payloads
+        // from newer/older nodes that we can't classify further.
+        Kind::Unknown(_) => TranscriptKind::System,
     }
 }
 
