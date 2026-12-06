@@ -149,7 +149,7 @@ mod tests {
             host.inner.lan_tcp.lock().await.is_none(),
             "forwarding must not create a transport"
         );
-        host.append_received_frame(frame.clone()).await;
+        host.append_received_frame(Arc::new(frame.clone())).await;
         assert_eq!(*sink.0.lock().await, vec![frame]);
         assert!(host
             .event_store()
