@@ -277,7 +277,7 @@ impl Airc {
             .await
     }
 
-        pub(crate) async fn append_received_frame(&self, frame: Arc<Frame>) {
+    pub(crate) async fn append_received_frame(&self, frame: Arc<Frame>) {
         // Card 39d37629: delivery-ack responses are receipts, not
         // transcript content — intercept them ahead of persistence
         // and hand them to in-process `send_with_delivery_ack`
