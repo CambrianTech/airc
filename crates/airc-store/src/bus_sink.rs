@@ -339,6 +339,7 @@ impl DurableSink for SqliteDurableSink {
                         }
                     };
                     let envelopes = span
+                        .filter(readable())
                         .all(&self.readers)
                         .await
                         .map_err(BusError::sink_source)?
@@ -393,6 +394,7 @@ impl DurableSink for SqliteDurableSink {
                         }
                     };
                     let envelopes = span
+                        .filter(readable())
                         .all(&self.readers)
                         .await
                         .map_err(BusError::sink_source)?
@@ -431,8 +433,9 @@ impl DurableSink for SqliteDurableSink {
             .unwrap_or(u64::MAX)
             .min(i64::MAX as u64);
 
-        let mut query =
-            bus_event::Entity::find().filter(bus_event::Column::RoomId.eq(channel.as_uuid()));
+        let mut query = bus_event::Entity::find()
+            .filter(bus_event::Column::RoomId.eq(channel.as_uuid()))
+            .filter(readable());
 
         // Strictly after the cursor in generational order (`cursor_range`: one index seek).
         if let Some(c) = from_cursor {
@@ -470,8 +473,9 @@ impl DurableSink for SqliteDurableSink {
             .unwrap_or(u64::MAX)
             .min(i64::MAX as u64);
 
-        let mut query =
-            bus_event::Entity::find().filter(bus_event::Column::RoomId.eq(channel.as_uuid()));
+        let mut query = bus_event::Entity::find()
+            .filter(bus_event::Column::RoomId.eq(channel.as_uuid()))
+            .filter(readable());
 
         if let Some(c) = before {
             query = query.filter(crate::cursor_range::bus_before(c));
@@ -618,6 +622,7 @@ fn from_model(m: bus_event::Model) -> Result<Envelope, BusError> {
 fn in_range(channel: RoomId, after: Cursor, through: Cursor) -> sea_orm::Condition {
     sea_orm::Condition::all()
         .add(bus_event::Column::RoomId.eq(channel.as_uuid()))
+        .add(readable())
         .add(crate::cursor_range::bus_after(after))
         .add(crate::cursor_range::bus_through(through))
 }
@@ -711,6 +716,14 @@ pub(crate) fn read_only_options(path: &Path) -> sea_orm::sqlx::sqlite::SqliteCon
         .read_only(true)
         .create_if_missing(false)
         .busy_timeout(POOL_ACQUIRE_TIMEOUT)
+}
+
+/// The rows this build can read: those of a kind it knows ([`Kind::ALL`]). Every read select carries it,
+/// so a row a newer build wrote (a kind added since) is outside this build's view, counted by no page,
+/// never decoded and never a failed read (card 66a5efb0; M5 2026-12-05 23:56Z-01:00Z an older daemon
+/// failed every resident's board read on one `receipt` row).
+fn readable() -> sea_orm::sea_query::SimpleExpr {
+    bus_event::Column::Kind.is_in(Kind::ALL.iter().map(|k| kind_to_text(*k)))
 }
 
 fn kind_to_text(kind: Kind) -> &'static str {
