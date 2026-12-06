@@ -156,10 +156,12 @@ where
     }
 }
 
+type RelaySnapshot = Vec<(usize, mpsc::Sender<Result<Arc<Frame>, RelayClientError>>)>;
+
 async fn dispatch(inner: &Arc<Inner>, frame: Frame) {
     // Snapshot the matching subscribers then release the lock before
     // awaiting on each. A slow subscriber slows only itself.
-    let snapshot: Vec<(usize, mpsc::Sender<Result<Arc<Frame>, RelayClientError>>)> = {
+    let snapshot: RelaySnapshot = {
         let subs = inner.subscribers.lock().await;
         subs.iter()
             .enumerate()
