@@ -31,7 +31,7 @@ use sea_orm::{
 };
 use uuid::Uuid;
 
-use crate::entities::{bus_event, event};
+use crate::entities::{bus_event, bus_event_kind, event};
 use crate::error::StoreError;
 use crate::event_table::EventTable;
 use crate::header_query::write_header_rows;
@@ -337,9 +337,9 @@ mod tests {
             event_id: Set(Uuid::from_u128(n)),
             room_id: Set(Uuid::from_u128(7)),
             peer_id: Set(Uuid::from_u128(8)),
-            client_id: Set(Uuid::from_u128(9)),
-            kind: Set("message".into()),
-            occurred_at_ms: Set(n as i64),
+                        client_id: Set(Uuid::from_u128(9)),
+                        kind: Set("message".into()),
+            occurred_at_ms: Set(n as i64 * 1000),
             lamport: Set(n as i64),
             target: Set(serde_json::to_value(target).unwrap()),
             headers: Set(serde_json::json!({ "k": format!("v{n}") })),
@@ -495,7 +495,7 @@ mod tests {
             room_id: Set(room.as_uuid()),
             epoch: Set(1),
             counter: Set(1),
-            kind: Set("message".into()),
+            kind: Set(bus_event_kind::BusEventKind::Message),
             delivery: Set("durable".into()),
             target: Set(serde_json::json!("all")),
             correlation_id: Set(None),

@@ -24,6 +24,8 @@
 
 use sea_orm::entity::prelude::*;
 
+use super::bus_event_kind::BusEventKind;
+
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
 #[sea_orm(table_name = "bus_events")]
 pub struct Model {
@@ -39,9 +41,9 @@ pub struct Model {
     /// Generational order low half (`seq.counter`) — the in-memory
     /// monotonic counter within an epoch.
     pub counter: i64,
-    /// `Kind` serialised as snake_case text (self-documenting; no enum
-    /// mapping table migration when a kind is added).
-    pub kind: String,
+    /// `Kind` as a typed SeaORM ActiveEnum backed by TEXT — exhaustive matches in Rust,
+    /// self-documenting storage, no migration needed when kinds are added.
+    pub kind: BusEventKind,
     /// `DeliveryClass` serialised as snake_case text. Only `durable`
     /// rows ever reach this table (§3.3 efficiency keystone).
     pub delivery: String,

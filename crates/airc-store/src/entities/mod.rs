@@ -37,9 +37,10 @@
 pub mod account_registry;
 pub mod beacon;
 pub mod beacon_channel;
-pub mod bus_epoch;
 pub mod bus_event;
 pub mod bus_event_header;
+pub mod bus_epoch;
+pub mod bus_event_kind;
 pub mod event;
 pub mod event_header;
 pub mod local_identity;

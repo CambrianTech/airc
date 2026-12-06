@@ -41,6 +41,7 @@ use airc_bus::{BusError, DurableSink, Seq};
 use airc_core::{ClientId, EventId, Headers, PeerId, RoomId};
 
 use crate::entities::bus_event;
+use crate::entities::bus_event_kind::BusEventKind;
 
 /// The store's one busy and pool-acquire backstop (`crate::sqlite::POOL_ACQUIRE_TIMEOUT`).
 use crate::sqlite::POOL_ACQUIRE_TIMEOUT;
@@ -529,7 +530,7 @@ impl DurableSink for SqliteDurableSink {
 
         let mut query = bus_event::Entity::find()
             .filter(bus_event::Column::RoomId.eq(channel.as_uuid()))
-            .filter(bus_event::Column::Kind.is_in(kinds.iter().map(|k| kind_to_text(*k))));
+            .filter(bus_event::Column::Kind.is_in(kinds.iter().map(BusEventKind::from_kind)));
 
         if let Some(c) = before {
             query = query.filter(strictly_before(c));
@@ -589,7 +590,7 @@ fn to_active_model(e: &Envelope) -> Result<bus_event::ActiveModel, BusError> {
         room_id: Set(e.channel.as_uuid()),
         epoch: Set(u64_to_i64("bus_events.epoch", e.seq.epoch)?),
         counter: Set(u64_to_i64("bus_events.counter", e.seq.counter)?),
-        kind: Set(kind_to_text(e.kind).to_owned()),
+        kind: Set(BusEventKind::from_kind(&e.kind)),
         delivery: Set(delivery_to_text(e.delivery).to_owned()),
         target: Set(serde_json::to_value(&e.target).map_err(codec)?),
         correlation_id: Set(e.correlation_id),
@@ -618,7 +619,7 @@ fn from_model(m: bus_event::Model) -> Result<Envelope, BusError> {
             ClientId::from_uuid(m.client_id),
         ),
         target,
-        kind: kind_from_text(&m.kind)?,
+        kind: m.kind.to_kind(),
         delivery: delivery_from_text(&m.delivery)?,
         seq: Seq::new(
             i64_to_u64("bus_events.epoch", m.epoch)?,
@@ -776,35 +777,7 @@ fn strictly_before(c: Cursor) -> sea_orm::sea_query::SimpleExpr {
             .eq(epoch)
             .and(Expr::col(bus_event::Column::Counter).eq(counter))
             .and(Expr::col(bus_event::Column::EventId).lt(event_id)))
-}
-
-fn kind_to_text(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Message => "message",
-        Kind::Event => "event",
-        Kind::Command => "command",
-        Kind::CommandResult => "command_result",
-        Kind::Signal => "signal",
-        Kind::StreamChunk => "stream_chunk",
-        Kind::Control => "control",
-    }
-}
-
-fn kind_from_text(text: &str) -> Result<Kind, BusError> {
-    match text {
-        "message" => Ok(Kind::Message),
-        "event" => Ok(Kind::Event),
-        "command" => Ok(Kind::Command),
-        "command_result" => Ok(Kind::CommandResult),
-        "signal" => Ok(Kind::Signal),
-        "stream_chunk" => Ok(Kind::StreamChunk),
-        "control" => Ok(Kind::Control),
-        other => Err(BusError::Sink(format!("unknown bus_events.kind: {other}"))),
-    }
-}
-
-fn delivery_to_text(delivery: DeliveryClass) -> &'static str {
-    match delivery {
+}fn delivery_to_text(delivery: DeliveryClass) -> &'static str {    match delivery {
         DeliveryClass::Durable => "durable",
         DeliveryClass::EphemeralLatest => "ephemeral_latest",
         DeliveryClass::EphemeralWindow => "ephemeral_window",
