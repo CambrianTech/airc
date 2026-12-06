@@ -31,7 +31,7 @@ use sea_orm::{
 };
 use uuid::Uuid;
 
-use crate::entities::{bus_event, bus_event_kind, event};
+use crate::entities::{bus_event, event};
 use crate::error::StoreError;
 use crate::event_table::EventTable;
 use crate::header_query::write_header_rows;
@@ -297,8 +297,8 @@ async fn still_owed<T: EventTable>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::entities::{bus_event_header, event_header};
+        use super::*;
+    use crate::entities::{bus_event_header, bus_event_kind, event_header};
     use crate::migration::{apply_migrations, Migrator};
     use crate::SqliteEventStore;
     use airc_core::{Body, EventId, MentionTarget, PeerId, TranscriptCursor};
