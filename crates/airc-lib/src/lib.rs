@@ -45,6 +45,7 @@ pub mod airc;
 pub mod backfill;
 mod broadcast_deduper;
 pub mod capability_registry;
+pub mod card_checks;
 pub mod command_bus;
 pub mod coordinator;
 mod daemon;
@@ -258,4 +259,6 @@ pub use airc_work::{
 mod addressing;
 mod agent_delivery;
 pub use addressing::Addressee;
+mod read_receipt;
+pub use read_receipt::{Owed, ReceiptsSent};
 pub use agent_delivery::{AddressedWindow, AgentDeliveryTurn, HistorySummary};

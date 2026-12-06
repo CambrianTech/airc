@@ -264,9 +264,12 @@ pub enum Command {
     /// `airc publish --room`). Without `--room`, defaults to the
     /// current room.
     Msg {
-        /// Address a peer UUID in the selected subscribed room. @name in prose is only a label.
-        #[arg(long, value_name = "PEER_UUID")]
-        to: Option<uuid::Uuid>,
+        /// Address one peer in the selected room: its name (as `airc whois` shows it, any case, an
+        /// optional leading @) or its peer id. A name must name exactly one peer seen in the room in
+        /// the last 48 h; otherwise the send is refused, listing who it could mean. An @name in the
+        /// body is only a label.
+        #[arg(long, value_name = "NAME_OR_PEER_ID")]
+        to: Option<crate::publish_target::PeerHandle>,
         #[arg(long)]
         socket: Option<PathBuf>,
         #[command(flatten)]
@@ -671,19 +674,32 @@ pub enum SosAction {
 
 #[cfg(test)]
 mod tests {
+    // what this catches: a recipient taken from the body text (an @name in prose stays a label), or a
+    // `--to` that is neither a peer id nor one name accepted as either.
     #[test]
-    fn msg_recipient_is_explicit_uuid_not_body_text() {
+    fn msg_recipient_is_an_explicit_id_or_name_never_body_text() {
         use super::{Cli, Command};
+        use crate::publish_target::PeerHandle;
         use clap::Parser;
         let id = "9bb24964-1a1a-43e2-a5aa-8140362bab63";
         let parsed = Cli::try_parse_from(["airc", "msg", "--room", "other", "--to", id, "hello"])
             .expect("typed recipient");
-        assert!(
-            matches!(parsed.command, Command::Msg { to: Some(peer), .. } if peer.to_string() == id)
-        );
+        assert!(matches!(
+            parsed.command,
+            Command::Msg { to: Some(PeerHandle::Id(peer)), .. } if peer.to_string() == id
+        ));
         let broadcast = Cli::try_parse_from(["airc", "msg", "@Cormac hello"]).expect("body label");
         assert!(matches!(broadcast.command, Command::Msg { to: None, .. }));
-        assert!(Cli::try_parse_from(["airc", "msg", "--to", "Cormac", "hello"]).is_err());
+        for name in ["Cormac", "@Cormac"] {
+            let named =
+                Cli::try_parse_from(["airc", "msg", "--to", name, "hello"]).expect("a name");
+            assert!(matches!(
+                named.command,
+                Command::Msg { to: Some(PeerHandle::Name(ref n)), .. } if n == "Cormac"
+            ));
+        }
+        assert!(Cli::try_parse_from(["airc", "msg", "--to", "two words", "hello"]).is_err());
+        assert!(Cli::try_parse_from(["airc", "msg", "--to", "@", "hello"]).is_err());
     }
     #[test]
     fn home_and_here_conflict_at_parse_time() {

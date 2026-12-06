@@ -99,21 +99,6 @@ pub(crate) fn classify_room_arg(name: &str) -> Result<RoomArg, Box<dyn std::erro
     })
 }
 
-/// Resolve once and pin the validated target, including legacy defaults and IDs.
-pub(crate) async fn mesh_publish_target(
-    airc: &Airc,
-    name: Option<&str>,
-) -> Result<airc_lib::PublishTarget, Box<dyn std::error::Error>> {
-    let room = match name {
-        Some(name) => airc.room_by_name_or_channel(name, "publish to").await?,
-        None => airc.current_room().await?,
-    };
-    reject_recovery_room(Some(&room.name))?;
-    Ok(airc_lib::PublishTarget::RoomByName(
-        room.channel.to_string(),
-    ))
-}
-
 /// `room` — print current room. `room <name>` — switch to a
 /// deterministic room derived from `<name>`.
 pub async fn run_room(home: &Path, name: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
@@ -3551,27 +3536,6 @@ mod tests {
         })
         .await
         .expect("the remaining join must release its own fallback");
-    }
-
-    // Regression: join sos created a silent parallel room during fresh Windows onboarding.
-    #[tokio::test]
-    async fn sos_room_persisted_default_and_id_cannot_be_publish_targets() {
-        let home = tempfile::tempdir().expect("test directory");
-        let legacy = Airc::open(home.path()).await.unwrap();
-        let sos = legacy.join("sos").await.unwrap();
-        drop(legacy);
-        let airc = Airc::open(home.path()).await.unwrap();
-        for name in [None, Some("sos"), Some(sos.channel.to_string().as_str())] {
-            let error = mesh_publish_target(&airc, name).await.unwrap_err();
-            assert!(error.to_string().contains("airc sos watch"));
-        }
-        // History remains addressable; validation never removes the subscription.
-        assert!(airc.room_by_channel(sos.channel).await.unwrap().is_some());
-        let general = airc.join("general").await.unwrap();
-        assert!(matches!(
-            mesh_publish_target(&airc, None).await.unwrap(),
-            airc_lib::PublishTarget::RoomByName(id) if id == general.channel.to_string()
-        ));
     }
 
     #[tokio::test]

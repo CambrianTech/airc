@@ -69,6 +69,8 @@ pub enum IpcKind {
     Signal,
     StreamChunk,
     Control,
+    /// A reader's acknowledgment of one earlier event.
+    Receipt,
     /// Peer-to-peer traffic readable by its two ends only (a handshake step or
     /// a sealed command/result). Never enters the bus or any transcript.
     Addressed,

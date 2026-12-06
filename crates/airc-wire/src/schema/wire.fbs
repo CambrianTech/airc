@@ -35,6 +35,8 @@ enum Kind : ubyte {
   Signal,
   StreamChunk,
   Control,
+  // A reader's acknowledgment of one earlier event; its payload is the typed receipt.
+  Receipt,
 }
 
 // Delivery + retention class (§2, §3.3, §3.4). Mirrors

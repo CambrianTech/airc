@@ -28,7 +28,7 @@ pub async fn run_publish(
     let body = load_body(body_text, body_json, stdin)?;
     let parsed_headers = parse_headers(&headers)?;
     let airc = crate::commands::attached_airc(home).await?;
-    let target = crate::commands::mesh_publish_target(&airc, room.as_deref()).await?;
+    let target = crate::publish_target::mesh_publish_target(&airc, room.as_deref()).await?;
     let receipt = airc
         .publish(target, frame_kind_from(kind), body, parsed_headers)
         .await?;

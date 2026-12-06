@@ -61,6 +61,7 @@ pub const HEADER_AIRC_COMMAND_KIND: &str = "airc.command_kind";
 /// headers/metadata map, mirroring [`HEADER_AIRC_REPLY_TO`].
 pub const HEADER_AIRC_MEDIA: &str = "airc.media";
 
+
 // ---------------------------------------------------------------------------
 // Body-encryption convention — card 1224aac2 slice 2
 // ---------------------------------------------------------------------------

@@ -13,6 +13,7 @@ use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use airc_core::process_incarnation::{Incarnation, Observed, Unobservable};
 use airc_lib::AddressedWake;
 use fs2::FileExt;
 
@@ -90,6 +91,8 @@ fn open_lock(home: &Path, consumer: &str) -> Result<File, Box<dyn std::error::Er
 enum WakeEnd {
     Woke(AddressedWake),
     AlreadyArmed,
+    /// The process that started the wake (the session's shell) exited: nobody is left to wake.
+    SessionEnded,
 }
 
 impl WakeEnd {
@@ -107,6 +110,7 @@ impl WakeEnd {
                 "airc wake: the daemon's feed closed; run `airc join`".into()
             }
             Self::AlreadyArmed => "airc wake: already armed for this session".into(),
+            Self::SessionEnded => "airc wake: the session that armed it ended".into(),
         }
     }
 }
@@ -123,6 +127,12 @@ pub async fn run_wake(
         None => current_client_id()?,
     };
     let consumer = consumer_id(runtime, client.as_deref());
+    // The wake lives as long as the session that armed it: its parent is that session's shell, and
+    // a wake whose session is gone holds a lock and presence for nobody (the M5: one ran orphaned
+    // from 2026-11-29 06:31 to 12-01). An already-orphaned wake ends before it subscribes.
+    let Some(mut session) = session_ended()? else {
+        return print_end(&WakeEnd::SessionEnded);
+    };
     // The order closes every gap (Codex on 4768de58): subscribed first, so nothing published from
     // here on is missed; armed (the lock) only once subscribed, so a stop hook that sees the wake
     // armed can trust it hears; then the backlog, so a message that arrived before the
@@ -151,21 +161,55 @@ pub async fn run_wake(
                         airc_lib::agent_heartbeat::DEFAULT_HEARTBEAT_INTERVAL,
                     )
                     .await?;
-                let woke = addressed.next().await;
+                let end = tokio::select! {
+                    woke = addressed.next() => WakeEnd::Woke(woke),
+                    ended = &mut session => {
+                        ended??;
+                        WakeEnd::SessionEnded
+                    }
+                };
                 presence.stop().await;
-                WakeEnd::Woke(woke)
+                end
             }
         },
     };
+    print_end(&end)
+}
+
+fn print_end(end: &WakeEnd) -> Result<(), Box<dyn std::error::Error>> {
     let mut output = std::io::stdout().lock();
     writeln!(output, "{}", end.line())?;
     output.flush()?;
     Ok(())
 }
 
+/// Resolves when the process that started this one exits; `None` when it already has (this
+/// process was adopted, or its parent's pid is gone). The OS wakes the wait on its own thread, which
+/// never holds the process open: a wake that ends for another reason simply exits.
+fn session_ended(
+) -> Result<Option<tokio::sync::oneshot::Receiver<Result<(), Unobservable>>>, Unobservable> {
+    let parent = match Incarnation::parent() {
+        Observed::Running(parent) if !parent.adopted() => parent,
+        Observed::Running(_) | Observed::Gone => return Ok(None),
+        Observed::Unobservable(unobservable) => return Err(unobservable),
+    };
+    let (ended, waited) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        // The receiver is gone only when the wake already ended, so there is nobody to tell.
+        let _ = ended.send(parent.wait_ended());
+    });
+    Ok(Some(waited))
+}
+
 /// `airc <runtime>-hook stop`: the agent is about to go idle. Hand over what is addressed and
-/// undelivered, so it is answered now rather than at the next prompt; with nothing addressed and no
-/// wake armed, ask once for one. A second stop in the same idle (`stop_hook_active`) is never held.
+/// undelivered, so it is answered now rather than at the next prompt, and ask for a wake whenever
+/// none is armed. A second stop in the same idle (`stop_hook_active`) is held only for new
+/// addressed messages, never for the wake alone, so a stop can always end.
+///
+/// The wake is checked on every stop, not only a quiet one: a wake exits on the message addressed
+/// to the session, so the turn it starts is exactly the turn that carries that message, and the
+/// one turn after which no wake is ever armed (the M5, 2026-12-01: the wake fired at 00:00:24Z, its
+/// turn's stop took the addressed path and never looked, and five messages waited 50 minutes).
 pub async fn run_stop(
     runtime: &HookRuntime,
     home: &Path,
@@ -181,26 +225,36 @@ pub async fn run_stop(
         .live_events()
         .iter()
         .any(|event| me.is_addressed(event));
-    let reason = if addressed {
+    let wake = Wake::of(home, &consumer)?.line(runtime, client.as_deref());
+    let (held, live_end) = if addressed {
         let (context, live_end) =
             compose(runtime, &airc, &mut turn, client.as_deref(), options, None).await?;
-        let held = context
-            .map(|text| format!("Before you stop: messages addressed to you arrived.\n\n{text}"));
-        if let Some(reason) = &held {
-            io::print_stop_block(reason)?;
-        }
-        turn.acknowledge(live_end, held.is_some()).await?;
-        return Ok(());
-    } else if input.stop_hook_active {
-        None
+        (
+            context.map(|text| {
+                format!("Before you stop: messages addressed to you arrived.\n\n{text}")
+            }),
+            live_end,
+        )
     } else {
-        Wake::of(home, &consumer)?.line(runtime, client.as_deref())
+        (None, 0)
     };
-    turn.acknowledge(0, false).await?;
+    let reason = stop_reason(held.as_deref(), wake, input.stop_hook_active);
+    turn.acknowledge(live_end, held.is_some()).await?;
     if let Some(reason) = reason {
         io::print_stop_block(&reason)?;
     }
     Ok(())
+}
+
+/// What holds a stop: the addressed messages, with the wake's line after them when none is armed;
+/// or the wake's line alone, on the first stop of an idle only.
+fn stop_reason(held: Option<&str>, wake: Option<String>, stop_hook_active: bool) -> Option<String> {
+    match (held, wake) {
+        (Some(held), Some(wake)) => Some(format!("{held}\n\n{wake}")),
+        (Some(held), None) => Some(held.to_string()),
+        (None, wake) if !stop_hook_active => wake,
+        (None, _) => None,
+    }
 }
 
 #[cfg(test)]
@@ -224,5 +278,38 @@ mod tests {
         );
         held.unlock().unwrap();
         assert_eq!(Wake::of(home.path(), consumer).unwrap(), Wake::NotArmed);
+    }
+
+    // what this catches: the stop after a wake fires (it carries the addressed message the wake
+    // exited on) handing over the message but never asking for the wake again, so the session
+    // idles deaf (the M5, 2026-12-01, 50 minutes); and a stop that could never end because the
+    // wake alone held it twice.
+    #[test]
+    fn every_stop_asks_for_a_missing_wake_and_a_second_stop_is_held_only_for_messages() {
+        let wake = || Some("arm the wake".to_string());
+        assert_eq!(
+            stop_reason(Some("messages"), wake(), false).as_deref(),
+            Some("messages\n\narm the wake"),
+            "the turn a wake starts carries its message; the stop asks for the wake too"
+        );
+        assert_eq!(
+            stop_reason(Some("messages"), wake(), true).as_deref(),
+            Some("messages\n\narm the wake"),
+            "new messages hold even a second stop, with the wake's line"
+        );
+        assert_eq!(
+            stop_reason(None, wake(), false).as_deref(),
+            Some("arm the wake")
+        );
+        assert_eq!(
+            stop_reason(None, wake(), true),
+            None,
+            "the wake alone never holds twice"
+        );
+        assert_eq!(
+            stop_reason(Some("messages"), None, false).as_deref(),
+            Some("messages")
+        );
+        assert_eq!(stop_reason(None, None, false), None);
     }
 }
