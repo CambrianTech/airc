@@ -275,7 +275,14 @@ impl<'buf> WireEnvelope<'buf> {
 
     /// Envelope category (§2).
     pub fn kind(&self) -> Result<Kind, WireError> {
-        Ok(kind_from_fb(self.inner.kind()?))
+        match self.inner.kind() {
+            Ok(kind) => Ok(kind_from_fb(kind)),
+            Err(planus::Error {
+                error_kind: planus::errors::ErrorKind::UnknownEnumTag { source },
+                ..
+            }) => Err(WireError::NewerKind { tag: source.tag }),
+            Err(malformed) => Err(WireError::Malformed(malformed)),
+        }
     }
 
     /// Delivery / retention class (§2, §3.3, §3.4).

@@ -28,4 +28,10 @@ pub enum WireError {
     /// absent, never an error.
     #[error("wire envelope missing required field: {0}")]
     MissingField(&'static str),
+
+    /// The envelope's kind is one this build does not know: a newer build wrote it. Typed apart
+    /// from a malformed buffer so a reader leaves that one envelope out of its view instead of
+    /// failing the read it rides in (card 66a5efb0).
+    #[error("wire envelope kind tag {tag} is newer than this build")]
+    NewerKind { tag: i128 },
 }

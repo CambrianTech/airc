@@ -131,7 +131,9 @@ impl Airc {
                 }
                 settlement = settlement.merge(response.settlement);
                 for encoded in response.envelopes {
-                    let event = crate::daemon::decode_wire_event(encoded)?;
+                    let Some(event) = crate::daemon::decode_wire_event(encoded)?.readable() else {
+                        continue;
+                    };
                     if event.room_id != channel
                         || !rule.matches_event(&event)
                         || key(&event.cursor()) <= key(after)
