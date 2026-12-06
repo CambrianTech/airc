@@ -170,7 +170,7 @@ async fn dispatch_frame(inner: &Arc<Inner>, frame: Frame) {
     // Wrap once — cheap pointer clone per subscriber after.
     let frame = Arc::new(frame);
     for tx in subscribers {
-                let _ = tx.try_send(Ok(Arc::clone(&frame)));
+        let _ = tx.try_send(Ok(Arc::clone(&frame)));
     }
 }
 
