@@ -295,7 +295,7 @@ impl Airc {
         if frame.kind == airc_protocol::FrameKind::Addressed
             || frame.envelope.channel == airc_protocol::addressed::addressed_channel()
         {
-            self.dispatch_addressed_frame(frame).await;
+            self.dispatch_addressed_frame((*frame).clone()).await;
             return;
         }
         let ack_requested = airc_protocol::wants_delivery_ack(&frame);
@@ -330,7 +330,7 @@ impl Airc {
                 crate::router_bridge::InboundDeliveryVerdict::Delivered => {
                     // In-process fan-out for any subscriber of THIS
                     // handle, ring-deduped exactly like the store path.
-                    let Some(event) = transcribable(frame) else {
+                    let Some(event) = transcribable((*frame).clone()) else {
                         return;
                     };
                     // Record an observed peer identity card into the durable
@@ -360,7 +360,7 @@ impl Airc {
                     // channel-name header — the addressed UUID binds no
                     // scope here. Fan out + ack under the channel the
                     // frame actually landed in, so both stay truthful.
-                    let Some(mut event) = transcribable(frame) else {
+                    let Some(mut event) = transcribable((*frame).clone()) else {
                         return;
                     };
                     event.room_id = local;
@@ -447,7 +447,7 @@ impl Airc {
         }
 
         self.observe_presence(&frame);
-        let Some(event) = transcribable(frame) else {
+        let Some(event) = transcribable((*frame).clone()) else {
             return;
         };
         let event_id = event.event_id;

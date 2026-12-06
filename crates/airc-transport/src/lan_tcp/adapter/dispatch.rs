@@ -52,7 +52,7 @@ pub(super) async fn dispatch_to_subscribers(inner: &Arc<Inner>, frame: Frame) {
 
     // 2. Wrap once — cheap pointer clone per subscriber after.
     let frame = Arc::new(frame);
-    
+
     // 3. Dispatch outside the lock — slow consumers no longer block
     //    other subscribers or new registrations.
     let mut dead_ids: Vec<u64> = Vec::new();
@@ -64,11 +64,11 @@ pub(super) async fn dispatch_to_subscribers(inner: &Arc<Inner>, frame: Frame) {
             | FrameKind::CommandResult
             | FrameKind::Addressed => {
                 // Backpressure-bearing — block on slow consumer.
-                                tx.send(Ok(Arc::clone(&frame))).await.map_err(|_| ())
+                tx.send(Ok(Arc::clone(&frame))).await.map_err(|_| ())
             }
             FrameKind::Event => {
                 // Lossy — drop on full subscriber buffer.
-                                match tx.try_send(Ok(Arc::clone(&frame))) {
+                match tx.try_send(Ok(Arc::clone(&frame))) {
                     Ok(()) => Ok(()),
                     Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
                     Err(mpsc::error::TrySendError::Closed(_)) => Err(()),
