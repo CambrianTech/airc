@@ -580,6 +580,7 @@ pub(crate) fn bus_envelope_for_inbound(
     let kind = match frame.kind {
         FrameKind::Message => Kind::Message,
         FrameKind::Event => Kind::Event,
+        FrameKind::Receipt => Kind::Receipt,
         FrameKind::Control => Kind::Control,
         FrameKind::Command => Kind::Command,
         FrameKind::CommandResult => Kind::CommandResult,

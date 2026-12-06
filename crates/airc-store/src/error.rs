@@ -4,6 +4,38 @@
 
 use thiserror::Error;
 
+/// The database was migrated by a newer airc: it records migrations this
+/// binary does not have. Opening it for writing is refused, because this
+/// binary would store rows without the data the newer one derives at every
+/// write (addressing columns, header rows).
+///
+/// `advice` carries actionable guidance — set by callers that know whether
+/// they are the airc CLI ("run `airc update`") or an embedded library
+/// ("update your pinned airc-lib version").
+///
+/// The default advice for standalone consumers.
+pub const AHEAD_OF_BINARY_DEFAULT_ADVICE: &str = "Update airc on this machine (`airc update`).";
+
+#[derive(Debug)]
+pub struct AheadOfBinary {
+    pub versions: Vec<String>,
+    pub advice: String,
+}
+
+impl std::fmt::Display for AheadOfBinary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "this database was migrated by a newer airc (unknown migrations: {}); \
+             refusing to open it for writing, since this binary would store rows without \
+             what the newer one derives. {}",
+            self.versions.join(", "),
+            self.advice
+        )
+    }
+}
+impl std::error::Error for AheadOfBinary {}
+
 #[derive(Debug, Error)]
 pub enum StoreError {
     /// Local filesystem failure while preparing the database path.
@@ -29,14 +61,10 @@ pub enum StoreError {
     /// The database was migrated by a newer airc: it records migrations this
     /// binary does not have. Opening it for writing is refused, because this
     /// binary would store rows without the data the newer one derives at every
-    /// write (addressing columns, header rows).
-    #[error(
-        "this database was migrated by a newer airc (unknown migrations: {}); \
-         refusing to open it for writing, since this binary would store rows without \
-         what the newer one derives. Update airc on this machine (`airc update`).",
-        versions.join(", ")
-    )]
-    AheadOfBinary { versions: Vec<String> },
+    /// write (addressing columns, header rows). Custom Display carries actionable
+    /// advice set by callers that know whether they are the airc CLI or an embedder.
+    #[error(transparent)]
+    AheadOfBinary(AheadOfBinary),
 
     /// Tried to append an event whose `event_id` already exists.
     /// EventId is a UUIDv4 so honest senders won't collide; this

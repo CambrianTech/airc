@@ -53,6 +53,7 @@ impl From<FrameKind> for IpcKind {
         match kind {
             FrameKind::Message => IpcKind::Message,
             FrameKind::Event => IpcKind::Event,
+            FrameKind::Receipt => IpcKind::Receipt,
             FrameKind::Control => IpcKind::Control,
             FrameKind::Command => IpcKind::Command,
             FrameKind::CommandResult => IpcKind::CommandResult,

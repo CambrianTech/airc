@@ -47,6 +47,26 @@ fn lease_renewals_do_not_bury_peer_messages_and_remain_in_raw_output() {
     .contains("claim_heartbeat failed"));
 }
 
+// what this catches (card bc947b16): a read receipt is reported to its sender as a read line,
+// never counted as an unread message; beside messages it follows them.
+#[test]
+fn a_read_receipt_is_a_read_line_not_an_unread_message() {
+    let read = airc_core::Receipt {
+        event_id: EventId::from_u128(0xf2763dd0_725c_4c0c_a6d5_8ab19e599faf),
+        peer_id: airc_core::PeerId::new(),
+        client_id: airc_core::ClientId::new(),
+        kind: airc_core::ReceiptKind::Read,
+        received_at_ms: 1,
+    };
+    let mut receipt = event(Body::Binary(read.encode().unwrap()));
+    receipt.kind = TranscriptKind::Receipt;
+    let alone = render_digest(std::slice::from_ref(&receipt), 4, "claude-hook");
+    assert!(alone.starts_with("AIRC read: ") && alone.contains("f2763dd0-725c-4c0c-a6d5-8ab19e599faf"), "{alone}");
+    assert!(!alone.contains("unread"), "{alone}");
+    let both = render_digest(&[event(Body::text("review #6334")), receipt], 4, "claude-hook");
+    assert!(both.starts_with("AIRC: 1 unread") && both.ends_with(&alone), "{both}");
+}
+
 // what this catches: the adapters differ only in their verb; a session's cursor
 // is named by its runtime client, and Codex keeps its existing checkpoint names.
 #[test]
@@ -542,8 +562,23 @@ async fn burst_larger_than_a_turn_becomes_bounded_history_and_keeps_its_requests
     append(&airc, room, 10, Body::text("after"), false, false).await;
     let next = airc.prepare_agent_delivery("burst", 3, 3).await.unwrap();
     assert!(!next.has_history(), "settled once both were emitted");
+    // The turn that showed requests 6 and 3 answered each with a read receipt (card bc947b16):
+    // those are this agent's own sends on the live page, beside the arrival.
+    let (receipts, arrivals): (Vec<TranscriptEvent>, Vec<TranscriptEvent>) =
+        next.live_events().iter().cloned().partition(|e| e.kind == TranscriptKind::Receipt);
+    let mut answered: Vec<String> = receipts
+        .iter()
+        .map(|e| match &e.body {
+            Some(Body::Binary(bytes)) => airc_core::Receipt::decode(bytes).unwrap().event_id.to_string(),
+            other => panic!("a receipt carries its typed payload, got {other:?}"),
+        })
+        .collect();
+    answered.sort();
+    let mut asked = vec![EventId::from_u128(3).to_string(), EventId::from_u128(6).to_string()];
+    asked.sort();
+    assert_eq!(answered, asked, "each shown request answered once");
     assert_eq!(
-        lamports(next.live_events()),
+        lamports(&arrivals),
         [10],
         "delivered live, promptly"
     );
