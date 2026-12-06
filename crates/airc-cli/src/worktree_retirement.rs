@@ -118,17 +118,25 @@ fn proven_terminal(path: &Path) -> Result<(String, String), String> {
         return Err("worktree has uncommitted, unpushed, or unclassified work".into());
     }
     // Ignored files can contain valuable local artifacts too. Keep them rather
-    // than relying on removal's willingness to discard ignored files.
-    if !git(
+    // than relying on removal's willingness to discard ignored files. The card's
+    // own airc scope is not one: airc wrote it when an agent worked the card, and
+    // it is the card's alone (the M5 2026-12-06: 97 of 114 Merged or Closed
+    // checkouts retained for their `.airc/events.sqlite` and `identity.key`).
+    let ignored = git(
         path,
         &["ls-files", "--others", "--ignored", "--exclude-standard"],
-    )?
-    .is_empty()
-    {
+    )?;
+    if ignored.lines().any(|file| !is_own_scope(file)) {
         return Err("worktree contains ignored files; retain until reviewed".into());
     }
     let head = git(path, &["rev-parse", "HEAD"])?;
     Ok((branch, head))
+}
+
+/// Whether `file` (as `git ls-files` names it, relative to the checkout's root) is
+/// in the checkout's own airc scope, the `.airc` directory at its root.
+fn is_own_scope(file: &str) -> bool {
+    file.starts_with(".airc/")
 }
 
 /// A card clone: its recovery ref is written into the mirror its objects come from, then the
@@ -1073,6 +1081,29 @@ mod tests {
         let error = retire(&f.tree, &f.root).unwrap_err();
         assert!(error.contains("ignored files"), "{error}");
         assert!(child.join("artifact").is_file());
+    }
+
+    // what this catches (the M5 2026-12-06): the card's own airc scope, which airc
+    // writes whenever an agent works the card, read as an ignored artifact, so 97 of
+    // 114 Merged or Closed checkouts were retained. Its scope goes with it; any other
+    // ignored file beside it still keeps the checkout.
+    #[test]
+    fn retires_a_checkout_whose_only_ignored_files_are_its_own_scope() {
+        let f = Fixture::new();
+        let exclude = f
+            .tree
+            .join(git(&f.tree, &["rev-parse", "--git-path", "info/exclude"]).unwrap());
+        std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+        std::fs::write(&exclude, ".airc/\nartifact\n").unwrap();
+        std::fs::create_dir_all(f.tree.join(".airc")).unwrap();
+        std::fs::write(f.tree.join(".airc/events.sqlite"), "scope").unwrap();
+        std::fs::write(f.tree.join(".airc/identity.key"), "key").unwrap();
+        std::fs::write(f.tree.join("artifact"), "valuable").unwrap();
+        let error = retire(&f.tree, &f.root).unwrap_err();
+        assert!(error.contains("ignored files"), "{error}");
+        std::fs::remove_file(f.tree.join("artifact")).unwrap();
+        retire(&f.tree, &f.root).unwrap();
+        assert!(!f.tree.exists());
     }
 
     #[test]
