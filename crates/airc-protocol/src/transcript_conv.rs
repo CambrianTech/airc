@@ -187,7 +187,10 @@ mod tests {
         let mut frame = message_frame();
         frame.kind = FrameKind::Receipt;
         frame.envelope.body = None;
-        assert_eq!(frame.into_transcript_event().unwrap().kind, TranscriptKind::Receipt);
+        assert_eq!(
+            frame.into_transcript_event().unwrap().kind,
+            TranscriptKind::Receipt
+        );
 
         let mut frame = message_frame();
         frame.kind = FrameKind::Control;

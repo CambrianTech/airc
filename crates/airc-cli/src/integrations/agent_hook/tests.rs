@@ -61,10 +61,20 @@ fn a_read_receipt_is_a_read_line_not_an_unread_message() {
     let mut receipt = event(Body::Binary(read.encode().unwrap()));
     receipt.kind = TranscriptKind::Receipt;
     let alone = render_digest(std::slice::from_ref(&receipt), 4, "claude-hook");
-    assert!(alone.starts_with("AIRC read: ") && alone.contains("f2763dd0-725c-4c0c-a6d5-8ab19e599faf"), "{alone}");
+    assert!(
+        alone.starts_with("AIRC read: ") && alone.contains("f2763dd0-725c-4c0c-a6d5-8ab19e599faf"),
+        "{alone}"
+    );
     assert!(!alone.contains("unread"), "{alone}");
-    let both = render_digest(&[event(Body::text("review #6334")), receipt], 4, "claude-hook");
-    assert!(both.starts_with("AIRC: 1 unread") && both.ends_with(&alone), "{both}");
+    let both = render_digest(
+        &[event(Body::text("review #6334")), receipt],
+        4,
+        "claude-hook",
+    );
+    assert!(
+        both.starts_with("AIRC: 1 unread") && both.ends_with(&alone),
+        "{both}"
+    );
 }
 
 // what this catches: the adapters differ only in their verb; a session's cursor
@@ -564,24 +574,29 @@ async fn burst_larger_than_a_turn_becomes_bounded_history_and_keeps_its_requests
     assert!(!next.has_history(), "settled once both were emitted");
     // The turn that showed requests 6 and 3 answered each with a read receipt (card bc947b16):
     // those are this agent's own sends on the live page, beside the arrival.
-    let (receipts, arrivals): (Vec<TranscriptEvent>, Vec<TranscriptEvent>) =
-        next.live_events().iter().cloned().partition(|e| e.kind == TranscriptKind::Receipt);
+    let (receipts, arrivals): (Vec<TranscriptEvent>, Vec<TranscriptEvent>) = next
+        .live_events()
+        .iter()
+        .cloned()
+        .partition(|e| e.kind == TranscriptKind::Receipt);
     let mut answered: Vec<String> = receipts
         .iter()
         .map(|e| match &e.body {
-            Some(Body::Binary(bytes)) => airc_core::Receipt::decode(bytes).unwrap().event_id.to_string(),
+            Some(Body::Binary(bytes)) => airc_core::Receipt::decode(bytes)
+                .unwrap()
+                .event_id
+                .to_string(),
             other => panic!("a receipt carries its typed payload, got {other:?}"),
         })
         .collect();
     answered.sort();
-    let mut asked = vec![EventId::from_u128(3).to_string(), EventId::from_u128(6).to_string()];
+    let mut asked = vec![
+        EventId::from_u128(3).to_string(),
+        EventId::from_u128(6).to_string(),
+    ];
     asked.sort();
     assert_eq!(answered, asked, "each shown request answered once");
-    assert_eq!(
-        lamports(&arrivals),
-        [10],
-        "delivered live, promptly"
-    );
+    assert_eq!(lamports(&arrivals), [10], "delivered live, promptly");
 }
 
 fn event(body: Body) -> TranscriptEvent {

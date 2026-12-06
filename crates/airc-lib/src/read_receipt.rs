@@ -13,7 +13,10 @@
 //! layer) whose payload is the typed `airc_core::Receipt`, read only by whoever shows it. It is
 //! durable, so a sender reads it whenever its next turn comes.
 
-use airc_core::{Body, EventId, Headers, MentionTarget, PeerId, Receipt, ReceiptKind, RoomId, TranscriptEvent, TranscriptKind};
+use airc_core::{
+    Body, EventId, Headers, MentionTarget, PeerId, Receipt, ReceiptKind, RoomId, TranscriptEvent,
+    TranscriptKind,
+};
 use airc_protocol::FrameKind;
 
 use crate::{Airc, AircError, PublishTarget};
@@ -41,8 +44,14 @@ impl Owed {
     /// a receipt answers a message sent to one reader, decided by fields, never by reading a body.
     pub fn of(event: &TranscriptEvent, me: PeerId) -> Option<Self> {
         match (event.kind, &event.target) {
-            (TranscriptKind::Message, MentionTarget::Peer(to)) if *to == me && event.peer_id != me => {
-                Some(Self { event: event.event_id, room: event.room_id, sender: event.peer_id })
+            (TranscriptKind::Message, MentionTarget::Peer(to))
+                if *to == me && event.peer_id != me =>
+            {
+                Some(Self {
+                    event: event.event_id,
+                    room: event.room_id,
+                    sender: event.peer_id,
+                })
             }
             _ => None,
         }
@@ -58,12 +67,16 @@ impl Airc {
         shown: impl IntoIterator<Item = &'a TranscriptEvent>,
     ) -> Result<ReceiptsSent, AircError> {
         let me = self.peer_id();
-        self.send_read_receipts(shown.into_iter().filter_map(|event| Owed::of(event, me))).await
+        self.send_read_receipts(shown.into_iter().filter_map(|event| Owed::of(event, me)))
+            .await
     }
 
     /// Answer each owed receipt with one receipt frame addressed back to its sender in the
     /// message's room. Call it once the events were handed to the consumer, never before.
-    pub async fn send_read_receipts(&self, owed: impl IntoIterator<Item = Owed>) -> Result<ReceiptsSent, AircError> {
+    pub async fn send_read_receipts(
+        &self,
+        owed: impl IntoIterator<Item = Owed>,
+    ) -> Result<ReceiptsSent, AircError> {
         let mut owed = owed.into_iter().peekable();
         let mut done = ReceiptsSent::default();
         if owed.peek().is_none() {
@@ -85,7 +98,13 @@ impl Airc {
             };
             let bytes = receipt.encode()?;
             let target = PublishTarget::RoomByName(room.name.to_string()).to_peer(one.sender);
-            self.publish(target, FrameKind::Receipt, Body::Binary(bytes), Headers::new()).await?;
+            self.publish(
+                target,
+                FrameKind::Receipt,
+                Body::Binary(bytes),
+                Headers::new(),
+            )
+            .await?;
             done.sent += 1;
         }
         Ok(done)
