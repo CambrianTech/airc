@@ -25,7 +25,7 @@
 
 use airc_bus::DeliveryClass;
 use airc_core::{Body, EventId, Headers, MentionTarget, PeerId, RoomId};
-use airc_protocol::headers_keys::HEADER_AIRC_DELIVERY_CLASS;
+use airc_protocol::headers_keys::{HEADER_AIRC_ADDRESSED_PEERS, HEADER_AIRC_DELIVERY_CLASS};
 use airc_protocol::FrameKind;
 use serde::{Deserialize, Serialize};
 
@@ -47,6 +47,21 @@ pub enum PublishTarget {
     /// already be in this scope's subscription set; refusing to
     /// auto-join is intentional — publishing should not change
     /// what rooms this scope is part of.
+    /// Address names in room roster, broadcast with addressed-peers header.
+    /// Resolves display names against the room's active roster; unresolved
+    /// names are silently dropped. The typed target stays All (broadcast),
+    /// but the addressed-peers header carries resolved peer IDs so that
+    /// is_addressed() can detect being addressed without body parsing.
+    NameInRoom {
+        /// Room name or channel id for resolution; None uses current room.
+        room: Option<String>,
+        /// Display names to resolve against the room roster.
+        names: Vec<String>,
+    },
+    /// Route to a specific room by channel name. The room must
+    /// already be in this scope's subscription set; refusing to
+    /// auto-join is intentional — publishing should not change
+    /// what rooms this scope is part of.
     RoomByName(String),
     /// Address a peer in an already subscribed room (None uses the current room).
     /// This is typed addressing, not a privacy or encryption guarantee.
@@ -59,7 +74,7 @@ impl PublishTarget {
         let room = match self {
             Self::CurrentRoom => None,
             Self::RoomByName(room) => Some(room),
-            Self::PeerInRoom { room, .. } => room,
+            Self::PeerInRoom { room, .. } | Self::NameInRoom { room, .. } => room,
         };
         Self::PeerInRoom { room, peer }
     }
@@ -67,7 +82,12 @@ impl PublishTarget {
     fn recipient(&self) -> MentionTarget {
         match self {
             Self::PeerInRoom { peer, .. } => MentionTarget::Peer(*peer),
-            Self::CurrentRoom | Self::RoomByName(_) => MentionTarget::All,
+            // NameInRoom is a broadcast with addressed-peers header; keep
+            // target as All so delivery routes to everyone, while the header
+            // carries the specific addressees for addressing detection.
+            Self::NameInRoom { .. }
+            | Self::CurrentRoom
+            | Self::RoomByName(_) => MentionTarget::All,
         }
     }
 }
@@ -151,6 +171,16 @@ impl Airc {
         );
         let recipient = target.recipient();
         let room = self.resolve_publish_target(&target).await?;
+
+        // Resolve names to peer IDs for NameInRoom — set addressed-peers header
+        // so consumers can detect being addressed without parsing body text.
+        if let PublishTarget::NameInRoom { ref names, .. } = target {
+            if !names.is_empty() {
+                self.resolve_names_to_headers(names, &room.channel, &mut headers)
+                    .await?;
+            }
+        }
+
         if self.is_daemon_attached() {
             return self
                 .daemon_publish(&room, kind, body, headers, delivery, recipient)
@@ -173,14 +203,58 @@ impl Airc {
         target: &PublishTarget,
     ) -> Result<crate::Room, AircError> {
         match target {
-            PublishTarget::CurrentRoom | PublishTarget::PeerInRoom { room: None, .. } => {
-                self.current_room().await
-            }
+            PublishTarget::CurrentRoom
+            | PublishTarget::PeerInRoom { room: None, .. }
+            | PublishTarget::NameInRoom { room: None, .. } => self.current_room().await,
             PublishTarget::RoomByName(name)
             | PublishTarget::PeerInRoom {
                 room: Some(name), ..
+            }
+            | PublishTarget::NameInRoom {
+                room: Some(name), ..
             } => self.room_by_name_or_channel(name, "publish to").await,
         }
+    }
+
+    /// Resolve display names against the room's roster and set the
+    /// addressed-peers header with resolved peer short IDs.
+    ///
+    /// Looks up each name in the active roster for `room_id`. Unmatched
+    /// names are silently dropped. The result is stored as a comma-separated
+    /// list of 8-character peer short IDs (first hex chars).
+    async fn resolve_names_to_headers(
+        &self,
+        names: &[String],
+        room_id: &RoomId,
+        headers: &mut Headers,
+    ) -> Result<(), AircError> {
+        let roster = self
+            .room_roster_in(Some(*room_id), std::time::Duration::from_secs(300), 128)
+            .await?;
+        // Build a case-insensitive lookup: display_name → peer_id.
+        let mut name_map: std::collections::HashMap<&str, PeerId>
+            = std::collections::HashMap::new();
+        for member in &roster {
+            if let Some(ref dn) = member.display_name {
+                // Use the stored display_name as-is (case-insensitive map key
+                // is lowercased, but we match against it below).
+                name_map.insert(dn.to_lowercase().leak(), member.peer_id);
+            }
+        }
+        // Resolve each requested name.
+        let mut resolved: Vec<String> = Vec::new();
+        for name in names {
+            if let Some(peer) = name_map.get(name.to_lowercase().as_str()) {
+                resolved.push(peer.to_string().chars().take(8).collect());
+            }
+        }
+        if !resolved.is_empty() {
+            headers.insert(
+                HEADER_AIRC_ADDRESSED_PEERS.to_string(),
+                resolved.join(","),
+            );
+        }
+        Ok(())
     }
 
     /// Resolve a room the caller NAMED — by channel name, or by the channel id

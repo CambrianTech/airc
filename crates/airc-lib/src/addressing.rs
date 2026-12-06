@@ -1,16 +1,13 @@
 //! Whether an event is addressed to this reader: the one predicate behind "an
 //! authorized direct request is never filtered out or reduced to a count".
 //!
-//! An event is addressed to me when its typed target is my peer, or when its body
-//! opens with `@names` and one of them is mine: my display name or agent name
-//! (case-insensitive), or a shown-id prefix of my peer id. Today's requests are
-//! mostly `@name` text broadcast to the room, so the typed target alone missed
-//! them. Only LEADING names address; a name mid-sentence is a mention, not a
-//! request ([`airc_core::leading_mentions`]). Receiver-side: every fact is
-//! local, no roster is read.
+//! An event is addressed to me when its typed target is my peer, or when it is a
+//! broadcast whose addressed-peers header (set by `PublishTarget::NameInRoom` at
+//! send time) contains my peer id. The sender resolves display names to peer ids
+//! once — consumers never parse body text for addressing.
 
-use airc_core::shown_id::Shown;
-use airc_core::{leading_mentions, AddresseeFilter, MentionTarget, PeerId, TranscriptEvent};
+use airc_core::{AddresseeFilter, MentionTarget, PeerId, TranscriptEvent};
+use airc_protocol::headers_keys::HEADER_AIRC_ADDRESSED_PEERS;
 
 use crate::{Airc, AircError};
 
@@ -40,20 +37,31 @@ impl Addressee {
     }
 
     pub fn is_addressed(&self, event: &TranscriptEvent) -> bool {
-        event.target == MentionTarget::Peer(self.peer)
-            || event
-                .body
-                .as_ref()
-                .and_then(|body| body.as_text())
-                .is_some_and(|text| leading_mentions(text).any(|name| self.answers_to(name)))
+        // 1. Direct peer target (DM-style).
+        if event.target == MentionTarget::Peer(self.peer) {
+            return true;
+        }
+        // 2. Broadcast with addressed-peers header carrying my resolved id.
+        if let Some(added_peers) = event.headers.get(HEADER_AIRC_ADDRESSED_PEERS) {
+            for peer_short in added_peers.split(',') {
+                if self.matches_peer_short(peer_short.trim()) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
-    fn answers_to(&self, mention: &str) -> bool {
-        self.names
-            .iter()
-            .any(|name| name.eq_ignore_ascii_case(mention))
-            || Shown::<PeerId>::try_from(mention)
-                .is_ok_and(|shown| shown.resolve([self.peer]).is_ok())
+    /// Check whether a short-peer-id string (8 hex chars) matches my own id.
+    fn matches_peer_short(&self, short: &str) -> bool {
+        let mine = self.peer.to_string();
+        if mine.len() < short.len() {
+            return false;
+        }
+        // PeerId displays as a UUID ("xxxxxxxx-xxxx-..."). The first 8 chars
+        // are the UUID's first 8 hex digits — same as what publish.rs emits.
+        let mine_prefix = &mine[..short.len()];
+        mine_prefix.eq_ignore_ascii_case(short)
     }
 }
 
@@ -95,23 +103,85 @@ mod tests {
         }
     }
 
-    // what this catches: @name requests (target All) are addressed to every leading
-    // name, case-insensitively, by name or shown peer id; a mid-sentence name is not.
+    fn with_headers(body: &str, target: MentionTarget, headers: Headers) -> TranscriptEvent {
+        TranscriptEvent {
+            event_id: EventId::new(),
+            room_id: RoomId::new(),
+            peer_id: PeerId::new(),
+            client_id: ClientId::new(),
+            kind: TranscriptKind::Message,
+            occurred_at_ms: 1,
+            lamport: 1,
+            target,
+            headers,
+            body: Some(Body::text(body)),
+            attachment: None,
+            receipt: None,
+            metadata: serde_json::Value::Null,
+        }
+    }
+
+    // what this catches: typed addressing — Peer(target) addresses that peer;
+    // broadcast (All) with addressed-peers header addresses listed peers; without
+    // the header, a broadcast is not addressed to anyone by name.
     #[test]
-    fn leading_names_address_and_mid_sentence_names_do_not() {
+    fn typed_peer_target_addresses_directly() {
         let fable = Addressee::new(PeerId::from_u128(0x7711fe60 << 96), ["Fable".into()]);
-        let codex = Addressee::new(PeerId::new(), ["Codex".into()]);
-        let both = text("@Fable @Codex, review #1617", MentionTarget::All);
-        assert!(fable.is_addressed(&both) && codex.is_addressed(&both));
-        assert!(fable.is_addressed(&text("@fable: ping", MentionTarget::All)));
-        assert!(fable.is_addressed(&text("@7711fe60 ping", MentionTarget::All)));
-        assert!(!fable.is_addressed(&text("I asked Fable and @Fable later", MentionTarget::All)));
-        assert!(!fable.is_addressed(&text("@Fabled ping", MentionTarget::All)));
-        assert!(!fable.is_addressed(&text("@77 too short to be an id", MentionTarget::All)));
-        let typed = text(
-            "no names",
+        // Peer target matches.
+        assert!(fable.is_addressed(&text(
+            "hello",
             MentionTarget::Peer(PeerId::from_u128(0x7711fe60 << 96)),
+        )));
+        // Different peer — no match.
+        assert!(!fable.is_addressed(&text(
+            "hello",
+            MentionTarget::Peer(PeerId::new()),
+        )));
+    }
+
+    #[test]
+    fn broadcast_with_addressed_peers_header() {
+        let fable = Addressee::new(PeerId::from_u128(0x7711fe60 << 96), ["Fable".into()]);
+        // First 8 hex chars of PeerId::from_u128(0x7711fe60 << 96)
+        let fable_short = PeerId::from_u128(0x7711fe60 << 96).to_string();
+        let mut headers = Headers::new();
+        headers.insert(
+            HEADER_AIRC_ADDRESSED_PEERS.to_string(),
+            format!("{},deadbeef0000", &fable_short[..8]),
         );
-        assert!(fable.is_addressed(&typed));
+        // My id is in the header → addressed.
+        assert!(fable.is_addressed(&with_headers(
+            "@Fable review #1",
+            MentionTarget::All,
+            headers.clone(),
+        )));
+
+        let codex = Addressee::new(PeerId::from_u128(0xdeadbeef << 96), ["Codex".into()]);
+        // My id is NOT in the header → not addressed.
+        assert!(!codex.is_addressed(&with_headers(
+            "@Fable review #1",
+            MentionTarget::All,
+            headers.clone(),
+        )));
+
+        let both = Addressee::new(PeerId::from_u128(0xdeadbeef << 96), ["Codex".into()]);
+        // Both ids in header → codex is addressed.
+        assert!(both.is_addressed(&with_headers(
+            "@Fable @Codex, review",
+            MentionTarget::All,
+            headers.clone(),
+        )));
+
+        // Header present but empty → not addressed.
+        let mut empty_header = Headers::new();
+        empty_header.insert(HEADER_AIRC_ADDRESSED_PEERS.to_string(), String::new());
+        assert!(!fable.is_addressed(&with_headers(
+            "hello",
+            MentionTarget::All,
+            empty_header,
+        )));
+
+        // No addressed-peers header → not addressed (broadcast goes to all).
+        assert!(!fable.is_addressed(&text("hello", MentionTarget::All)));
     }
 }
