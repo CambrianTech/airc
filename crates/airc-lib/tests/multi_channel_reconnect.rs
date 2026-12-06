@@ -28,23 +28,6 @@ async fn next_message(stream: &mut EventStream, timeout: Duration) -> Option<Arc
     }
     None
 }
-
-/// Collect all message events from the stream within `timeout` (up to `max`).
-async fn collect_messages(stream: &mut EventStream, timeout: Duration, max: usize) -> Vec<Arc<TranscriptEvent>> {
-    let mut events = Vec::new();
-    for _ in 0..max * 10 {
-        match tokio::time::timeout(timeout, stream.next()).await {
-            Ok(Some(Ok(event))) if event.kind == TranscriptKind::Message => {
-                events.push(event);
-                if events.len() >= max { break; }
-            }
-            Ok(Some(Err(_))) => continue,
-            _ => break,
-        }
-    }
-    events
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multi_channel_subscription_survives_daemon_restart_and_replays_gap() {
     let mut machine = Machine::boot().await;
@@ -65,12 +48,19 @@ async fn multi_channel_subscription_survives_daemon_restart_and_replays_gap() {
 
     // Bob holds a live subscription across ALL his channels (2 rooms = 2 subscriptions
     // = channel-set path when daemon_serves_sets is true).
-    let mut bob_stream = bob.subscribe().await.expect("bob subscribes to all channels");
+    let mut bob_stream = bob
+        .subscribe()
+        .await
+        .expect("bob subscribes to all channels");
 
     // Baseline: delivery works before any restart.
     let baseline = alice.say("before-restart").await.expect("alice says");
     let consumed = next_message(&mut bob_stream, Duration::from_secs(3)).await;
-    assert_eq!(consumed.as_ref().map(|e| e.event_id), Some(baseline), "baseline delivery works");
+    assert_eq!(
+        consumed.as_ref().map(|e| e.event_id),
+        Some(baseline),
+        "baseline delivery works"
+    );
 
     // Save cursor for later verification.
     let consumer = "join-feed:multi-reader";
@@ -82,20 +72,34 @@ async fn multi_channel_subscription_survives_daemon_restart_and_replays_gap() {
     // --- First restart ---
     for round in [1, 2] {
         machine.restart_daemon().await;
-        let reopened = machine.attach(format!("bob-reopen-{}", round)).await;
+        let reopened = machine
+            .attach(format!("bob-reopen-{}", round).as_str())
+            .await;
 
         // Verify saved cursor survives restart.
-        let saved = reopened.load_runtime_cursor(consumer).await.expect("load bookmark").expect("bookmark exists");
-        assert_eq!(saved, consumed_cursor, "cursor persisted across restart #{}", round);
+        let saved = reopened
+            .load_runtime_cursor(consumer)
+            .await
+            .expect("load bookmark")
+            .expect("bookmark exists");
+        assert_eq!(
+            saved, consumed_cursor,
+            "cursor persisted across restart #{}",
+            round
+        );
 
         // Send a new message from fresh scope — must arrive on reconnecting stream.
-        let post_restart_msg = alice.say(&format!("after-restart-{}", round)).await.expect("alice says after restart");
-        
+        let post_restart_msg = alice
+            .say(&format!("after-restart-{}", round))
+            .await
+            .expect("alice says after restart");
+
         let got = next_message(&mut bob_stream, Duration::from_secs(10)).await;
         assert_eq!(
-            got.as_ref().map(|e| e.event_id), 
+            got.as_ref().map(|e| e.event_id),
             Some(post_restart_msg),
-            "post-restart message must arrive on reconnecting stream (round {})", round
+            "post-restart message must arrive on reconnecting stream (round {})",
+            round
         );
 
         // Verify fresh consumer sees exactly the new messages, no duplicates.
@@ -107,13 +111,23 @@ async fn multi_channel_subscription_survives_daemon_restart_and_replays_gap() {
             .filter(|event| event.kind == TranscriptKind::Message)
             .map(|e| e.event_id)
             .collect();
-        
-        assert!(unread.contains(&post_restart_msg), "fresh consumer must see post-restart message {:?}", unread);
-        
-        // No duplicates of pre-restart messages.
-        assert!(!unread.contains(&baseline), "no duplicate of baseline message");
 
-        reopened.save_runtime_cursor_for_event(consumer, &got.unwrap()).await.expect("advance cursor");
+        assert!(
+            unread.contains(&post_restart_msg),
+            "fresh consumer must see post-restart message {:?}",
+            unread
+        );
+
+        // No duplicates of pre-restart messages.
+        assert!(
+            !unread.contains(&baseline),
+            "no duplicate of baseline message"
+        );
+
+        reopened
+            .save_runtime_cursor_for_event(consumer, &got.unwrap())
+            .await
+            .expect("advance cursor");
     }
 }
 
@@ -139,37 +153,52 @@ async fn two_scopes_survive_daemon_restart_without_duplicate_delivery() {
 
     // Baseline: alice sends, both receive.
     let baseline_msg = alice.say("hello").await.expect("alice says hello");
-    
+
     let bob_got_baseline = next_message(&mut bob_stream, Duration::from_secs(3)).await;
-    assert_eq!(bob_got_baseline.as_ref().map(|e| e.event_id), Some(baseline_msg));
+    assert_eq!(
+        bob_got_baseline.as_ref().map(|e| e.event_id),
+        Some(baseline_msg)
+    );
 
     let charlie_got_baseline = next_message(&mut charlie_stream, Duration::from_secs(3)).await;
-    assert_eq!(charlie_got_baseline.as_ref().map(|e| e.event_id), Some(baseline_msg));
+    assert_eq!(
+        charlie_got_baseline.as_ref().map(|e| e.event_id),
+        Some(baseline_msg)
+    );
 
     // Restart the daemon. Both streams reconnect independently.
     machine.restart_daemon().await;
 
     // Send from a fresh alice scope.
     let reopened_alice = machine.attach("alice").await;
-    let post_restart_msg = reopened_alice.say("after-restart").await.expect("reopened alice says");
+    let post_restart_msg = reopened_alice
+        .say("after-restart")
+        .await
+        .expect("reopened alice says");
 
-    // Both bob and charlie must independently receive the new message, 
+    // Both bob and charlie must independently receive the new message,
     // but NOT the baseline (no duplicates).
     for stream_name in ["bob", "charlie"] {
-        let stream = if stream_name == "bob" { &mut bob_stream } else { &mut charlie_stream };
-        
+        let stream = if stream_name == "bob" {
+            &mut bob_stream
+        } else {
+            &mut charlie_stream
+        };
+
         let got = next_message(stream, Duration::from_secs(5)).await;
         assert_eq!(
-            got.as_ref().map(|e| e.event_id), 
+            got.as_ref().map(|e| e.event_id),
             Some(post_restart_msg),
-            "{} must receive post-restart message", stream_name
+            "{} must receive post-restart message",
+            stream_name
         );
 
         // Verify no baseline duplicate.
         assert_ne!(
             got.as_ref().map(|e| e.event_id),
             Some(baseline_msg),
-            "{} must NOT see a duplicate of the pre-restart message", stream_name
+            "{} must NOT see a duplicate of the pre-restart message",
+            stream_name
         );
     }
 
@@ -183,6 +212,12 @@ async fn two_scopes_survive_daemon_restart_without_duplicate_delivery() {
         .map(|e| e.event_id)
         .collect();
 
-    assert!(unread.contains(&post_restart_msg), "must see post-restart message");
-    assert!(!unread.contains(&baseline_msg), "must NOT duplicate baseline message");
+    assert!(
+        unread.contains(&post_restart_msg),
+        "must see post-restart message"
+    );
+    assert!(
+        !unread.contains(&baseline_msg),
+        "must NOT duplicate baseline message"
+    );
 }
