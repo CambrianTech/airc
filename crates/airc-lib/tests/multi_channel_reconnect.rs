@@ -69,12 +69,13 @@ async fn multi_channel_subscription_survives_daemon_restart_and_replays_gap() {
         .await
         .expect("checkpoint baseline cursor");
 
+    // Track the expected cursor across restarts — it advances each round.
+    let mut expected_cursor = consumed_cursor;
+
     // --- First restart ---
     for round in [1, 2] {
         machine.restart_daemon().await;
-        let reopened = machine
-            .attach(format!("bob-reopen-{}", round).as_str())
-            .await;
+        let reopened = machine.attach("bob").await;
 
         // Verify saved cursor survives restart.
         let saved = reopened
@@ -83,7 +84,7 @@ async fn multi_channel_subscription_survives_daemon_restart_and_replays_gap() {
             .expect("load bookmark")
             .expect("bookmark exists");
         assert_eq!(
-            saved, consumed_cursor,
+            saved, expected_cursor,
             "cursor persisted across restart #{}",
             round
         );
@@ -124,10 +125,13 @@ async fn multi_channel_subscription_survives_daemon_restart_and_replays_gap() {
             "no duplicate of baseline message"
         );
 
+        let post_restart_event = got.clone().unwrap();
         reopened
-            .save_runtime_cursor_for_event(consumer, &got.unwrap())
+            .save_runtime_cursor_for_event(consumer, &post_restart_event)
             .await
             .expect("advance cursor");
+        // Advance the expected cursor for next round.
+        expected_cursor = post_restart_event.cursor();
     }
 }
 

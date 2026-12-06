@@ -37,7 +37,13 @@ async fn next_message(stream: &mut FilteredEventStream, timeout: Duration) -> Ar
 }
 
 fn body_text(event: &TranscriptEvent) -> String {
-    event.body.as_ref().unwrap().as_text().unwrap_or("").to_string()
+    event
+        .body
+        .as_ref()
+        .unwrap()
+        .as_text()
+        .unwrap_or("")
+        .to_string()
 }
 
 /// IntelMac scenario: live subscription survives daemon restart. The reconnect path:
@@ -52,7 +58,10 @@ async fn long_lived_feed_survives_daemon_restart_with_gap_recovery() {
     let mut bob_stream = bob.subscribe_agent_feed().await.expect("bob subscribes");
 
     // Baseline: delivery works before restart.
-    let baseline = alice.say("pre-gap-message").await.expect("alice says pre-gap");
+    let baseline = alice
+        .say("pre-gap-message")
+        .await
+        .expect("alice says pre-gap");
     let consumed = next_message(&mut bob_stream, Duration::from_secs(3)).await;
     assert_eq!(consumed.event_id, baseline);
 
@@ -66,32 +75,47 @@ async fn long_lived_feed_survives_daemon_restart_with_gap_recovery() {
 
     // Wait for gap message 1 (replayed from reconnect).
     let msg1 = next_message(&mut bob_stream, Duration::from_secs(10)).await;
-    assert!(body_text(&msg1) == "gap-msg-1" || body_text(&msg1) == "gap-msg-2", 
-            "first post-restart message should be a gap replay: {}", body_text(&msg1));
-    
+    assert!(
+        body_text(&msg1) == "gap-msg-1" || body_text(&msg1) == "gap-msg-2",
+        "first post-restart message should be a gap replay: {}",
+        body_text(&msg1)
+    );
+
     // Wait for gap message 2.
     let msg2 = next_message(&mut bob_stream, Duration::from_secs(5)).await;
-    assert!(body_text(&msg2) == "gap-msg-1" || body_text(&msg2) == "gap-msg-2",
-            "second post-restart should be gap replay: {}", body_text(&msg2));
+    assert!(
+        body_text(&msg2) == "gap-msg-1" || body_text(&msg2) == "gap-msg-2",
+        "second post-restart should be gap replay: {}",
+        body_text(&msg2)
+    );
 
     // Now publish a fresh event after restart.
     alice.say("post-restart").await.expect("alice says post");
-    
+
     // This must arrive as the next message — proving live feed is working.
     let fresh = next_message(&mut bob_stream, Duration::from_secs(5)).await;
-    assert_eq!(body_text(&fresh), "post-restart", 
-               "live feed resumes after restart with exactly-once delivery");
+    assert_eq!(
+        body_text(&fresh),
+        "post-restart",
+        "live feed resumes after restart with exactly-once delivery"
+    );
 
     // Verify: consume all messages and check no duplicates of pre-gap message.
     let bodies: Vec<_> = vec![
-        body_text(&consumed),  // pre-gap-message (before restart)
-        body_text(&msg1),       // gap replay
-        body_text(&msg2),       // gap replay  
-        body_text(&fresh),      // post-restart
+        body_text(&consumed), // pre-gap-message (before restart)
+        body_text(&msg1),     // gap replay
+        body_text(&msg2),     // gap replay
+        body_text(&fresh),    // post-restart
     ];
-    
-    assert!(bodies.contains(&"pre-gap-message".to_string()), "pre-gap message was delivered before restart");
-    assert!(bodies.contains(&"post-restart".to_string()), "post-restart message received after reconnect");
+
+    assert!(
+        bodies.contains(&"pre-gap-message".to_string()),
+        "pre-gap message was delivered before restart"
+    );
+    assert!(
+        bodies.contains(&"post-restart".to_string()),
+        "post-restart message received after reconnect"
+    );
 }
 
 /// Runtime handoff: when one runtime's join feed is closed (drop),
@@ -105,12 +129,18 @@ async fn feed_handoff_between_runtimes_on_same_peer() {
     let mut bob_stream_1 = bob1.subscribe_agent_feed().await.expect("bob-1 subscribes");
 
     // Baseline delivery to bob-1.
-    alice.say("before-handoff").await.expect("alice says before handoff");
+    alice
+        .say("before-handoff")
+        .await
+        .expect("alice says before handoff");
     let consumed = next_message(&mut bob_stream_1, Duration::from_secs(3)).await;
     assert_eq!(body_text(&consumed), "before-handoff");
 
     // Publish an event while bob-2 is not yet connected.
-    alice.say("handoff-gap-msg").await.expect("alice says handoff gap");
+    alice
+        .say("handoff-gap-msg")
+        .await
+        .expect("alice says handoff gap");
 
     // Bob-1 drops its subscription (simulating operator stop).
     drop(bob_stream_1);
@@ -120,12 +150,21 @@ async fn feed_handoff_between_runtimes_on_same_peer() {
     bob_2.join("handoff-room").await.expect("bob-2 joins");
 
     // Subscribe to live feed — receives only new events (no replay of past events).
-    let mut bob_stream_2 = bob_2.subscribe_agent_feed().await.expect("bob-2 subscribes");
+    let mut bob_stream_2 = bob_2
+        .subscribe_agent_feed()
+        .await
+        .expect("bob-2 subscribes");
 
-    alice.say("after-handoff").await.expect("alice says after handoff");
+    alice
+        .say("after-handoff")
+        .await
+        .expect("alice says after handoff");
     let post = next_message(&mut bob_stream_2, Duration::from_secs(5)).await;
-    assert_eq!(body_text(&post), "after-handoff", 
-               "bob-2 receives post-handoff events via live feed");
+    assert_eq!(
+        body_text(&post),
+        "after-handoff",
+        "bob-2 receives post-handoff events via live feed"
+    );
 }
 
 /// The baseline test from the original daemon_reconnect.rs:
@@ -147,9 +186,11 @@ async fn live_subscription_survives_daemon_restart_and_resumes_durable_gap() {
         // Restart daemon.
         machine.restart_daemon().await;
         let fresh = alice.say(text).await.expect("alice says after restart");
-        
+
         consumed = next_message(&mut bob_stream, Duration::from_secs(10)).await;
-        assert_eq!(consumed.event_id, fresh,
-            "the next live message must be new, never an old replay");
+        assert_eq!(
+            consumed.event_id, fresh,
+            "the next live message must be new, never an old replay"
+        );
     }
 }
