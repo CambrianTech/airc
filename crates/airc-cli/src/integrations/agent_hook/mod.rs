@@ -82,7 +82,11 @@ impl Default for DeliverySelection {
     fn default() -> Self {
         Self {
             filter: EventFilter {
-                kinds: BTreeSet::from([TranscriptKind::Message, TranscriptKind::System, TranscriptKind::Receipt]),
+                kinds: BTreeSet::from([
+                    TranscriptKind::Message,
+                    TranscriptKind::System,
+                    TranscriptKind::Receipt,
+                ]),
                 ..EventFilter::default()
             },
             include_self: false,

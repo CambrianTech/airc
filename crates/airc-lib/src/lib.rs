@@ -259,5 +259,5 @@ mod addressing;
 mod agent_delivery;
 pub use addressing::Addressee;
 mod read_receipt;
-pub use read_receipt::{Owed, ReceiptsSent};
 pub use agent_delivery::{AddressedWindow, AgentDeliveryTurn, HistorySummary};
+pub use read_receipt::{Owed, ReceiptsSent};

@@ -57,7 +57,8 @@ impl Receipt {
     /// these are read only by whoever shows or aggregates it.
     pub fn encode(&self) -> Result<Vec<u8>, ReceiptUnreadable> {
         let mut bytes = Vec::new();
-        ciborium::into_writer(self, &mut bytes).map_err(|error| ReceiptUnreadable(error.to_string()))?;
+        ciborium::into_writer(self, &mut bytes)
+            .map_err(|error| ReceiptUnreadable(error.to_string()))?;
         Ok(bytes)
     }
 
@@ -81,7 +82,10 @@ mod tests {
             kind: ReceiptKind::Read,
             received_at_ms: 42,
         };
-        assert_eq!(Receipt::decode(&receipt.encode().unwrap()).unwrap(), receipt);
+        assert_eq!(
+            Receipt::decode(&receipt.encode().unwrap()).unwrap(),
+            receipt
+        );
         assert!(Receipt::decode(b"\xff\x00").is_err());
     }
 }

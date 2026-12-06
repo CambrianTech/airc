@@ -140,9 +140,17 @@ mod tests {
         let asked = text("review #6334", MentionTarget::Peer(me));
         assert_eq!(
             crate::Owed::of(&asked, me),
-            Some(crate::Owed { event: asked.event_id, room: asked.room_id, sender: asked.peer_id })
+            Some(crate::Owed {
+                event: asked.event_id,
+                room: asked.room_id,
+                sender: asked.peer_id
+            })
         );
-        assert_eq!(crate::Owed::of(&text("@Fable review #6334", MentionTarget::All), me), None, "a broadcast carries none");
+        assert_eq!(
+            crate::Owed::of(&text("@Fable review #6334", MentionTarget::All), me),
+            None,
+            "a broadcast carries none"
+        );
         let mut own = text("to myself", MentionTarget::Peer(me));
         own.peer_id = me;
         assert_eq!(crate::Owed::of(&own, me), None);
