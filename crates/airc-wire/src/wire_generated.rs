@@ -276,11 +276,14 @@ mod root {
 
                 /// The variant `Receipt` in the enum `Kind`
                 Receipt = 7,
+
+                /// The variant `Addressed` in the enum `Kind`
+                Addressed = 8,
             }
 
             impl Kind {
                 /// Array containing all valid variants of Kind
-                pub const ENUM_VALUES: [Self; 8] = [
+                pub const ENUM_VALUES: [Self; 9] = [
                     Self::Message,
                     Self::Event,
                     Self::Command,
@@ -289,6 +292,7 @@ mod root {
                     Self::StreamChunk,
                     Self::Control,
                     Self::Receipt,
+                    Self::Addressed,
                 ];
             }
 
@@ -309,6 +313,7 @@ mod root {
                         5 => ::core::result::Result::Ok(Kind::StreamChunk),
                         6 => ::core::result::Result::Ok(Kind::Control),
                         7 => ::core::result::Result::Ok(Kind::Receipt),
+                        8 => ::core::result::Result::Ok(Kind::Addressed),
 
                         _ => ::core::result::Result::Err(::planus::errors::UnknownEnumTagKind {
                             tag: value as i128,

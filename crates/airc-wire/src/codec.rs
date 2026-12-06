@@ -63,6 +63,7 @@ fn kind_to_fb(kind: Kind) -> fb::Kind {
         Kind::StreamChunk => fb::Kind::StreamChunk,
         Kind::Control => fb::Kind::Control,
         Kind::Receipt => fb::Kind::Receipt,
+        Kind::Addressed => fb::Kind::Addressed,
     }
 }
 
@@ -76,6 +77,7 @@ fn kind_from_fb(kind: fb::Kind) -> Kind {
         fb::Kind::StreamChunk => Kind::StreamChunk,
         fb::Kind::Control => Kind::Control,
         fb::Kind::Receipt => Kind::Receipt,
+        fb::Kind::Addressed => Kind::Addressed,
     }
 }
 

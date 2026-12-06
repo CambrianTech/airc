@@ -777,7 +777,7 @@ pub(crate) fn build_forward_frame(
         Kind::Event => FrameKind::Event,
         Kind::Control => FrameKind::Control,
         Kind::Receipt => FrameKind::Receipt,
-        Kind::Command | Kind::CommandResult | Kind::Signal | Kind::StreamChunk => {
+        Kind::Command | Kind::CommandResult | Kind::Signal | Kind::StreamChunk | Kind::Addressed => {
             return Ok(None);
         }
     };

@@ -93,13 +93,15 @@ pub enum Kind {
     /// A reader's acknowledgment of one earlier event (`airc_core::Receipt` as its
     /// payload): routed by this kind, its payload read only by whoever shows it.
     Receipt,
+    /// An envelope targeted at a specific peer (not broadcast).
+    Addressed,
 }
 
 impl Kind {
     /// Every kind this build reads. A store or wire reader selects only these, so a kind a newer build
     /// wrote is outside this build's view rather than a failed read (card 66a5efb0: an unknown is
     /// typed, never a read that dies on it).
-    pub const ALL: [Kind; 8] = [
+    pub const ALL: [Kind; 9] = [
         Kind::Message,
         Kind::Event,
         Kind::Command,
@@ -108,6 +110,7 @@ impl Kind {
         Kind::StreamChunk,
         Kind::Control,
         Kind::Receipt,
+        Kind::Addressed,
     ];
 
     /// Its position in [`Self::ALL`]; exhaustive, so a new kind fails to compile until it is listed.
@@ -121,6 +124,7 @@ impl Kind {
             Kind::StreamChunk => 5,
             Kind::Control => 6,
             Kind::Receipt => 7,
+            Kind::Addressed => 8,
         }
     }
 }

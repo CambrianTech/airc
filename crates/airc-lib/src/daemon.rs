@@ -71,6 +71,7 @@ fn kind_to_transcript(kind: Kind) -> TranscriptKind {
         Kind::Receipt => TranscriptKind::Receipt,
         // Non-command event categories retain their coarse System projection.
         Kind::Event | Kind::Signal | Kind::StreamChunk | Kind::Control => TranscriptKind::System,
+        Kind::Addressed => TranscriptKind::System,
     }
 }
 
