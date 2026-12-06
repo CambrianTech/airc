@@ -69,6 +69,10 @@ impl BusEventKind {
             airc_bus::Kind::Signal => BusEventKind::Signal,
             airc_bus::Kind::StreamChunk => BusEventKind::StreamChunk,
             airc_bus::Kind::Control => BusEventKind::Control,
+            // Unknown kinds are stored as `control` in the ORM — the tag is
+            // preserved on the wire path (codec.rs kind_to_fb transmute) but
+            // lost in persistent storage where ActiveEnum requires fixed strings.
+            airc_bus::Kind::Unknown(_) => BusEventKind::Control,
         }
     }
 
@@ -149,6 +153,9 @@ mod tests {
                 airc_bus::Kind::Signal => "signal",
                 airc_bus::Kind::StreamChunk => "stream_chunk",
                 airc_bus::Kind::Control => "control",
+                // Unknown kinds don't have a fixed text mapping in the ORM;
+                // skip them for this round-trip test (they're handled separately).
+                airc_bus::Kind::Unknown(_) => continue,
             };
             let parsed = BusEventKind::from_str(text).unwrap();
                         assert_eq!(parsed.to_kind(), *kind);

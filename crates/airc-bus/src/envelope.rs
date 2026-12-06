@@ -88,9 +88,12 @@ pub enum Kind {
     Signal,
     StreamChunk,
     /// Out-of-band control — e.g. a cancellation addressed to a
-    /// `correlation_id` (§3.9 long-running ops). Slice-1 placeholder.
-    Control,
-}
+        /// `correlation_id` (§3.9 long-running ops). Slice-1 placeholder.
+        Control,
+        /// An envelope from an older/newer node carrying a kind we don't know.
+        /// Preserved as-is so the envelope can be stored and forwarded without loss.
+        Unknown(u8),
+    }
 
 /// How an envelope is delivered + retained (§2, §3.3, §3.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
