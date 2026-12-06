@@ -14,6 +14,7 @@
 //! and headers, not as core trait surface.
 
 use std::pin::Pin;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::Stream;
@@ -27,7 +28,7 @@ use airc_protocol::{Frame, Subscription};
 /// `Pin<Box<dyn Stream + Send>>` is dyn-friendly so adapters can be
 /// stored as `Box<dyn Transport<Error = ...>>` and the receive surface
 /// stays generic.
-pub type FrameStream<E> = Pin<Box<dyn Stream<Item = Result<Frame, E>> + Send>>;
+pub type FrameStream<E> = Pin<Box<dyn Stream<Item = Result<Arc<Frame>, E>> + Send>>;
 
 /// The contract an adapter implements.
 #[async_trait]

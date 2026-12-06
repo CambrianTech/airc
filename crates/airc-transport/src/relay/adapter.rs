@@ -42,7 +42,7 @@ struct SubscriberHandle {
     #[allow(dead_code)]
     id: u64,
     subscription: Subscription,
-    tx: mpsc::Sender<Result<Frame, RelayClientError>>,
+    tx: mpsc::Sender<Result<Arc<Frame>, RelayClientError>>,
 }
 
 struct Inner {
@@ -159,7 +159,7 @@ where
 async fn dispatch(inner: &Arc<Inner>, frame: Frame) {
     // Snapshot the matching subscribers then release the lock before
     // awaiting on each. A slow subscriber slows only itself.
-    let snapshot: Vec<(usize, mpsc::Sender<Result<Frame, RelayClientError>>)> = {
+        let snapshot: Vec<(usize, mpsc::Sender<Result<Arc<Frame>, RelayClientError>>)> = {
         let subs = inner.subscribers.lock().await;
         subs.iter()
             .enumerate()
@@ -167,11 +167,13 @@ async fn dispatch(inner: &Arc<Inner>, frame: Frame) {
             .map(|(idx, h)| (idx, h.tx.clone()))
             .collect()
     };
+    // Wrap once — cheap pointer clone per subscriber after.
+    let frame = Arc::new(frame);
     for (_idx, tx) in snapshot {
         match frame.kind {
             airc_protocol::FrameKind::Event => {
                 // Lossy: drop on full per the Transport trait.
-                let _ = tx.try_send(Ok(frame.clone()));
+                                let _ = tx.try_send(Ok(Arc::clone(&frame)));
             }
             airc_protocol::FrameKind::Message
             | airc_protocol::FrameKind::Control
@@ -179,7 +181,7 @@ async fn dispatch(inner: &Arc<Inner>, frame: Frame) {
             | airc_protocol::FrameKind::CommandResult
             | airc_protocol::FrameKind::Addressed => {
                 // Durable: backpressure (await capacity).
-                let _ = tx.send(Ok(frame.clone())).await;
+                                let _ = tx.send(Ok(Arc::clone(&frame))).await;
             }
         }
     }
@@ -232,7 +234,7 @@ impl Transport for RelayAdapter {
         &self,
         subscription: Subscription,
     ) -> Result<FrameStream<Self::Error>, Self::Error> {
-        let (tx, rx) = mpsc::channel::<Result<Frame, RelayClientError>>(SUBSCRIBER_CHANNEL_DEPTH);
+                let (tx, rx) = mpsc::channel::<Result<Arc<Frame>, RelayClientError>>(SUBSCRIBER_CHANNEL_DEPTH);
         let id = self.inner.next_sub_id.fetch_add(1, Ordering::Relaxed);
         self.inner.subscribers.lock().await.push(SubscriberHandle {
             id,

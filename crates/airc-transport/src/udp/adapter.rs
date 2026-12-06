@@ -24,7 +24,7 @@ struct SubscriberHandle {
     #[allow(dead_code)]
     id: u64,
     subscription: Subscription,
-    tx: mpsc::Sender<Result<Frame, UdpError>>,
+    tx: mpsc::Sender<Result<Arc<Frame>, UdpError>>,
 }
 
 struct Inner {
@@ -167,8 +167,10 @@ async fn dispatch_frame(inner: &Arc<Inner>, frame: Frame) {
             .collect::<Vec<_>>()
     };
 
+    // Wrap once — cheap pointer clone per subscriber after.
+    let frame = Arc::new(frame);
     for tx in subscribers {
-        let _ = tx.try_send(Ok(frame.clone()));
+                let _ = tx.try_send(Ok(Arc::clone(&frame)));
     }
 }
 
