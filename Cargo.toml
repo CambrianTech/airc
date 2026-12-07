@@ -22,10 +22,10 @@ members = [
     "crates/examples/embedded_consumer_smoke",
     "crates/examples/consumer_shapes",
     "crates/examples/persona_spawn_smoke",
+    "crates/continuum-host",
     "integrations/acp",
     "integrations/embedding-facility/bridge",
     "integrations/generate-facility/bridge",
-]
 resolver = "2"
 
 [workspace.lints.clippy]
