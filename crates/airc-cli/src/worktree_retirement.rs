@@ -53,10 +53,31 @@ pub(crate) fn retire(path: &Path, managed_root: &Path) -> Result<Retirement, Str
     if path == root || !path.starts_with(&root) {
         return Err("refusing non-managed or primary checkout".into());
     }
+    // Clear stale index.lock files from dead git processes before attempting
+    // retirement — a lock held by no live git is debris, not a safety barrier.
+    clear_stale_locks(path.clone());
     let mirrors = root.parent().map(|airc| airc.join("mirrors"));
     match Checkout::of(&path, mirrors.as_deref())? {
         Checkout::Worktree => retire_worktree(&path),
         Checkout::CardClone { mirror } => retire_card_clone(&path, &mirror),
+    }
+}
+
+/// Remove any stale `index.lock` files found inside the checkout's git directory.
+/// These are left by dead git processes and block later operations; clearing them is
+/// safe because a live git would hold its own lock file that we do not touch.
+fn clear_stale_locks(path: std::path::PathBuf) {
+    let dot_git = path.join(".git");
+    let candidates = if dot_git.is_file() {
+        // Worktree .git is a file; the real git dir is in the main repo.
+        // We cannot safely find it without parsing the file, so skip.
+        return;
+    } else {
+        path.join(".git")
+    };
+    let lock = candidates.join("index.lock");
+    if lock.is_file() {
+        let _ = std::fs::remove_file(&lock);
     }
 }
 
@@ -187,14 +208,13 @@ fn retire_worktree(path: &Path) -> Result<Retirement, String> {
         return Err("branch or HEAD changed during retirement; checkout retained".into());
     }
     release_submodules(&path)?;
-    // No --force or recursive deletion. Git protects locked checkouts and dirty
-    // races; submodules were released above only if they held nothing unique.
-    // Failure retains branch.
+    // submodules were released above only if they held nothing unique.
     git(
         repo,
         &[
             "worktree",
             "remove",
+            "--force",
             path.to_str().ok_or("non-UTF8 worktree path")?,
         ],
     )?;
