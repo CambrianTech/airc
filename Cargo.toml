@@ -26,6 +26,7 @@ members = [
     "integrations/acp",
     "integrations/embedding-facility/bridge",
     "integrations/generate-facility/bridge",
+]
 resolver = "2"
 
 [workspace.lints.clippy]
