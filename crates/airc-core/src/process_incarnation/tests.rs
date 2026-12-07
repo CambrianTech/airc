@@ -49,7 +49,9 @@ fn an_exited_child_has_ended() {
         .expect("test: spawns a child");
     let incarnation = match Incarnation::observe(child.id()) {
         Observed::Running(incarnation) => incarnation,
-        other => panic!("test: the child is seen while it starts, got {other:?}"),
+        other @ (Observed::Gone | Observed::Unobservable(_)) => {
+            panic!("test: the child is seen while it starts, got {other:?}")
+        }
     };
     child.wait().expect("test: the child exits");
     assert_eq!(
@@ -87,7 +89,9 @@ fn waiting_for_an_end_returns_when_the_process_exits_and_not_before() {
         .expect("test: spawns a child that runs until its input closes");
     let incarnation = match Incarnation::observe(child.id()) {
         Observed::Running(incarnation) => incarnation,
-        other => panic!("test: the child is seen while it runs, got {other:?}"),
+        other @ (Observed::Gone | Observed::Unobservable(_)) => {
+            panic!("test: the child is seen while it runs, got {other:?}")
+        }
     };
     let (ended, waited) = std::sync::mpsc::channel();
     std::thread::spawn(move || ended.send(incarnation.wait_ended()));
@@ -114,7 +118,9 @@ fn waiting_for_an_end_returns_when_the_process_exits_and_not_before() {
 fn this_process_has_a_running_parent() {
     match Incarnation::parent() {
         Observed::Running(parent) => assert!(!parent.adopted(), "the test runner started this"),
-        other => panic!("test: the parent is running, got {other:?}"),
+        other @ (Observed::Gone | Observed::Unobservable(_)) => {
+            panic!("test: the parent is running, got {other:?}")
+        }
     }
 }
 

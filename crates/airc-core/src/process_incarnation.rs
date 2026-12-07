@@ -117,7 +117,7 @@ impl Incarnation {
     pub fn parent_of(me: &Self, recorded: Observed) -> Observed {
         match recorded {
             Observed::Running(candidate) if candidate.started > me.started => Observed::Gone,
-            other => other,
+            other @ (Observed::Running(_) | Observed::Gone | Observed::Unobservable(_)) => other,
         }
     }
 
