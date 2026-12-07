@@ -117,3 +117,37 @@ fn this_process_has_a_running_parent() {
         other => panic!("test: the parent is running, got {other:?}"),
     }
 }
+
+// what this catches (Cormac on #1723): Windows never reparents an orphan, so a wake whose shell exited
+// reads the dead shell's pid, and if the OS reused it the wake would wait on a stranger. A recorded parent
+// that started after this process is not its parent: it reads as gone, so the wake never arms on it. A
+// parent that started first is kept, and a gone or unobservable read passes through unchanged.
+#[test]
+fn a_parent_that_started_after_its_child_is_a_stranger() {
+    let me = Incarnation {
+        pid: 4242,
+        started: 1_000,
+    };
+    let stranger = Incarnation {
+        pid: 17,
+        started: 1_001,
+    };
+    let parent = Incarnation {
+        pid: 17,
+        started: 999,
+    };
+    assert_eq!(
+        Incarnation::parent_of(&me, Observed::Running(stranger)),
+        Observed::Gone
+    );
+    assert_eq!(
+        Incarnation::parent_of(&me, Observed::Running(parent)),
+        Observed::Running(parent)
+    );
+    assert_eq!(Incarnation::parent_of(&me, Observed::Gone), Observed::Gone);
+    let unknown = Observed::Unobservable(Unobservable {
+        pid: 17,
+        reason: "denied".into(),
+    });
+    assert_eq!(Incarnation::parent_of(&me, unknown.clone()), unknown);
+}

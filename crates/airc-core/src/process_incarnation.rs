@@ -7,8 +7,9 @@
 use serde::{Deserialize, Serialize};
 
 /// One running (or once running) process: its pid and its start time as the OS reports it. The
-/// start time's unit is the OS's own; incarnations are only ever compared for equality, never
-/// subtracted, so no unit is assumed.
+/// start time's unit is the OS's own; incarnations are compared for equality, and a parent's start
+/// is ordered against its child's on the same clock ([`Incarnation::parent_of`]), never subtracted, so no
+/// unit is assumed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Incarnation {
     pub pid: u32,
@@ -93,14 +94,30 @@ impl Incarnation {
     }
 
     /// The process that started this one, as it is now. A process whose parent already exited reads
-    /// its adopter (pid 1 on unix), which [`Self::adopted`] names.
+    /// its adopter (pid 1 on unix), which [`Self::adopted`] names, or `Gone` where the OS never
+    /// reparents (Windows keeps the dead parent's pid, [`Self::parent_of`]).
     pub fn parent() -> Observed {
+        let me = match Self::current() {
+            Ok(me) => me,
+            Err(unobservable) => return Observed::Unobservable(unobservable),
+        };
         match os::parent_pid() {
-            Ok(pid) => Self::observe(pid),
+            Ok(pid) => Self::parent_of(&me, Self::observe(pid)),
             Err(reason) => Observed::Unobservable(Unobservable {
-                pid: std::process::id(),
+                pid: me.pid,
                 reason,
             }),
+        }
+    }
+
+    /// What a read of `me`'s recorded parent pid says about her parent. A process that started after
+    /// `me` cannot have started her: her parent exited and the OS gave its pid to a stranger (Windows
+    /// never reparents an orphan, so its recorded parent pid outlives the parent; Cormac on #1723), so
+    /// her parent reads as gone. Start times are compared only within one OS's own clock.
+    pub fn parent_of(me: &Self, recorded: Observed) -> Observed {
+        match recorded {
+            Observed::Running(candidate) if candidate.started > me.started => Observed::Gone,
+            other => other,
         }
     }
 
