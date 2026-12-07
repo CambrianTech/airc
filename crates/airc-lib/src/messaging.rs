@@ -335,16 +335,12 @@ impl Airc {
     }
 
     /// Subscribe to live events matching `filter`. If the filter does
-    /// not specify a channel, it is scoped to the current room.
+    /// not specify a channel, it is scoped to all subscribed rooms.
     pub async fn subscribe_filtered(
         &self,
         filter: EventFilter,
     ) -> Result<FilteredEventStream, AircError> {
-        let filter = self.scope_filter_to_current_room(filter).await?;
-        Ok(FilteredEventStream {
-            inner: self.subscribe().await?,
-            filter,
-        })
+        self.subscribe_subscribed_delivery(filter, None).await
     }
 
     /// Subscribe to live events from all subscribed rooms. This is
