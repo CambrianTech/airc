@@ -432,7 +432,7 @@ impl Airc {
     }
 
     /// Fetch recent events matching `filter`. If the filter does not
-    /// specify a channel, it is scoped to the current room.
+    /// specify a channel, it is scoped to all subscribed rooms.
     ///
     /// Continuum #297: the kind filter is applied BEFORE the limit, so
     /// the page is the newest `limit` events OF THOSE KINDS — never the
@@ -447,6 +447,11 @@ impl Airc {
         filter: EventFilter,
         limit: usize,
     ) -> Result<Vec<TranscriptEvent>, AircError> {
+        // When no explicit channel is set, delegate to the subscribed variant
+        // which expands Rooms::Every across all subscribed rooms.
+        if filter.channel.is_none() && filter.channels.is_empty() {
+            return self.page_recent_subscribed_filtered(filter, limit).await;
+        }
         let filter = self.scope_filter_to_current_room(filter).await?;
         // Route to the DAEMON whenever one is attached — the kinds filter
         // selects WHICH daemon read, it does not decide whether to use one.
@@ -584,14 +589,19 @@ impl Airc {
     }
 
     /// Fetch events strictly after `cursor` that match `filter`. If
-    /// the filter does not specify a channel, it is scoped to the
-    /// current room.
+    /// the filter does not specify a channel, it is scoped to all
+    /// subscribed rooms.
     pub async fn resume_from_filtered(
         &self,
         cursor: &TranscriptCursor,
         filter: EventFilter,
         limit: usize,
     ) -> Result<Vec<TranscriptEvent>, AircError> {
+        // When no explicit channel is set, delegate to the subscribed variant
+        // which expands Rooms::Every across all subscribed rooms.
+        if filter.channel.is_none() && filter.channels.is_empty() {
+            return Ok(self.scan_subscribed_events(cursor, filter, limit).await?.events);
+        }
         let filter = self.scope_filter_to_current_room(filter).await?;
         Ok(self
             .inner
