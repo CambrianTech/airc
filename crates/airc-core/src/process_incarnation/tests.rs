@@ -49,7 +49,9 @@ fn an_exited_child_has_ended() {
         .expect("test: spawns a child");
     let incarnation = match Incarnation::observe(child.id()) {
         Observed::Running(incarnation) => incarnation,
-        other => panic!("test: the child is seen while it starts, got {other:?}"),
+        other @ (Observed::Gone | Observed::Unobservable(_)) => {
+            panic!("test: the child is seen while it starts, got {other:?}")
+        }
     };
     child.wait().expect("test: the child exits");
     assert_eq!(
@@ -72,4 +74,86 @@ fn an_unobservable_read_is_unknown_not_ended() {
         me.liveness_from(Observed::Unobservable(denied.clone())),
         Liveness::Unknown(denied)
     );
+}
+
+// what this catches: a wait for a process's end that returns while it still runs (a holder released
+// early), or never returns once it exits (a wake that outlives its session: the M5, 2026-11-29 to
+// 12-01, a Claude wake orphaned for 36 hours still holding its lock).
+#[test]
+fn waiting_for_an_end_returns_when_the_process_exits_and_not_before() {
+    let mut child = std::process::Command::new(if cfg!(windows) { "findstr" } else { "cat" })
+        .args(if cfg!(windows) { vec!["x"] } else { Vec::new() })
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("test: spawns a child that runs until its input closes");
+    let incarnation = match Incarnation::observe(child.id()) {
+        Observed::Running(incarnation) => incarnation,
+        other @ (Observed::Gone | Observed::Unobservable(_)) => {
+            panic!("test: the child is seen while it runs, got {other:?}")
+        }
+    };
+    let (ended, waited) = std::sync::mpsc::channel();
+    std::thread::spawn(move || ended.send(incarnation.wait_ended()));
+    assert!(
+        waited.try_recv().is_err(),
+        "the wait is still open while the child runs"
+    );
+    drop(child.stdin.take());
+    let result = waited
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("test: the wait returns once the child exits");
+    assert_eq!(result, Ok(()));
+    child.wait().expect("test: the child is reaped");
+    assert_eq!(
+        incarnation.wait_ended(),
+        Ok(()),
+        "a process already gone has ended at once"
+    );
+}
+
+// what this catches: a process that cannot name the one that started it, so a wake could never
+// end with its session.
+#[test]
+fn this_process_has_a_running_parent() {
+    match Incarnation::parent() {
+        Observed::Running(parent) => assert!(!parent.adopted(), "the test runner started this"),
+        other @ (Observed::Gone | Observed::Unobservable(_)) => {
+            panic!("test: the parent is running, got {other:?}")
+        }
+    }
+}
+
+// what this catches (Cormac on #1723): Windows never reparents an orphan, so a wake whose shell exited
+// reads the dead shell's pid, and if the OS reused it the wake would wait on a stranger. A recorded parent
+// that started after this process is not its parent: it reads as gone, so the wake never arms on it. A
+// parent that started first is kept, and a gone or unobservable read passes through unchanged.
+#[test]
+fn a_parent_that_started_after_its_child_is_a_stranger() {
+    let me = Incarnation {
+        pid: 4242,
+        started: 1_000,
+    };
+    let stranger = Incarnation {
+        pid: 17,
+        started: 1_001,
+    };
+    let parent = Incarnation {
+        pid: 17,
+        started: 999,
+    };
+    assert_eq!(
+        Incarnation::parent_of(&me, Observed::Running(stranger)),
+        Observed::Gone
+    );
+    assert_eq!(
+        Incarnation::parent_of(&me, Observed::Running(parent)),
+        Observed::Running(parent)
+    );
+    assert_eq!(Incarnation::parent_of(&me, Observed::Gone), Observed::Gone);
+    let unknown = Observed::Unobservable(Unobservable {
+        pid: 17,
+        reason: "denied".into(),
+    });
+    assert_eq!(Incarnation::parent_of(&me, unknown.clone()), unknown);
 }
