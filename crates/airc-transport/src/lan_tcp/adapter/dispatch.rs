@@ -104,4 +104,3 @@ fn subscription_matches_with_cursor(sub: &Subscription, frame: &Frame) -> bool {
     }
     true
 }
-
