@@ -1,7 +1,8 @@
 //! `airc store-compact`: the one full rebuild of a legacy `auto_vacuum=0` store file, run in a
 //! lifecycle stop window (`airc_store::SqliteEventStore::compact`). The daemon compacts its own
-//! file before it serves; this verb is for a store a process opens itself (a continuum resident's),
-//! called while that process is down.
+//! file before it serves; resident stores opened by [`Airc::attach_as`](crates/airc-lib/src/airc.rs)
+//! are compacted automatically at open time. This verb is for a store whose process is down and
+//! needs manual compaction (for example, a resident that cannot start until its store shrinks).
 
 use std::path::Path;
 use std::time::Instant;
