@@ -219,12 +219,17 @@ impl Airc {
     }
 }
 
-/// Why waiting for the next event addressed to a reader ended. Every ending is a reason for the
-/// reader to read its delivery now; none is a timeout.
+/// Why an idle reader's wait ended. Every ending is a reason for the reader to read its delivery
+/// now; none is a timeout.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AddressedWake {
+pub enum Woke {
     /// An event addressed to the reader arrived from another runtime.
     Addressed {
+        from: airc_core::PeerId,
+        event: EventId,
+    },
+    /// Someone said something in one of the reader's rooms, as any chat client wakes for.
+    Said {
         from: airc_core::PeerId,
         event: EventId,
     },
@@ -234,43 +239,60 @@ pub enum AddressedWake {
     FeedClosed,
 }
 
-/// A reader's live feed, narrowed to what is addressed to it. Subscribed when it is made, so an
-/// event published after [`Airc::addressed_feed`] returns is never missed.
-pub struct AddressedFeed {
+impl Woke {
+    /// The one rule for what wakes a reader: another runtime's event that is addressed to it, or
+    /// conversation in its rooms ([`airc_core::TranscriptKind::is_conversation`], read from the
+    /// event's kind, never its body). Receipts, cards, lifecycle and protocol never wake it.
+    pub fn by(
+        event: &airc_core::TranscriptEvent,
+        me: &crate::Addressee,
+        own: &airc_core::RuntimeSelf,
+    ) -> Option<Self> {
+        if own.is_self_event(event) {
+            return None;
+        }
+        let (from, id) = (event.peer_id, event.event_id);
+        if me.is_addressed(event) {
+            return Some(Self::Addressed { from, event: id });
+        }
+        event
+            .kind
+            .is_conversation()
+            .then_some(Self::Said { from, event: id })
+    }
+}
+
+/// A reader's live feed, narrowed to what wakes it ([`Woke::by`]). Subscribed when it is made, so
+/// an event published after [`Airc::wake_feed`] returns is never missed.
+pub struct WakeFeed {
     feed: FilteredEventStream,
     me: crate::Addressee,
     own: airc_core::RuntimeSelf,
 }
 
-impl AddressedFeed {
-    /// The next event addressed to the reader that is not its own runtime's send. No deadline: it
-    /// ends on an event, a lag or the feed closing.
-    pub async fn next(&mut self) -> AddressedWake {
+impl WakeFeed {
+    /// The next event that wakes the reader. No deadline: it ends on an event, a lag or the feed
+    /// closing.
+    pub async fn next(&mut self) -> Woke {
         use futures::StreamExt;
         while let Some(next) = self.feed.next().await {
             match next {
-                Ok(event) if !self.own.is_self_event(&event) && self.me.is_addressed(&event) => {
-                    return AddressedWake::Addressed {
-                        from: event.peer_id,
-                        event: event.event_id,
+                Ok(event) => {
+                    if let Some(woke) = Woke::by(&event, &self.me, &self.own) {
+                        return woke;
                     }
                 }
-                Ok(_) => {}
-                Err(_lag) => return AddressedWake::Lagged,
+                Err(_lag) => return Woke::Lagged,
             }
         }
-        AddressedWake::FeedClosed
+        Woke::FeedClosed
     }
 }
 
 impl Airc {
-    /// This reader's feed of what is addressed to it ([`crate::Addressee::is_addressed`]), with
-    /// `runtime_client`'s own sends left out.
-    pub async fn addressed_feed(
-        &self,
-        runtime_client: Option<&str>,
-    ) -> Result<AddressedFeed, AircError> {
-        Ok(AddressedFeed {
+    /// This reader's feed of what wakes it, with `runtime_client`'s own sends left out.
+    pub async fn wake_feed(&self, runtime_client: Option<&str>) -> Result<WakeFeed, AircError> {
+        Ok(WakeFeed {
             feed: self.subscribe_agent_feed().await?,
             me: self.addressee().await?,
             own: airc_core::RuntimeSelf::new(self.client_id(), runtime_client),
@@ -279,20 +301,20 @@ impl Airc {
 }
 
 impl Airc {
-    /// The first event addressed to this reader that `consumer` has not yet been delivered, if any:
+    /// The first event that wakes this reader ([`Woke::by`]) that `consumer` has not yet been delivered, if any:
     /// the consumer's whole undelivered range, read without delivering anything. A wake checks it
     /// after its feed is subscribed and its lock is held, so a message that arrived between a stop
     /// hook's look and the wake's subscription still wakes the session, however much other traffic
     /// came with it.
-    pub async fn addressed_undelivered(
+    pub async fn undelivered_wake(
         &self,
         consumer: &str,
         runtime_client: Option<&str>,
-    ) -> Result<Option<AddressedWake>, AircError> {
+    ) -> Result<Option<Woke>, AircError> {
         let turn = self.prepare_agent_delivery(consumer, 1, 1).await?;
         let me = self.addressee().await?;
         let own = airc_core::RuntimeSelf::new(self.client_id(), runtime_client);
-        let found = turn.first_addressed(&me, &own).await?;
+        let found = turn.first_wake(&me, &own).await?;
         // Nothing was shown: ownership is released and the cursor stays where it was.
         turn.acknowledge(0, false).await?;
         Ok(found)

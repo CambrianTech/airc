@@ -230,7 +230,9 @@ fn hook_reads_current_message_after_typed_legacy_chunk_backlog() {
     );
     let text = additional_context(&output);
     assert!(text.contains("current-peer-request"));
-    assert!(text.contains("ordinary-system-warning"));
+    // An Event frame is not conversation: it never reaches the digest as chat (the M5,
+    // 2026-12-09: receipts, telemetry, work and wall posts arrived in every digest).
+    assert!(!text.contains("ordinary-system-warning"), "{text}");
     assert!(!text.contains("legacy-token-fragment"));
 }
 

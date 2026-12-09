@@ -555,7 +555,8 @@ fn event(body: Body) -> TranscriptEvent {
         room_id: RoomId::new(),
         peer_id: PeerId::new(),
         client_id: ClientId::new(),
-        kind: TranscriptKind::System,
+        // A line someone said: chat is a Message, never the System kind airc stores events as.
+        kind: TranscriptKind::Message,
         occurred_at_ms: 1,
         lamport: 1,
         target: MentionTarget::All,

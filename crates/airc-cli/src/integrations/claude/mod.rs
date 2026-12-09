@@ -72,7 +72,7 @@ pub enum ClaudeHookAction {
     /// Emit Claude Code Stop JSON: hold the stop while messages addressed to this session are
     /// undelivered, and ask once for a wake when none is armed.
     Stop(#[command(flatten)] HookReadArgs),
-    /// Wait for the next event addressed to this session, then exit: run as a background command,
+    /// Wait for the next message in this session's rooms or addressed to it, then exit: run as a background command,
     /// its exit wakes an idle session.
     Wake {
         /// The session's client id, as the hook printed it; it binds the wake to the consumer the
