@@ -1,11 +1,11 @@
-//! History before attachment: the store's count, the newest page, and the turn
-//! that composes them with the addressed pages.
+//! History before attachment: the store's count, and the turn that composes it
+//! with the addressed pages.
 
 use airc_core::TranscriptEvent;
 
 use super::addressed::AddressedWindow;
 use super::state::Unsearched;
-use super::{key, AgentDeliveryTurn};
+use super::AgentDeliveryTurn;
 use crate::AircError;
 
 /// What a turn found between a consumer's settled position and its attachment.
@@ -18,10 +18,6 @@ pub struct HistorySummary {
     /// Matching events in the range, with their oldest and newest times; shown
     /// once per range (`None` on later turns that only page addressed requests).
     pub counted: Option<airc_core::HistoryCount>,
-    /// The newest page of the range's room events, shown whole, oldest first,
-    /// with the count (the way a chat client opens a channel on its newest
-    /// page). Addressed requests are not repeated here; they page below.
-    pub recent: Vec<TranscriptEvent>,
     /// One reader page of the events addressed to this identity, newest first.
     pub addressed: Vec<TranscriptEvent>,
     /// Addressed events already found beyond that page; later turns emit them.
@@ -41,9 +37,9 @@ pub(super) struct HistoryProgress {
 }
 impl AgentDeliveryTurn {
     /// One turn of the unsettled pre-attachment history. The ambient count is
-    /// the store's (headers only, no event read) and is shown once per range,
-    /// with the newest page of room events shown whole (one bounded newest-first
-    /// store read of `window.page` events, never a walk);
+    /// the store's (headers only, no event read) and is shown once per range;
+    /// no other event of the range is replayed (card b8132290: an attach that
+    /// opened on the newest page replayed peers' DMs and identity cards);
     /// addressed requests are paged newest first by [`Self::addressed_history`]
     /// until every one is emitted, and only then does the range settle.
     /// `own_sends` is the ONE self-echo rule, applied to the count (translated by
@@ -77,11 +73,6 @@ impl AgentDeliveryTurn {
             (count.count > 0).then_some(count)
         };
         let shown = |e: &TranscriptEvent| keep(e) && !own_sends.is_some_and(|r| r.is_self_event(e));
-        let recent = if counted.is_some() {
-            self.recent_history(&shown, me, window.page).await?
-        } else {
-            Vec::new()
-        };
         let page = self.addressed_history(shown, me, window).await?;
         let addressed_complete = page.unsearched.is_empty();
         self.progress = Some(HistoryProgress {
@@ -93,37 +84,9 @@ impl AgentDeliveryTurn {
         }
         Ok(Some(HistorySummary {
             counted,
-            recent,
             addressed: page.shown,
             more_addressed: page.more,
             addressed_complete,
         }))
-    }
-
-    /// The newest `page` room events of the unsettled history that `shown` keeps,
-    /// oldest first, leaving out requests addressed to `me` (those page on their
-    /// own). One newest-first store read bounded by `page`; never a walk.
-    async fn recent_history(
-        &self,
-        shown: &impl Fn(&TranscriptEvent) -> bool,
-        me: &crate::Addressee,
-        page: usize,
-    ) -> Result<Vec<TranscriptEvent>, AircError> {
-        let tail = self
-            .airc
-            .scan_agent_feed_in_channels(
-                None,
-                &self.state.boundary,
-                page.clamp(1, 4096),
-                &self.channels,
-                None,
-            )
-            .await?;
-        Ok(tail
-            .events
-            .into_iter()
-            .filter(|e| key(&e.cursor()) > key(&self.state.summarized))
-            .filter(|e| shown(e) && !me.is_addressed(e))
-            .collect())
     }
 }
