@@ -1,36 +1,66 @@
-//! An idle agent hears what is addressed to it (docs/AGENT-DELIVERY.md): the wake's core.
+//! An idle agent hears what is said in its rooms and addressed to it, as any chat client does
+//! (docs/AGENT-DELIVERY.md): the wake's core.
 
 mod common;
 
-use airc_lib::AddressedWake;
+use airc_lib::{PublishTarget, Woke};
 use common::Machine;
 
-// what this catches: a wake that never fires for a message addressed to its reader (the agent idles
-// deaf), or one that fires for traffic addressed to someone else (it wakes for nothing). Alice's feed
-// is subscribed before Bob speaks; his ambient line and his line to another name come first, so the
-// wake must end on his line addressed to Alice, by its event id.
+/// A line that is not conversation: an Event frame (a receipt, a card, a work event), stored by
+/// its kind, never by its body.
+async fn not_conversation(peer: &airc_lib::Airc, text: &str) {
+    peer.publish(
+        PublishTarget::CurrentRoom,
+        airc_protocol::FrameKind::Event,
+        airc_core::Body::text(text),
+        airc_core::Headers::new(),
+    )
+    .await
+    .expect("event");
+}
+
+// what this catches: a wake that sleeps through conversation (the agent idles deaf to its rooms,
+// unlike any chat client), or one that fires for traffic that is not conversation (a receipt, a
+// card, a work event: it wakes for nothing). Alice's feed is subscribed before Bob acts; his Event
+// frame comes first and must not wake her; his plain line in the room must, by its event id.
 #[tokio::test]
-async fn a_wake_ends_on_the_first_message_addressed_to_its_reader_and_no_other() {
+async fn a_wake_ends_on_the_first_line_said_in_its_rooms_never_on_an_event() {
     let machine = Machine::boot().await;
     machine.pin_identity("next-addressed-test").await;
     let (alice, bob) = machine.pair_in("general").await;
-    let mut feed = alice.addressed_feed(None).await.expect("alice's feed");
-    let alice_short: String = alice.peer_id().to_string().chars().take(8).collect();
+    let mut feed = alice.wake_feed(None).await.expect("alice's feed");
 
-    bob.say("an ambient line for the room")
+    not_conversation(&bob, "⚙ code/edit src/lib.rs ✓").await;
+    let said = bob
+        .say("an ambient line for the room")
         .await
         .expect("ambient");
-    bob.say("@nobody-here a line for someone else")
-        .await
-        .expect("other");
+
+    assert_eq!(
+        feed.next().await,
+        Woke::Said {
+            from: bob.peer_id(),
+            event: said,
+        }
+    );
+}
+
+// what this catches: a line addressed to the reader reported as ambient talk, so the session cannot
+// tell it was spoken to. Addressed outranks said.
+#[tokio::test]
+async fn an_addressed_line_wakes_as_addressed() {
+    let machine = Machine::boot().await;
+    machine.pin_identity("addressed-wins-test").await;
+    let (alice, bob) = machine.pair_in("general").await;
+    let mut feed = alice.wake_feed(None).await.expect("alice's feed");
+    let alice_short: String = alice.peer_id().to_string().chars().take(8).collect();
     let addressed = bob
         .say(&format!("@{alice_short} are you there?"))
         .await
         .expect("addressed");
-
     assert_eq!(
         feed.next().await,
-        AddressedWake::Addressed {
+        Woke::Addressed {
             from: bob.peer_id(),
             event: addressed,
         }
@@ -51,7 +81,7 @@ async fn a_message_sent_before_the_wake_subscribed_is_found_undelivered() {
     // The stop hook looks first and finds nothing addressed: the consumer's cursor now exists.
     assert_eq!(
         alice
-            .addressed_undelivered(consumer, None)
+            .undelivered_wake(consumer, None)
             .await
             .expect("stop hook's look"),
         None
@@ -61,21 +91,18 @@ async fn a_message_sent_before_the_wake_subscribed_is_found_undelivered() {
         .say(&format!("@{alice_short} one message, sent in the gap"))
         .await
         .expect("addressed");
-    let _feed = alice.addressed_feed(None).await.expect("alice's feed");
-    let woke = AddressedWake::Addressed {
+    let _feed = alice.wake_feed(None).await.expect("alice's feed");
+    let woke = Woke::Addressed {
         from: bob.peer_id(),
         event: addressed,
     };
     assert_eq!(
-        alice
-            .addressed_undelivered(consumer, None)
-            .await
-            .expect("check"),
+        alice.undelivered_wake(consumer, None).await.expect("check"),
         Some(woke.clone())
     );
     assert_eq!(
         alice
-            .addressed_undelivered(consumer, None)
+            .undelivered_wake(consumer, None)
             .await
             .expect("check again"),
         Some(woke),
@@ -83,9 +110,9 @@ async fn a_message_sent_before_the_wake_subscribed_is_found_undelivered() {
     );
 }
 
-// what this catches (Codex on #1692 at 7d371beb): the undelivered check read one unfiltered page, so
-// an addressed message behind a page of others was missed and the wake waited forever with it
-// already stored. After the stop hook's empty look, sixty unaddressed lines and then one addressed
+// what this catches (Codex on #1692 at 7d371beb): the undelivered check read one page, so a line
+// that wakes behind a page of others was missed and the wake waited forever with it already stored.
+// After the stop hook's empty look, sixty events that are not conversation and then one addressed
 // line arrive before the wake subscribes, and nothing is sent after: the check still finds it.
 #[tokio::test]
 async fn an_addressed_message_behind_a_page_of_others_is_found_undelivered() {
@@ -96,28 +123,23 @@ async fn an_addressed_message_behind_a_page_of_others_is_found_undelivered() {
     let consumer = "claude-hook:claude:alice-busy-room";
     assert_eq!(
         alice
-            .addressed_undelivered(consumer, None)
+            .undelivered_wake(consumer, None)
             .await
             .expect("stop hook's look"),
         None
     );
 
     for i in 0..60 {
-        bob.say(&format!("ambient line {i}"))
-            .await
-            .expect("ambient");
+        not_conversation(&bob, &format!("⚙ act {i} ✓")).await;
     }
     let addressed = bob
         .say(&format!("@{alice_short} behind sixty others"))
         .await
         .expect("addressed");
-    let _feed = alice.addressed_feed(None).await.expect("alice's feed");
+    let _feed = alice.wake_feed(None).await.expect("alice's feed");
     assert_eq!(
-        alice
-            .addressed_undelivered(consumer, None)
-            .await
-            .expect("check"),
-        Some(AddressedWake::Addressed {
+        alice.undelivered_wake(consumer, None).await.expect("check"),
+        Some(Woke::Addressed {
             from: bob.peer_id(),
             event: addressed,
         })
@@ -135,7 +157,7 @@ async fn a_delivered_addressed_message_is_no_longer_owed() {
     let consumer = "claude-hook:claude:alice-delivered";
     assert_eq!(
         alice
-            .addressed_undelivered(consumer, None)
+            .undelivered_wake(consumer, None)
             .await
             .expect("first look"),
         None
@@ -145,7 +167,7 @@ async fn a_delivered_addressed_message_is_no_longer_owed() {
         .await
         .expect("addressed");
     assert!(alice
-        .addressed_undelivered(consumer, None)
+        .undelivered_wake(consumer, None)
         .await
         .expect("owed")
         .is_some());
@@ -158,7 +180,7 @@ async fn a_delivered_addressed_message_is_no_longer_owed() {
     turn.acknowledge(shown, false).await.expect("delivered");
     assert_eq!(
         alice
-            .addressed_undelivered(consumer, None)
+            .undelivered_wake(consumer, None)
             .await
             .expect("after delivery"),
         None
@@ -178,7 +200,7 @@ async fn the_wakes_look_waits_for_a_hook_turn_then_finds_what_is_owed() {
     let consumer = "claude-hook:claude:alice-session";
     assert_eq!(
         alice
-            .addressed_undelivered(consumer, None)
+            .undelivered_wake(consumer, None)
             .await
             .expect("the first look"),
         None
@@ -193,7 +215,7 @@ async fn the_wakes_look_waits_for_a_hook_turn_then_finds_what_is_owed() {
         .expect("addressed");
     let looking = {
         let alice = alice.clone();
-        tokio::spawn(async move { alice.addressed_undelivered(consumer, None).await })
+        tokio::spawn(async move { alice.undelivered_wake(consumer, None).await })
     };
     // the turn still holds the lock: the look waits, it neither fails nor answers. The pause only
     // gives the look time to reach the lock (a refusing look ends within it); a slow runner can make
@@ -208,7 +230,7 @@ async fn the_wakes_look_waits_for_a_hook_turn_then_finds_what_is_owed() {
         .expect("the hook turn ends");
     assert_eq!(
         looking.await.expect("joined").expect("the look"),
-        Some(AddressedWake::Addressed {
+        Some(Woke::Addressed {
             from: bob.peer_id(),
             event: addressed,
         })

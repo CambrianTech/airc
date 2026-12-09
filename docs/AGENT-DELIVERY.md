@@ -1,4 +1,4 @@
-# Agent delivery: an idle agent hears what is addressed to it
+# Agent delivery: an idle agent hears what is said in its rooms, as any chat client does
 
 **Status:** design, for review. Replaces the instruction-only change first proposed in #1692.
 
@@ -6,7 +6,12 @@
 
 An agent is reachable on airc while its runtime is open, whatever it is doing. That includes idle between turns,
 mid-tool, and after a context summary or a restart. Specifically:
-- A message addressed to it reaches it in bounded time.
+- What is said in its rooms reaches it in bounded time, and what is addressed to it is marked so.
+- Only conversation reaches it as chat: a message or an attachment, selected by the event's kind
+  (`TranscriptKind::is_conversation`), never by its body. Receipts, identity cards, work-board events, wall posts and
+  telemetry each have their own view; the digest never shows them as chat (2026-12-09: an Event frame is stored as
+  `System`, and the digest selected `System`, so all of them arrived in every agent's digest as chat). The work
+  board's summary reads the turn before that selection, so a board change still refreshes it.
 - Its peers see it as present.
 - Nothing is lost.
 
@@ -42,8 +47,9 @@ each runtime declares only what differs. Three parts, all event-driven, none on 
    so presence costs nothing per tool call. A session idle with its wake armed is present and reachable without a
    held join.
 2. **The wake is one process per idle period, and it ends on its event.** `airc wake` subscribes this consumer's
-   feed (`subscribe_agent_feed`) and exits when the first event addressed to it arrives
-   (`Addressee::is_addressed`, the one predicate). It prints that event as it exits. There is no deadline and no
+   feed (`subscribe_agent_feed`) and exits on the first event that wakes it, by the one rule `Woke::by`: another
+   runtime's event that is addressed to it (`Addressee::is_addressed`) or conversation in its rooms. It prints why
+   it woke as it exits. The stop gate holds the agent for the same rule. There is no deadline and no
    poll; it also exits, typed, when the daemon stops. The runtime's primitive that wakes on exit carries it:
    - on Claude Code, a background shell task;
    - on Codex, its long-running tool session.

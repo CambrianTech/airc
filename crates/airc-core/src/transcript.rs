@@ -212,6 +212,32 @@ impl TranscriptKind {
     /// What a stored row of this kind is worth once it has landed: the ONE place a kind's
     /// retention is decided, read by the one drain in `airc-store`. Exhaustive, so a new kind
     /// does not compile without declaring it ([`Retention`]).
+    /// Something a participant said in a room, as a chat client shows it and wakes its reader for: a
+    /// message or an attachment. Every kind is named, so a kind added later is decided here, never
+    /// defaulted; substrate lifecycle, protocol, cards and receipts are never conversation.
+    pub const fn is_conversation(self) -> bool {
+        match self {
+            TranscriptKind::Message | TranscriptKind::Attachment => true,
+            TranscriptKind::Command
+            | TranscriptKind::CommandResult
+            | TranscriptKind::Receipt
+            | TranscriptKind::Presence
+            | TranscriptKind::SessionControl
+            | TranscriptKind::System
+            | TranscriptKind::PeerArrived
+            | TranscriptKind::PeerDeparted
+            | TranscriptKind::WireEstablished
+            | TranscriptKind::WireLost
+            | TranscriptKind::RoomJoined
+            | TranscriptKind::RoomParted
+            | TranscriptKind::SubscriptionAdvanced
+            | TranscriptKind::IdentityPublished
+            | TranscriptKind::DoctrinePublished
+            | TranscriptKind::WallPostPublished
+            | TranscriptKind::ChannelPurposePublished => false,
+        }
+    }
+
     pub const fn retention(self) -> Retention {
         match self {
             // Nothing reads it: the cursor it reports is durable in `runtime_cursor`, which

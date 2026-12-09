@@ -15,7 +15,6 @@ pub mod settings;
 mod tests;
 mod wake;
 
-use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
@@ -82,7 +81,16 @@ impl Default for DeliverySelection {
     fn default() -> Self {
         Self {
             filter: EventFilter {
-                kinds: BTreeSet::from([TranscriptKind::Message, TranscriptKind::System]),
+                // Conversation only, as any chat client's timeline and unread count: selected by
+                // the event's kind ([`TranscriptKind::is_conversation`]), never its body. `System` is
+                // where airc stores every published Event (receipts, telemetry, cards), so it was
+                // delivered as chat: a node's [health] line and residents' act receipts in every
+                // agent's digest (the M5, 2026-12-09 20:41Z).
+                kinds: TranscriptKind::ALL_VARIANTS
+                    .iter()
+                    .copied()
+                    .filter(|kind| kind.is_conversation())
+                    .collect(),
                 ..EventFilter::default()
             },
             include_self: false,
@@ -230,23 +238,57 @@ pub async fn run_poll(
     Ok(())
 }
 
+/// One hook turn: the delivery narrowed to the digest's selection, and whether the work board moved
+/// in what it read. The board is its own view (like a roster), never chat: it is read from the turn
+/// before the selection keeps conversation only, so its events never reach the digest yet still
+/// refresh the board's summary.
+pub(super) struct Prepared {
+    turn: AgentDeliveryTurn,
+    board_moved: bool,
+}
+
+impl Prepared {
+    /// Settle the turn: the delivery's own acknowledgment, which consumes it.
+    pub(super) async fn acknowledge(
+        self,
+        live_end: usize,
+        settle_history: bool,
+    ) -> Result<(), airc_lib::AircError> {
+        self.turn.acknowledge(live_end, settle_history).await
+    }
+}
+
+impl std::ops::Deref for Prepared {
+    type Target = AgentDeliveryTurn;
+    fn deref(&self) -> &AgentDeliveryTurn {
+        &self.turn
+    }
+}
+
+impl std::ops::DerefMut for Prepared {
+    fn deref_mut(&mut self) -> &mut AgentDeliveryTurn {
+        &mut self.turn
+    }
+}
+
 async fn prepare(
     airc: &Airc,
     consumer: &str,
     options: &HookOptions,
-) -> Result<AgentDeliveryTurn, Box<dyn std::error::Error>> {
+) -> Result<Prepared, Box<dyn std::error::Error>> {
     let mut turn = airc
         .prepare_agent_delivery(consumer, options.count.max(1), options.max_items.max(1))
         .await?;
+    let board_moved = turn.live_events().iter().any(is_work_queue_event);
     turn.retain(&options.selection.filter);
-    Ok(turn)
+    Ok(Prepared { turn, board_moved })
 }
 
 /// The context one turn shows, and the live prefix it covers.
 async fn compose(
     runtime: &HookRuntime,
     airc: &Airc,
-    turn: &mut AgentDeliveryTurn,
+    turn: &mut Prepared,
     runtime_client: Option<&str>,
     options: &HookOptions,
     resume: Option<String>,
@@ -274,7 +316,7 @@ async fn compose(
         .await?;
     let work = match resume {
         Some(text) => Some(text),
-        None => work_context(airc, &turn.live_events()[..live_end]).await?,
+        None => work_context(airc, turn.board_moved).await?,
     };
     let context = delivery_context(
         turn,
@@ -340,9 +382,9 @@ fn delivery_context(
 
 async fn work_context(
     airc: &Airc,
-    events: &[TranscriptEvent],
+    board_moved: bool,
 ) -> Result<Option<String>, Box<dyn std::error::Error>> {
-    if events.iter().any(is_work_queue_event) {
+    if board_moved {
         render_claimable_work(airc).await
     } else {
         Ok(None)
