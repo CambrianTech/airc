@@ -314,6 +314,22 @@ fi
 kill "$MONITOR_PID" 2>/dev/null || true
 MONITOR_PID=""
 
+# A hook consumer is shown what arrives after it attaches; history from before is counted,
+# never replayed (card b8132290). So it attaches first, then the message is sent.
+(
+  cd "$OPENCLAW_REPO" || exit 1
+  HOME="$MACHINE_HOME" AIRC_HOME="$OPENCLAW_SCOPE" AIRC_NO_ATTACH=1 \
+    "$AIRC_BIN" --home "$OPENCLAW_SCOPE" join general >/dev/null
+  printf '{"hook_event_name":"UserPromptSubmit"}' | \
+    HOME="$MACHINE_HOME" AIRC_HOME="$OPENCLAW_SCOPE" AIRC_CLIENT_ID="openclaw-proof-hook" \
+    "$AIRC_BIN" --home "$OPENCLAW_SCOPE" codex-hook user-prompt-submit \
+      --count 64 \
+      --raw
+) >"$ROOT/codex-hook-attach.out" 2>"$ROOT/codex-hook-attach.err" || {
+  cat "$ROOT/codex-hook-attach.err" >&2 || true
+  fail "public airc codex-hook user-prompt-submit failed to attach"
+}
+
 HOOK_MESSAGE="codex hook public proof $(date +%s)"
 send_general_from_continuum "$HOOK_MESSAGE" "$ROOT/hook-msg.out" "$ROOT/hook-msg.err"
 
@@ -354,6 +370,18 @@ if ! grep -q "$HOOK_MESSAGE" "$ROOT/codex-hook.out"; then
   cat "$ROOT/codex-hook.err" >&2 || true
   fail "public airc codex-hook did not include inbound Rust event context"
 fi
+
+# The poll consumer attaches first too (card b8132290: history before attach is counted only).
+(
+  cd "$OPENCLAW_REPO" || exit 1
+  HOME="$MACHINE_HOME" AIRC_HOME="$OPENCLAW_SCOPE" AIRC_CLIENT_ID="openclaw-proof-poll" \
+    "$AIRC_BIN" --home "$OPENCLAW_SCOPE" codex-hook poll \
+      --count 64 \
+      --raw
+) >"$ROOT/codex-poll-attach.out" 2>"$ROOT/codex-poll-attach.err" || {
+  cat "$ROOT/codex-poll-attach.err" >&2 || true
+  fail "public airc codex-hook poll failed to attach"
+}
 
 POLL_MESSAGE="codex poll public proof $(date +%s)"
 send_general_from_continuum "$POLL_MESSAGE" "$ROOT/poll-msg.out" "$ROOT/poll-msg.err"
