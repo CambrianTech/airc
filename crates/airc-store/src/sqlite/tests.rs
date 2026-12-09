@@ -657,7 +657,10 @@ async fn legacy_auto_vacuum_file_is_compacted_once_on_open() {
 
     // Open via open_path (which is what Airc::attach_as uses)
     let store = SqliteEventStore::open_path(&path).await.unwrap();
-    assert!(store.is_incremental().await.unwrap(), "legacy file must be compacted to incremental on open");
+    assert!(
+        store.is_incremental().await.unwrap(),
+        "legacy file must be compacted to incremental on open"
+    );
 }
 
 // what this catches: an already-incremental store opens without triggering compaction,
@@ -669,7 +672,10 @@ async fn incremental_file_skips_compaction_on_open() {
 
     // First open via open_path — this compacts legacy files automatically
     let store1 = SqliteEventStore::open_path(&path).await.unwrap();
-    assert!(store1.is_incremental().await.unwrap(), "open_path makes the file incremental");
+    assert!(
+        store1.is_incremental().await.unwrap(),
+        "open_path makes the file incremental"
+    );
     drop(store1);
 
     // Re-open: should pass through immediately without compaction
