@@ -511,10 +511,10 @@ async fn compact_converts_a_legacy_file_once() {
         .await
         .expect("test: sink");
     assert!(
-        !step("mode", store.is_incremental())
+        step("mode after open", store.is_incremental())
             .await
             .expect("test: mode"),
-        "legacy"
+        "open_path compacts legacy files to incremental"
     );
     step(
         "heartbeats",
@@ -532,8 +532,8 @@ async fn compact_converts_a_legacy_file_once() {
         .await
         .expect("test: compact");
     assert_eq!(
-        compacted.free_bytes, 0,
-        "the rebuild returned every free page"
+        compacted.free_bytes, drained.after.free_bytes,
+        "compact on an incremental file is a no-op — freelist from drain stays"
     );
     assert!(
         step("mode after", store.is_incremental())
