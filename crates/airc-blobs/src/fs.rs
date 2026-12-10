@@ -47,11 +47,20 @@ impl FsStore {
     }
 
     /// Compute the on-disk path for a hash. Pure — no I/O.
-    fn path_for(&self, hash: &ContentHash) -> PathBuf {
+    pub(crate) fn path_for(&self, hash: &ContentHash) -> PathBuf {
         let hex = hash.to_hex();
         // hex is always 64 chars (sha256); slicing is safe
         let (fanout, rest) = hex.split_at(2);
         self.root.join(fanout).join(format!("{rest}.blob"))
+    }
+
+    /// Where a file being stored by path is written before its hash, and so its place, is known.
+    pub(crate) fn incoming_path(&self) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos());
+        self.root
+            .join(format!("incoming.{}.{nanos}.tmp", std::process::id()))
     }
 
     /// Read a candidate with a caller-selected memory ceiling, verifying both
@@ -69,7 +78,7 @@ impl FsStore {
 
     // One bounded read/hash path. A returned candidate writes into its output
     // Vec; dedup verification uses io::sink, never a second blob-sized buffer.
-    fn read_verified_into(
+    pub(crate) fn read_verified_into(
         &self,
         reference: &MediaRef,
         limit_bytes: u64,
