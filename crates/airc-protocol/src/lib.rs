@@ -37,6 +37,7 @@ pub mod session;
 pub mod session_manager;
 pub mod signature;
 pub mod stream_channel;
+pub mod stream_lane;
 pub mod subscription;
 pub mod transcript_conv;
 pub mod trust_rotation;

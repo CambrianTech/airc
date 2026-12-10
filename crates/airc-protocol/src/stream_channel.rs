@@ -49,8 +49,11 @@ pub struct BlockHeader {
     pub class: LaneClass,
     /// The lane's last block.
     pub end: bool,
+    /// The receiver's word back to the lane's sender ([`crate::stream_lane::Credit`]), on the
+    /// channel's other direction and numbered by the receiver.
+    pub credit: bool,
     pub lane: u32,
-    /// This block's number in its lane, from 0, never repeated.
+    /// This block's number in its lane and direction, from 0, never repeated.
     pub sequence: u64,
     pub position: u64,
     /// Bytes of block that follow the header (the tag follows those).
@@ -96,6 +99,7 @@ impl std::error::Error for ChannelError {}
 
 const FLAG_LATEST: u8 = 1;
 const FLAG_END: u8 = 2;
+const FLAG_CREDIT: u8 = 4;
 
 impl BlockHeader {
     pub fn encode(&self) -> [u8; HEADER_BYTES] {
@@ -104,7 +108,8 @@ impl BlockHeader {
         out[1] = match self.class {
             LaneClass::Ordered => 0,
             LaneClass::Latest => FLAG_LATEST,
-        } | if self.end { FLAG_END } else { 0 };
+        } | if self.end { FLAG_END } else { 0 }
+            | if self.credit { FLAG_CREDIT } else { 0 };
         out[2..6].copy_from_slice(&self.lane.to_le_bytes());
         out[6..14].copy_from_slice(&self.sequence.to_le_bytes());
         out[14..22].copy_from_slice(&self.position.to_le_bytes());
@@ -117,7 +122,7 @@ impl BlockHeader {
         if format != FORMAT {
             return Err(ChannelError::OtherFormat { format });
         }
-        if flags & !(FLAG_LATEST | FLAG_END) != 0 {
+        if flags & !(FLAG_LATEST | FLAG_END | FLAG_CREDIT) != 0 {
             return Err(ChannelError::UnknownFlags { flags });
         }
         let length = u32::from_le_bytes([l0, l1, l2, l3]);
@@ -134,6 +139,7 @@ impl BlockHeader {
                 LaneClass::Latest
             },
             end: flags & FLAG_END != 0,
+            credit: flags & FLAG_CREDIT != 0,
             lane: u32::from_le_bytes([a0, a1, a2, a3]),
             sequence: u64::from_le_bytes([s0, s1, s2, s3, s4, s5, s6, s7]),
             position: u64::from_le_bytes([p0, p1, p2, p3, p4, p5, p6, p7]),
@@ -160,6 +166,7 @@ impl BlockHeader {
 pub struct Block {
     pub class: LaneClass,
     pub end: bool,
+    pub credit: bool,
     pub lane: u32,
     pub sequence: u64,
     pub position: u64,
@@ -206,6 +213,7 @@ impl ChannelKeys {
         let header = BlockHeader {
             class: block.class,
             end: block.end,
+            credit: block.credit,
             lane: block.lane,
             sequence: block.sequence,
             position: block.position,
@@ -265,6 +273,7 @@ mod tests {
         Block {
             class: LaneClass::Ordered,
             end: false,
+            credit: false,
             lane,
             sequence,
             position: sequence * 4,
@@ -281,6 +290,7 @@ mod tests {
         let said = Block {
             class: LaneClass::Latest,
             end: true,
+            credit: false,
             lane: 3,
             sequence: 9,
             position: 1_700_000,
@@ -375,6 +385,7 @@ mod tests {
         let mut header = BlockHeader {
             class: LaneClass::Ordered,
             end: false,
+            credit: false,
             lane: 0,
             sequence: 0,
             position: 0,
