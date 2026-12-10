@@ -68,6 +68,7 @@ fn an_offered_file_is_fetched_by_peer_id_and_resumes_where_it_broke() {
             part.append(0, &bytes[..broke_at]).expect("the part before the break");
         }
 
+        let mut served = bob.blob_served();
         let mut seen: Vec<Fetched> = Vec::new();
         let started = Instant::now();
         let fetched = alice
@@ -90,6 +91,18 @@ fn an_offered_file_is_fetched_by_peer_id_and_resumes_where_it_broke() {
             seen.len() - 1,
             moved as f64 / 1_048_576.0 / seconds
         );
+
+        // the holder's side of it, which is what ends `airc file send`: every block it served
+        // her, in order, then her word that she holds the whole file
+        let mut said = Vec::new();
+        while let Ok(event) = served.try_recv() {
+            assert_eq!((event.to, &event.hash), (alice.peer_id(), &reference.hash));
+            said.push((event.through, event.received));
+        }
+        assert_eq!(said.last(), Some(&(bytes.len() as u64, true)));
+        let blocks: Vec<u64> = said.iter().filter(|(_, got)| !got).map(|(at, _)| *at).collect();
+        assert_eq!(blocks.len(), seen.len() - 1);
+        assert!(blocks.windows(2).all(|pair| pair[0] < pair[1]));
 
         let out = alice_home.path().join("out.gguf");
         BlobShare::open(alice.home())

@@ -577,6 +577,8 @@ pub enum Command {
 
     /// Machine leases: one exclusive resource on this machine, held by one live process.
     Lease(crate::machine_lease_cli::LeaseArgs),
+    /// A file to a peer by peer id: offered to one peer, fetched in sealed blocks, resumable
+    File(crate::file_commands::FileArgs),
 
     /// TCP pairing handshake during Rust cutover.
     Handshake(HandshakeArgs),

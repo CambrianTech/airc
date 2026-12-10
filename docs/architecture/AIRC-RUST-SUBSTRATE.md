@@ -351,6 +351,19 @@ What airc-blobs handles natively (consumers do not):
 - GC after retention window (or pin to keep)
 - Resume-on-reconnect for interrupted transfers
 
+**Built (card 92e6ba37, 2026-12-10): a file between two peers by peer id.**
+`airc file send --to <peer> <path>` offers a file to one peer (it enters the store by path,
+`FsStore::put_file`, and a marker names who may fetch it) and serves it until that peer says it
+holds every byte; `airc file fetch --from <peer> <sha256> [--out <path>]` pulls it one block at a
+time over the addressed session (`airc_lib::blob_transfer`: sealed to the peer, on whatever route
+is live), into a `.part` whose length is the receiver's position, so a fetch run again after a
+break continues from the byte it held. The hash is not a capability: a holder answers only the
+peer the blob was offered to, and refuses everyone else with a typed `NotOffered`. Blocks are
+1 MiB because a byte costs 12.6 on the wire today (CBOR integer arrays twice, then a JSON frame);
+bytes carried as bytes is its own wire format change (card 6daa53cb). Not built yet:
+encryption at rest, a room-wide offer, and a fetch that waits on the route's own ready event
+instead of ending with a typed `Route` error to be run again.
+
 **Hard rule**: a consumer trying to put a blob > N bytes (configurable,
 default 64KB) into `body_blob` gets an error. The blob goes via
 `airc-blobs` instead, and the message carries a `MediaRef` pointing

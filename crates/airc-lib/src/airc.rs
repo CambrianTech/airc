@@ -423,6 +423,8 @@ pub(crate) struct AircInner {
     /// Sessions and inbox for addressed traffic (`crate::addressed`), shared
     /// by every handle on this identity.
     pub(crate) addressed: Arc<crate::addressed::AddressedState>,
+    /// What this identity serves of its blob share (`crate::blob_transfer`), shared like `addressed`.
+    pub(crate) blob_served: tokio::sync::broadcast::Sender<crate::blob_transfer::BlobServed>,
     /// #1306: the daemon's per-peer delivery ledger, set once at daemon
     /// boot ([`Airc::set_delivery_ledger`]) from the routed forwarder's
     /// accounting. Route refresh consults it to distrust "connected"
@@ -771,6 +773,7 @@ impl Airc {
                 )),
                 inbound_sink: std::sync::RwLock::new(None),
                 addressed,
+                blob_served: tokio::sync::broadcast::channel(LIVE_BROADCAST_CAPACITY).0,
                 delivery_ledger: Arc::new(std::sync::OnceLock::new()),
             }),
         })
@@ -1712,6 +1715,7 @@ impl Airc {
             diag_sink: std::sync::RwLock::new(self.diag_sink()),
             inbound_sink: std::sync::RwLock::new(self.inbound_frame_sink()),
             addressed: self.inner.addressed.clone(),
+            blob_served: self.inner.blob_served.clone(),
             // #1306: share the ledger slot so any daemon-derived handle's
             // route refresh sees the forwarder's delivery accounting.
             delivery_ledger: self.inner.delivery_ledger.clone(),

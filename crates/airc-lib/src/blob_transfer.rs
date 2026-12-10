@@ -36,6 +36,7 @@ pub const HEADER_AIRC_BLOB: &str = "airc.blob";
 pub const BLOB_ASK: &str = "ask";
 const BLOB_DESCRIBED: &str = "described";
 const BLOB_BLOCK: &str = "block";
+const BLOB_THANKED: &str = "thanked";
 const BLOB_REFUSED: &str = "refused";
 
 /// The most bytes one block carries: the largest power of two whose frame fits the transport.
@@ -58,6 +59,21 @@ pub enum BlobAsk {
         offset: u64,
         limit: u32,
     },
+    /// I hold every byte of it, verified against its hash.
+    Received { hash: ContentHash },
+}
+
+/// What a holder just did for a peer, said to whoever on this identity is listening
+/// ([`Airc::blob_served`]): the sender of a file ends on `received`, never on a timer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobServed {
+    pub to: PeerId,
+    pub hash: ContentHash,
+    /// Bytes of the blob sent to `to` so far in this exchange.
+    pub through: u64,
+    pub size_bytes: u64,
+    /// `to` said it holds the whole blob.
+    pub received: bool,
 }
 
 /// Why a holder did not answer with bytes.
@@ -169,20 +185,34 @@ impl BlobShare {
                     .ok_or(BlobRefusal::NotOffered)?;
                 let limit = limit.min(BLOCK_BYTES) as usize;
                 match self.store.read_block(&offered, offset, limit) {
-                    Ok(block) => Ok(Answer::Block(block)),
+                    Ok(block) => Ok(Answer::Block {
+                        through: offset + block.len() as u64,
+                        offered,
+                        block,
+                    }),
                     Err(BlobError::OutOfOrder {
                         expected_offset, ..
                     }) => Err(BlobRefusal::PastEnd { expected_offset }),
                     Err(error) => Err(unreadable(error)),
                 }
             }
+            BlobAsk::Received { hash } => self
+                .offered(&hash, from)
+                .map_err(unreadable)?
+                .map(Answer::Thanked)
+                .ok_or(BlobRefusal::NotOffered),
         }
     }
 }
 
 enum Answer {
     Described(MediaRef),
-    Block(Vec<u8>),
+    Block {
+        offered: MediaRef,
+        through: u64,
+        block: Vec<u8>,
+    },
+    Thanked(MediaRef),
 }
 
 fn blob_headers(kind: &str) -> Headers {
@@ -223,12 +253,40 @@ impl Airc {
             .await
             .map_err(|error| AircError::Transport(format!("blob answer task: {error}")))?,
         };
-        let (kind, body) = match answer {
-            Ok(Answer::Described(reference)) => (BLOB_DESCRIBED, json(&reference)?),
-            Ok(Answer::Block(block)) => (BLOB_BLOCK, Body::Binary(block)),
-            Err(refusal) => (BLOB_REFUSED, json(&refusal)?),
+        let (kind, body, served) = match answer {
+            Ok(Answer::Described(reference)) => (BLOB_DESCRIBED, json(&reference)?, None),
+            Ok(Answer::Block {
+                offered,
+                through,
+                block,
+            }) => (
+                BLOB_BLOCK,
+                Body::Binary(block),
+                Some((offered, through, false)),
+            ),
+            Ok(Answer::Thanked(offered)) => {
+                let size = offered.size_bytes;
+                (BLOB_THANKED, json(&offered)?, Some((offered, size, true)))
+            }
+            Err(refusal) => (BLOB_REFUSED, json(&refusal)?, None),
         };
-        self.reply(request, blob_headers(kind), body).await
+        self.reply(request, blob_headers(kind), body).await?;
+        if let Some((offered, through, received)) = served {
+            // nobody listening is not an error: a daemon serves with no sender waiting
+            let _ = self.inner.blob_served.send(BlobServed {
+                to: from,
+                hash: offered.hash,
+                through,
+                size_bytes: offered.size_bytes,
+                received,
+            });
+        }
+        Ok(())
+    }
+
+    /// Every block this identity serves and every peer's word that it holds a blob, from now.
+    pub fn blob_served(&self) -> tokio::sync::broadcast::Receiver<BlobServed> {
+        self.inner.blob_served.subscribe()
     }
 
     /// One ask and its answer; `held` is only what a route failure reports.
@@ -290,8 +348,13 @@ impl Airc {
         let home = self.home().to_path_buf();
         let wanted = reference.clone();
         let arrival = blocking(move || BlobShare::open(&home)?.store.receive(wanted)).await?;
+        let received = BlobAsk::Received { hash: hash.clone() };
         let mut receiving = match arrival {
-            Arrival::Held => return Ok(reference),
+            Arrival::Held => {
+                self.ask_blob(holder, &received, each, reference.size_bytes)
+                    .await?;
+                return Ok(reference);
+            }
             Arrival::Receiving(receiving) => receiving,
         };
         progress(Fetched {
@@ -328,7 +391,10 @@ impl Airc {
                 size_bytes: reference.size_bytes,
             });
         }
-        Ok(blocking(move || receiving.finish()).await?)
+        let reference = blocking(move || receiving.finish()).await?;
+        self.ask_blob(holder, &received, each, reference.size_bytes)
+            .await?;
+        Ok(reference)
     }
 }
 
