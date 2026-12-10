@@ -121,3 +121,64 @@ This stays in the airc transport/wire lane; coordinate before landing.
   end-to-end authenticity guarantee.
 - Do not micro-optimize per-frame Ed25519 as the primary fix; the architectural
   split is the fix.
+
+## The stream channel: one carrier for files, audio, video and inference
+
+**Status:** design, 2026-12-10 (card 6daa53cb). Joel: "use the same thing we're gonna stream video
+with, ring buffers ... even parallel ideally"; "We need it for audio, video and inference."
+
+**What it replaces.** Bulk bytes ride the control plane today. Measured on PR #1727 (a file fetched
+as one addressed command per block): a 1,048,576 B block is 13,185,348 B on the wire (CBOR integer
+array for the payload, again for its ciphertext, then the adapters' `serde_json::to_vec(&frame)`),
+with a per-frame Ed25519 signature, and moves at 0.4 MiB/s on loopback in a debug build. LAN TCP, UDP
+and the WebRTC data channel adapters all frame as JSON, so no route is exempt.
+
+**The object.** A `Channel` is opened between two peers and holds `Lane`s. A lane is one stream of
+blocks with a declared class; a consumer writes blocks into a lane and reads blocks out of one, and
+never sees a route, a socket or a retry.
+
+| Lane class | Guarantee | Consumers |
+|---|---|---|
+| `Ordered` | every byte, in order, resumable from a byte offset | a file, a gene, a model, a mind's KV, an inference token stream |
+| `Latest` | newest wins; a block past its deadline is dropped, never queued | audio and video samples, pose, live telemetry |
+
+**The frame.** Binary, fixed header, no serde: `lane: u32, sequence: u64, offset: u64, flags: u8,
+length: u32`, then the AEAD ciphertext of the block. The header is the AEAD's associated data.
+No JSON, no CBOR, no per-frame signature: the proof a frame is the peer's is the session key.
+
+**The key.** The addressed session a peer pair already holds (`SessionManager`, one
+Ed25519-authenticated X25519 handshake, built and proven over LAN) is the handle that was signed
+once. A channel derives its own directional keys from it with HKDF over the channel id, so opening a
+channel costs no new handshake and a control-plane frame can never be replayed as a stream frame.
+
+**The ring.** Each lane's sender owns a fixed ring of preallocated blocks. A producer writes into
+the ring and goes on; nothing awaits a reply per block. `Ordered` lanes advance on the receiver's
+credit (a cumulative offset and a window, said as state, latest wins), and a full ring is the
+producer's backpressure. `Latest` lanes overwrite their oldest block. The receiver's ring feeds its
+consumer the same way; a file consumer writes at the block's offset and keeps a contiguous watermark,
+which is the resume point `airc_blobs::transfer` already stores as the part's length.
+
+**Carriers, in parallel.** A channel rides one or more carriers at once: LAN TCP connections of its
+own (never the control connection, so a file cannot starve a message), UDP, a WebRTC data channel
+(unordered and unreliable for `Latest`), and the relay as the bounded last resort. `Ordered` blocks
+carry their offset, so they stripe across carriers and land in any order; a carrier that dies only
+shrinks the stripe. How many carriers and how large a block follow each carrier's measured rate,
+never a constant.
+
+**What a consumer is.** A file is `Ordered` blocks of a content hash, offered to one peer (the
+store half, the offer marker and the `airc file` verbs of #1727 stay; its per-block ask/answer is
+deleted). A live call is one `Latest` lane per track. Inference between nodes is an `Ordered` lane
+of tokens out and, for a mind moving between nodes, her KV blocks.
+
+**Validator first.** A loopback bench that runs in seconds on any machine: bytes per second and CPU
+per byte for an `Ordered` lane against a raw TCP copy of the same bytes (the bound) and against
+today's 0.4 MiB/s; p50/p99 block latency and drop count for a `Latest` lane at 48 kHz audio and
+30 fps video block rates. Each slice below lands with its number.
+
+| Slice | Lands | Done when |
+|---|---|---|
+| C1 | the binary frame, channel keys from the addressed session, one `Ordered` lane on one LAN TCP carrier, the file consumer on it | the #1727 two-peer test passes on the channel; loopback within 2x of a raw TCP copy |
+| C2 | the ring and the credit window | a slow consumer holds the producer at the ring's size, measured; no per-block await |
+| C3 | several carriers, striped | throughput rises with carriers on a link that has room; a killed carrier loses no byte |
+| C4 | `Latest` lanes on UDP and the data channel | audio and video block rates within the AR latency contract's LAN budget |
+| C5 | the relay carrier | a transfer survives a route change mid-file with no caller involved |
