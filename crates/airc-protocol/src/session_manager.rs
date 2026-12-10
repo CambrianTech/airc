@@ -300,6 +300,7 @@ impl SessionManager {
         &self,
         peer: PeerId,
         channel: uuid::Uuid,
+        cipher: crate::stream_channel::ChannelCipher,
     ) -> Result<crate::stream_channel::ChannelKeys, SessionManagerError> {
         let state = self
             .peers
@@ -310,7 +311,7 @@ impl SessionManager {
             .as_ref()
             .ok_or(SessionManagerError::NoSession)?;
         Ok(crate::stream_channel::ChannelKeys::derive(
-            session, channel,
+            session, channel, cipher,
         )?)
     }
 

@@ -82,6 +82,10 @@ impl OrderedSender {
         }
     }
 
+    pub fn lane(&self) -> u32 {
+        self.lane
+    }
+
     /// Room the producer may write now.
     pub fn room(&self) -> usize {
         self.ring.len() - (self.written - self.confirmed) as usize
@@ -291,6 +295,10 @@ impl OrderedReceiver {
         Ok(credit)
     }
 
+    pub fn lane(&self) -> u32 {
+        self.lane
+    }
+
     pub fn watermark(&self) -> u64 {
         self.watermark
     }
@@ -305,7 +313,7 @@ impl OrderedReceiver {
 mod tests {
     use super::*;
     use crate::session::{SessionRole, StreamSession};
-    use crate::stream_channel::HEADER_BYTES;
+    use crate::stream_channel::{ChannelCipher, HEADER_BYTES};
     use uuid::Uuid;
 
     fn keys(channel: u128) -> (ChannelKeys, ChannelKeys) {
@@ -313,8 +321,8 @@ mod tests {
         let a = StreamSession::derive(&shared, transcript, SessionRole::Initiator).unwrap();
         let b = StreamSession::derive(&shared, transcript, SessionRole::Responder).unwrap();
         (
-            ChannelKeys::derive(&a, Uuid::from_u128(channel)).unwrap(),
-            ChannelKeys::derive(&b, Uuid::from_u128(channel)).unwrap(),
+            ChannelKeys::derive(&a, Uuid::from_u128(channel), ChannelCipher::Aes256Gcm).unwrap(),
+            ChannelKeys::derive(&b, Uuid::from_u128(channel), ChannelCipher::Aes256Gcm).unwrap(),
         )
     }
 

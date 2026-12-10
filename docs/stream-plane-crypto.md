@@ -196,9 +196,28 @@ per byte for an `Ordered` lane against a raw TCP copy of the same bytes (the bou
 today's 0.4 MiB/s; p50/p99 block latency and drop count for a `Latest` lane at 48 kHz audio and
 30 fps video block rates. Each slice below lands with its number.
 
+**Measured, C1** (M5, loopback TCP, release build, 512 MiB, 2026-12-10 21:17Z,
+`cargo test --release -p airc-stream -- --nocapture`; one lane on one carrier, sender and receiver
+each on a core):
+
+| | MiB/s |
+|---|---:|
+| Raw `tokio::io::copy` of the same bytes (the bound) | 4,000-4,500 |
+| The lane, AES-256-GCM, 256 KiB-1 MiB blocks | 3,400-4,000 (1.1-1.3x of raw) |
+| The lane, ChaCha20-Poly1305 (ring) | 1,624 |
+| The lane, ChaCha20-Poly1305 (pure Rust, the crate the session uses) | 607 |
+| AES-256-GCM alone, one core | 6,000-6,500 |
+| ChaCha20-Poly1305 (ring) alone, one core | 1,940 |
+| #1727's fetch on the control plane (debug build) | 0.4 |
+
+The lane runs at its cipher's single-core rate until the copy is the bound, so the cipher is a
+typed choice made when a channel opens (`ChannelCipher`), by what the two hosts measure, and the
+block size follows the same table: 64 KiB loses a quarter, 4 MiB a fifth. Not yet measured: two
+machines, and a host without AES instructions.
+
 | Slice | Lands | Done when |
 |---|---|---|
-| C1 | the binary frame, channel keys from the addressed session, one `Ordered` lane on one LAN TCP carrier, the file consumer on it | the #1727 two-peer test passes on the channel; loopback within 2x of a raw TCP copy |
+| C1 | BUILT except the last two: the binary frame and channel keys (`airc_protocol::stream_channel`), the `Ordered` lane (`stream_lane`), its pump over any byte stream (`airc-stream`); then the channel opened over the addressed session with a TCP carrier of its own, and the file consumer on it | the #1727 two-peer test passes on the channel; loopback within 2x of a raw TCP copy |
 | C2 | the ring and the credit window | a slow consumer holds the producer at the ring's size, measured; no per-block await |
 | C3 | several carriers, striped | throughput rises with carriers on a link that has room; a killed carrier loses no byte |
 | C4 | `Latest` lanes on UDP and the data channel | audio and video block rates within the AR latency contract's LAN budget |

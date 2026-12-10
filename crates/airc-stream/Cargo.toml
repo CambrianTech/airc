@@ -1,0 +1,19 @@
+[package]
+name = "airc-stream"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Carriers for airc's stream channel: a lane's blocks over a byte stream between two peers."
+
+[lints]
+workspace = true
+
+[dependencies]
+airc-protocol = { path = "../airc-protocol" }
+thiserror = "1"
+tokio = { version = "1", features = ["io-util", "sync", "macros"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["io-util", "sync", "macros", "net", "rt-multi-thread", "time"] }
+uuid = "1"

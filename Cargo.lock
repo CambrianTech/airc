@@ -424,6 +424,7 @@ dependencies = [
  "ed25519-dalek",
  "hkdf",
  "rand 0.8.6",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
@@ -469,6 +470,16 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "airc-stream"
+version = "0.1.0"
+dependencies = [
+ "airc-protocol",
+ "thiserror 1.0.69",
+ "tokio",
  "uuid",
 ]
 

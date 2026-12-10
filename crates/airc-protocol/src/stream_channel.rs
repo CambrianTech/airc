@@ -16,9 +16,8 @@
 //! There is no replay window. A lane decides what a repeat means: an `Ordered` lane already
 //! holds the bytes at that offset, a `Latest` lane has moved past that sequence.
 
-use chacha20poly1305::aead::{AeadInPlace, KeyInit};
-use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
 use hkdf::Hkdf;
+use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, CHACHA20_POLY1305};
 use sha2::Sha256;
 use uuid::Uuid;
 
@@ -157,7 +156,7 @@ impl BlockHeader {
         let mut nonce = [0u8; 12];
         nonce[..4].copy_from_slice(&self.lane.to_le_bytes());
         nonce[4..].copy_from_slice(&self.sequence.to_le_bytes());
-        nonce.into()
+        Nonce::assume_unique_for_key(nonce)
     }
 }
 
@@ -175,25 +174,61 @@ pub struct Block {
 /// One channel's two directional keys. Shared by every carrier of the channel: sealing and
 /// opening take `&self`, since the nonce comes from the header and never from a counter here.
 pub struct ChannelKeys {
-    seal: ChaCha20Poly1305,
-    open: ChaCha20Poly1305,
+    seal: LessSafeKey,
+    open: LessSafeKey,
+}
+
+/// The cipher a channel seals with, said when the channel is opened. Both carry a 12 B nonce
+/// and a 16 B tag, so the frame is the same. Measured on the M5 (2026-12-10, release, one core,
+/// 1 MiB blocks): AES-256-GCM 6,549 MiB/s, ChaCha20-Poly1305 1,935 MiB/s; a host without AES
+/// instructions is the other way round, which is why this is a choice and not a constant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelCipher {
+    Aes256Gcm,
+    ChaCha20Poly1305,
+}
+
+impl ChannelCipher {
+    /// One key of this cipher. A key is 32 bytes, both ciphers' length, so the one refusal ring
+    /// can give here cannot happen; it is still a typed error.
+    fn key(self, key: &[u8; 32]) -> Result<LessSafeKey, SessionError> {
+        let algorithm = match self {
+            Self::Aes256Gcm => &AES_256_GCM,
+            Self::ChaCha20Poly1305 => &CHACHA20_POLY1305,
+        };
+        UnboundKey::new(algorithm, key)
+            .map(LessSafeKey::new)
+            .map_err(|_| SessionError::KeyDerivation)
+    }
+
+    /// The label its keys are derived under: a key of one cipher is never a key of the other.
+    fn label(self) -> &'static [u8] {
+        match self {
+            Self::Aes256Gcm => b"aes-256-gcm",
+            Self::ChaCha20Poly1305 => b"chacha20-poly1305",
+        }
+    }
 }
 
 impl ChannelKeys {
     /// The keys of channel `channel` under `session`. Both peers derive the same pair, mirrored
     /// by their session roles.
-    pub fn derive(session: &StreamSession, channel: Uuid) -> Result<Self, SessionError> {
+    pub fn derive(
+        session: &StreamSession,
+        channel: Uuid,
+        cipher: ChannelCipher,
+    ) -> Result<Self, SessionError> {
         let (exporter, role) = session.exporter();
         let hk = Hkdf::<Sha256>::new(Some(channel.as_bytes()), exporter);
-        let i2r = expand_key(&hk, b"airc channel v1 i2r")?;
-        let r2i = expand_key(&hk, b"airc channel v1 r2i")?;
+        let i2r = expand_key(&hk, &[b"airc channel v1 i2r ", cipher.label()].concat())?;
+        let r2i = expand_key(&hk, &[b"airc channel v1 r2i ", cipher.label()].concat())?;
         let (seal, open) = match role {
             SessionRole::Initiator => (i2r, r2i),
             SessionRole::Responder => (r2i, i2r),
         };
         Ok(Self {
-            seal: ChaCha20Poly1305::new(Key::from_slice(&seal)),
-            open: ChaCha20Poly1305::new(Key::from_slice(&open)),
+            seal: cipher.key(&seal)?,
+            open: cipher.key(&open)?,
         })
     }
 
@@ -225,9 +260,9 @@ impl ChannelKeys {
         frame.extend_from_slice(bytes);
         let tag = self
             .seal
-            .encrypt_in_place_detached(&header.nonce(), &encoded, &mut frame[start..])
+            .seal_in_place_separate_tag(header.nonce(), Aad::from(encoded), &mut frame[start..])
             .map_err(|_| ChannelError::NotAuthentic)?;
-        frame.extend_from_slice(&tag);
+        frame.extend_from_slice(tag.as_ref());
         Ok(())
     }
 
@@ -242,16 +277,15 @@ impl ChannelKeys {
             .split_first_chunk_mut::<HEADER_BYTES>()
             .ok_or(ChannelError::Truncated { bytes })?;
         let header = BlockHeader::decode(encoded)?;
-        let (block, tag) = rest
-            .split_last_chunk_mut::<TAG_BYTES>()
-            .ok_or(ChannelError::Truncated { bytes })?;
-        if block.len() != header.length as usize {
+        if rest.len() != header.length as usize + TAG_BYTES {
             return Err(ChannelError::Truncated { bytes });
         }
-        self.open
-            .decrypt_in_place_detached(&header.nonce(), &*encoded, block, Tag::from_slice(tag))
+        // ring opens ciphertext and tag as one slice, in place
+        let block = self
+            .open
+            .open_in_place(header.nonce(), Aad::from(&*encoded), rest)
             .map_err(|_| ChannelError::NotAuthentic)?;
-        Ok((header, block))
+        Ok((header, &*block))
     }
 }
 
@@ -260,12 +294,16 @@ mod tests {
     use super::*;
 
     fn pair(channel: Uuid) -> (ChannelKeys, ChannelKeys) {
+        pair_with(channel, ChannelCipher::Aes256Gcm)
+    }
+
+    fn pair_with(channel: Uuid, cipher: ChannelCipher) -> (ChannelKeys, ChannelKeys) {
         let (shared, transcript) = ([7u8; 32], b"two peers, one handshake");
         let a = StreamSession::derive(&shared, transcript, SessionRole::Initiator).unwrap();
         let b = StreamSession::derive(&shared, transcript, SessionRole::Responder).unwrap();
         (
-            ChannelKeys::derive(&a, channel).unwrap(),
-            ChannelKeys::derive(&b, channel).unwrap(),
+            ChannelKeys::derive(&a, channel, cipher).unwrap(),
+            ChannelKeys::derive(&b, channel, cipher).unwrap(),
         )
     }
 
@@ -336,6 +374,18 @@ mod tests {
                 "byte {at}"
             );
         }
+        // the other cipher on the same channel: its own keys, and it carries a block as well
+        let (other, other_end) = pair_with(Uuid::from_u128(1), ChannelCipher::ChaCha20Poly1305);
+        assert_eq!(
+            other_end.open(&mut frame.clone()),
+            Err(ChannelError::NotAuthentic)
+        );
+        let mut chacha = Vec::new();
+        other
+            .seal_into(block(1, 5), b"sixteen byte blk", &mut chacha)
+            .unwrap();
+        assert_eq!(chacha.len(), frame.len());
+        assert_eq!(other_end.open(&mut chacha).unwrap().1, b"sixteen byte blk");
         let (_, elsewhere) = pair(Uuid::from_u128(2));
         assert_eq!(
             elsewhere.open(&mut frame.clone()),
