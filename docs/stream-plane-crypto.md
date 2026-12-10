@@ -149,14 +149,22 @@ No JSON, no CBOR, no per-frame signature: the proof a frame is the peer's is the
 **The key.** The addressed session a peer pair already holds (`SessionManager`, one
 Ed25519-authenticated X25519 handshake, built and proven over LAN) is the handle that was signed
 once. A channel derives its own directional keys from it with HKDF over the channel id, so opening a
-channel costs no new handshake and a control-plane frame can never be replayed as a stream frame.
+channel costs no new handshake and a control-plane frame can never be replayed as a stream frame. The nonce is
+the header's `(lane, sequence)`: one sender numbers a lane's blocks across every carrier, a re-sent
+block is the same sealed bytes or a new sequence, and a channel id is never reused, so no pair
+repeats under a key. A header's length is bounded (`MAX_BLOCK_BYTES`) before a carrier takes room
+for the block. Built: `airc_protocol::stream_channel` (frame, keys, in-place seal and open).
 
 **The ring.** Each lane's sender owns a fixed ring of preallocated blocks. A producer writes into
 the ring and goes on; nothing awaits a reply per block. `Ordered` lanes advance on the receiver's
 credit (a cumulative offset and a window, said as state, latest wins), and a full ring is the
 producer's backpressure. `Latest` lanes overwrite their oldest block. The receiver's ring feeds its
-consumer the same way; a file consumer writes at the block's offset and keeps a contiguous watermark,
-which is the resume point `airc_blobs::transfer` already stores as the part's length.
+consumer the same way; a file consumer writes at the block's offset and keeps a contiguous
+watermark. That watermark is durable state of its own, never the part file's length: a late block
+written past a gap extends the file, and a crash then would resume past the gap (Astra's review,
+2026-12-10). The receiver holds blocks past a gap in its ring and writes only at the watermark, so
+the part's length stays the resume point `airc_blobs::transfer` already stores; a ring that fills
+behind a gap is the sender's credit running out, which re-sends the gap.
 
 **Carriers, in parallel.** A channel rides one or more carriers at once: LAN TCP connections of its
 own (never the control connection, so a file cannot starve a message), UDP, a WebRTC data channel
