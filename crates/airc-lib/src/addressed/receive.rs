@@ -154,6 +154,23 @@ impl Airc {
             });
             return;
         }
+        if verified.kind() == super::AddressedKind::Command
+            && verified
+                .headers()
+                .get(crate::blob_transfer::HEADER_AIRC_BLOB)
+                .is_some_and(|value| value == crate::blob_transfer::BLOB_ASK)
+        {
+            let owner = self.clone();
+            tokio::spawn(async move {
+                match tokio::time::timeout_at(verified.deadline, owner.serve_blob(&verified)).await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => refuse(from, &format!("addressed blob ask failed: {error}")),
+                    Err(_) => refuse(from, "addressed blob ask expired"),
+                }
+            });
+            return;
+        }
         // An opened payload with no consumer is lost: loud, never a quiet
         // delivery.
         if self
