@@ -115,7 +115,8 @@ impl OrderedSender {
             .min(self.block_bytes as u64)
             .min((self.ring.len() - at) as u64) as usize;
         let end = self.finished && self.sent + take as u64 == self.written;
-        if take == 0 && !(end && !self.end_sent) {
+        let end_owed = end && !self.end_sent;
+        if take == 0 && !end_owed {
             return Ok(false);
         }
         let block = Block {
