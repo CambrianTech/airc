@@ -492,6 +492,45 @@ mod tests {
         assert!(receiver.complete());
     }
 
+    // what this catches (Astra's review, 2026-12-10): the reconnect boundary. Every block arrived,
+    // the last one included, but the carrier died before the credit that says so. On the next
+    // carrier the sender repeats what it holds unconfirmed, the last block and its end among it:
+    // the receiver must deliver none of it twice, stay complete, and its credit must finish the
+    // sender. The lane's resume state is its own and outlives both carrier sessions.
+    #[test]
+    fn a_duplicate_last_block_after_a_reconnect_is_delivered_once_and_the_lane_finishes() {
+        let (alice, bob) = keys(1);
+        let bytes = source(5_000);
+        let mut sender = OrderedSender::new(0, 0, 8_192, 1_000);
+        let mut receiver = OrderedReceiver::new(0, 0, 8_192);
+        let mut stored = Vec::new();
+        credit(&mut receiver, &mut sender, &alice, &bob);
+        sender.write(&bytes);
+        sender.finish();
+        for mut frame in frames(&mut sender, &alice) {
+            take(&mut receiver, &bob, &mut frame, &mut stored);
+        }
+        assert!(receiver.complete());
+        assert!(
+            !sender.done(),
+            "no credit reached the sender: it holds every byte unconfirmed"
+        );
+
+        sender.on_carrier_lost();
+        let again = frames(&mut sender, &alice);
+        assert_eq!(again.len(), 5);
+        for mut frame in again {
+            assert_eq!(
+                take(&mut receiver, &bob, &mut frame, &mut stored),
+                Taken::AlreadyHeld
+            );
+        }
+        assert_eq!(stored, bytes, "nothing delivered twice");
+        assert!(receiver.complete());
+        credit(&mut receiver, &mut sender, &alice, &bob);
+        assert!(sender.done());
+    }
+
     // what this catches: a consumer that fails mid-delivery (a full disk) moving the watermark
     // past bytes it never stored, a stale credit rewinding the sender, and an empty stream
     // that never says it ended.
