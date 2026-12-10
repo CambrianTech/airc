@@ -146,6 +146,47 @@ frame as a CBOR integer sequence, 1,048,606 B as a byte string, and the byte str
 installed readers): the control plane's encoding is card 6daa53cb's other half, and it needs
 capability negotiation; the channel needs none, because a peer without it never opens one.
 
+**The layers** (Joel, 2026-12-10: "Networking, abstractions, support for standards, buffering,
+high throughput udp, tcp, etc done right, ideally at the correct layer so as to be correctly
+modular"). Five, each owning one thing and knowing only the layer below it:
+
+| # | Layer | Owns | Never does | Where |
+|---|---|---|---|---|
+| 5 | Consumer | what the bytes mean: a file, a token stream, a pose, a call | open a socket, pick a route, retry | `airc file`, continuum |
+| 4 | Envelope | the typed event and its opaque payload | transport or crypto | `airc-bus`, `airc-wire` (built) |
+| 3 | Lane | a stream's guarantee end to end: order, the resume point, backpressure to the producer, which carriers hold it now | I/O, clocks, loss recovery on a datagram path | `airc_protocol::stream_lane` (built: `Ordered`) |
+| 2 | Channel security | who the peer is and that a block is theirs: keys from the peer session, one AEAD per block | framing policy, reliability | `airc_protocol::stream_channel` (built) |
+| 1 | Carrier | moving bytes between two sockets on one path: its handshake, congestion control, loss recovery, pacing, NAT traversal | know a lane, a peer identity or a payload | `airc-stream` (the pump; adapters below) |
+
+A carrier is one of two shapes and says which: a **reliable byte stream** or a **datagram path**.
+Each adapter is a standard protocol used whole, never a private reimplementation of one:
+
+| Carrier | Standard | Shape | For |
+|---|---|---|---|
+| TCP | the kernel's | stream | bulk on a LAN or tailnet. Measured above: the lane at 1.1-1.3x of a raw copy |
+| QUIC | RFC 9000 streams, RFC 9221 datagrams, RFC 9002 congestion control (`quinn` on `rustls`) | both | every UDP path: lossy or long links, NAT, many lanes with no head-of-line blocking between them, connection migration when an address changes |
+| WebRTC | ICE, DTLS-SRTP, SCTP data channels, RTP media | both, plus media tracks | anything a browser or a human's client joins: the call's audio and video, and a data channel where QUIC cannot reach |
+| Relay | the existing relay route | stream | the bounded last resort when no direct path exists |
+
+Two rules keep the layers honest. **Reliability over UDP is the carrier's, never the lane's:** the
+lane does not retransmit, pace or estimate a round trip; it asks a stream carrier for a stream
+(a QUIC stream per `Ordered` lane) and a datagram carrier for datagrams (`Latest` blocks), and a
+hand-written UDP reliability scheme is refused at review. What the lane adds above any carrier is
+what no carrier has: the resume point that outlives a connection, striping across several carriers,
+and a producer held by the receiving consumer's pace. **Encryption is counted once:** a block is
+sealed by the channel (end to end between the two identities, so a relay carries what it cannot
+read); TCP on a LAN adds none. QUIC's own TLS is hop security the standard requires, and is where
+the post-quantum key exchange enters first (`rustls` hybrid ML-KEM; today airc's X25519 session is
+not post-quantum).
+
+Buffering has one owner per layer and no layer hides a queue: the producer's ring (lane, sender),
+the carrier's send buffer (the kernel's or QUIC's, sized by its congestion window), the reassembly
+window (lane, receiver). Each is bounded and published, so a stall is attributable to one of three.
+
+**Not built and not measured:** the QUIC carrier, the WebRTC data-channel carrier, striping. The
+existing `UdpAdapter` stays what it says it is (interrupt-style events); stream traffic does not go
+through it.
+
 **The object.** A `Channel` is opened between two peers and holds `Lane`s. A lane is one stream of
 blocks with a declared class; a consumer writes blocks into a lane and reads blocks out of one, and
 never sees a route, a socket or a retry.
@@ -230,5 +271,5 @@ machines, and a host without AES instructions.
 | C1 | BUILT except the last two: the binary frame and channel keys (`airc_protocol::stream_channel`), the `Ordered` lane (`stream_lane`), its pump over any byte stream (`airc-stream`); then the channel opened over the addressed session with a TCP carrier of its own, and the file consumer on it | the #1727 two-peer test passes on the channel; loopback within 2x of a raw TCP copy |
 | C2 | the ring and the credit window | a slow consumer holds the producer at the ring's size, measured; no per-block await |
 | C3 | several carriers, striped | throughput rises with carriers on a link that has room; a killed carrier loses no byte |
-| C4 | `Latest` lanes on UDP and the data channel, beside the call's WebRTC media tracks | two minds on two machines in one call: pose at 60 Hz within the AR latency contract's LAN budget, tokens and media sharing one peer connection |
+| C4 | the QUIC carrier: an `Ordered` lane on a QUIC stream, `Latest` lanes on QUIC datagrams (and the WebRTC data channel), beside the call's media tracks | two minds on two machines in one call: pose at 60 Hz within the AR latency contract's LAN budget, tokens and media sharing one peer connection |
 | C5 | the relay carrier | a transfer survives a route change mid-file with no caller involved |
