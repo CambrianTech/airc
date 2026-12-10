@@ -147,9 +147,13 @@ pub async fn receive_ordered(
     lane: &mut OrderedReceiver,
     mut wire: impl AsyncRead + Unpin,
     mut credits: impl AsyncWrite + Unpin,
-    mut deliver: impl FnMut(&[u8]) -> io::Result<()>,
+    mut deliver: impl AsyncFnMut(&mut Vec<u8>) -> io::Result<()>,
 ) -> Result<u64, CarrierError> {
     let mut frame = Vec::new();
+    // what one frame made deliverable, in order. The consumer is awaited with it and may take
+    // the buffer (a file write on another thread) so long as it leaves a buffer behind; the
+    // credit for these bytes is said only after it returns.
+    let mut fresh = Vec::new();
     let mut credit = Vec::new();
     let mut said = None;
     loop {
@@ -177,8 +181,15 @@ pub async fn receive_ordered(
                 credit: header.credit,
             });
         }
-        lane.take(&header, bytes, &mut deliver)
-            .map_err(CarrierError::Consumer)?;
+        fresh.clear();
+        let taken: Result<_, std::convert::Infallible> = lane.take(&header, bytes, |bytes| {
+            fresh.extend_from_slice(bytes);
+            Ok(())
+        });
+        let Ok(_) = taken;
+        if !fresh.is_empty() {
+            deliver(&mut fresh).await.map_err(CarrierError::Consumer)?;
+        }
     }
 }
 
@@ -233,7 +244,7 @@ mod tests {
                 &mut receiver,
                 far_read.take(100_000),
                 far_write,
-                |fresh| {
+                async |fresh: &mut Vec<u8>| {
                     arrived.extend_from_slice(fresh);
                     Ok(())
                 }
@@ -252,10 +263,16 @@ mod tests {
         let (far_read, far_write) = tokio::io::split(far);
         let (sent, got) = tokio::join!(
             send_ordered(&alice, &mut sender, &mut reading, near_write, near_read),
-            receive_ordered(&bob, &mut receiver, far_read, far_write, |fresh| {
-                arrived.extend_from_slice(fresh);
-                Ok(())
-            }),
+            receive_ordered(
+                &bob,
+                &mut receiver,
+                far_read,
+                far_write,
+                async |fresh: &mut Vec<u8>| {
+                    arrived.extend_from_slice(fresh);
+                    Ok(())
+                },
+            ),
         );
         sent.unwrap();
         assert_eq!(got.unwrap(), bytes.len() as u64);
@@ -268,7 +285,13 @@ mod tests {
         let (far_read, far_write) = tokio::io::split(far);
         let (sent, _) = tokio::join!(
             send_ordered(&alice, &mut one, &bytes[..10], near_write, near_read),
-            receive_ordered(&bob, &mut other, far_read, far_write, |_| Ok(())),
+            receive_ordered(
+                &bob,
+                &mut other,
+                far_read,
+                far_write,
+                async |_: &mut Vec<u8>| Ok(())
+            ),
         );
         assert!(
             matches!(
@@ -303,10 +326,16 @@ mod tests {
         let mut receiver = OrderedReceiver::new(0, 0, 4 * block as u64);
         let (read, write) = far.into_split();
         let mut arrived = 0u64;
-        let got = receive_ordered(&bob, &mut receiver, read, write, |fresh| {
-            arrived += fresh.len() as u64;
-            Ok(())
-        })
+        let got = receive_ordered(
+            &bob,
+            &mut receiver,
+            read,
+            write,
+            async |fresh: &mut Vec<u8>| {
+                arrived += fresh.len() as u64;
+                Ok(())
+            },
+        )
         .await;
         assert_eq!(got.unwrap(), total);
         send.await.unwrap().unwrap();

@@ -1,8 +1,9 @@
 //! `airc file`: a file to a peer by peer id, never by address (card 92e6ba37).
 //!
 //! `send` offers the file to one peer and serves it from this process until that peer says it
-//! holds every byte; `fetch` pulls it in sealed blocks over whatever route is live and, run
-//! again after a break, continues from the byte it held (`airc_lib::blob_transfer`).
+//! holds every byte; `fetch` asks for it and receives it on a stream channel between the two
+//! peers and, run again after a break, continues from the byte it held
+//! (`airc_lib::blob_transfer`).
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -40,8 +41,8 @@ pub enum FileAction {
         /// Also write the verified file here.
         #[arg(long)]
         out: Option<PathBuf>,
-        /// The longest one ask may wait for its block; never a bound on the whole file. A
-        /// 1 MiB block took 1.9 s on loopback in a debug build (2026-12-10).
+        /// The longest one ask to the holder may wait for its answer (a description, the
+        /// stream's opening, the thanks); never a bound on the file, whose bytes are not asks.
         #[arg(long, default_value_t = 60)]
         ask_seconds: u64,
     },

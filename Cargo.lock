@@ -384,6 +384,7 @@ dependencies = [
  "airc-protocol",
  "airc-relay",
  "airc-store",
+ "airc-stream",
  "airc-transport",
  "airc-trust",
  "airc-wire",

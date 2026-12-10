@@ -2,8 +2,8 @@
 //!
 //! `put` and `get` take and return every byte of a blob at once, which is right for a patch and
 //! wrong for a model file. A transfer between peers needs three more things of the same store:
-//! a file enters by path ([`FsStore::put_file`]), leaves in bounded blocks
-//! ([`FsStore::read_block`]), and arrives in order into a part that survives a broken route
+//! a file enters by path ([`FsStore::put_file`]), leaves as an open file at the byte a receiver
+//! is at ([`FsStore::open_from`], which a stream reads on), and arrives in order into a part that survives a broken route
 //! ([`FsStore::receive`]), becoming a blob only when every byte hashes to its reference.
 //!
 //! A part lives beside its blob as `<aa>/<rest>.part`. Its length is the receiver's position:
@@ -142,14 +142,10 @@ impl FsStore {
         Ok(reference)
     }
 
-    /// At most `limit` bytes of the blob from `offset`; empty exactly at its end. An offset
-    /// past the end is the caller's mistake and is refused, never answered as an empty block.
-    pub fn read_block(
-        &self,
-        reference: &MediaRef,
-        offset: u64,
-        limit: usize,
-    ) -> Result<Vec<u8>, BlobError> {
+    /// The blob's file, open and positioned at `offset`: what a stream to a peer reads on, so
+    /// no block of it is ever built here. An offset past the end is the caller's mistake and is
+    /// refused, never answered as an empty read.
+    pub fn open_from(&self, reference: &MediaRef, offset: u64) -> Result<fs::File, BlobError> {
         if offset > reference.size_bytes {
             return Err(BlobError::OutOfOrder {
                 expected_offset: reference.size_bytes,
@@ -178,18 +174,7 @@ impl FsStore {
         }
         file.seek(SeekFrom::Start(offset))
             .map_err(|error| BlobError::Io(format!("seek {path:?}: {error}")))?;
-        let take = (reference.size_bytes - offset).min(limit as u64);
-        let mut block = Vec::with_capacity(take as usize);
-        file.take(take)
-            .read_to_end(&mut block)
-            .map_err(|error| BlobError::Io(format!("read {path:?}: {error}")))?;
-        if block.len() as u64 != take {
-            return Err(BlobError::SizeMismatch {
-                expected_bytes: reference.size_bytes,
-                actual_bytes: offset + block.len() as u64,
-            });
-        }
-        Ok(block)
+        Ok(file)
     }
 
     /// Begin or resume receiving `reference`. A part left by an earlier attempt is re-read once
@@ -342,6 +327,16 @@ mod tests {
     // attempt resumes at the byte it held, and the exported file equals the source.
     #[test]
     fn a_file_crosses_two_stores_in_blocks_and_resumes_where_it_broke() {
+        fn block(store: &FsStore, reference: &MediaRef, offset: u64, limit: usize) -> Vec<u8> {
+            let mut block = Vec::new();
+            store
+                .open_from(reference, offset)
+                .expect("open")
+                .take(limit as u64)
+                .read_to_end(&mut block)
+                .expect("read");
+            block
+        }
         let dir = fresh("resume");
         let bytes = content(3 * BUFFER_BYTES + 12_345);
         let source = dir.join("model.gguf");
@@ -355,9 +350,7 @@ mod tests {
         const BLOCK: usize = 700_001;
         let mut first = receiving(&receiver, &reference);
         for _ in 0..2 {
-            let block = sender
-                .read_block(&reference, first.held(), BLOCK)
-                .expect("block");
+            let block = block(&sender, &reference, first.held(), BLOCK);
             first.append(first.held(), &block).expect("append");
         }
         let broke_at = first.held();
@@ -371,9 +364,7 @@ mod tests {
             "a resumed part starts where it broke"
         );
         while !resumed.complete() {
-            let block = sender
-                .read_block(&reference, resumed.held(), BLOCK)
-                .expect("block");
+            let block = block(&sender, &reference, resumed.held(), BLOCK);
             resumed.append(resumed.held(), &block).expect("append");
         }
         assert_eq!(resumed.finish().expect("finish"), reference);
@@ -423,7 +414,7 @@ mod tests {
             "the unrepairable part is gone"
         );
         assert!(matches!(
-            store.read_block(&reference, 0, 16),
+            store.open_from(&reference, 0),
             Err(BlobError::NotFound { .. })
         ));
     }

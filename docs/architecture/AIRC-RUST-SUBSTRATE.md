@@ -354,15 +354,17 @@ What airc-blobs handles natively (consumers do not):
 **Built (card 92e6ba37, 2026-12-10): a file between two peers by peer id.**
 `airc file send --to <peer> <path>` offers a file to one peer (it enters the store by path,
 `FsStore::put_file`, and a marker names who may fetch it) and serves it until that peer says it
-holds every byte; `airc file fetch --from <peer> <sha256> [--out <path>]` pulls it one block at a
-time over the addressed session (`airc_lib::blob_transfer`: sealed to the peer, on whatever route
-is live), into a `.part` whose length is the receiver's position, so a fetch run again after a
-break continues from the byte it held. The hash is not a capability: a holder answers only the
-peer the blob was offered to, and refuses everyone else with a typed `NotOffered`. Blocks are
-1 MiB because a byte costs 12.6 on the wire today (CBOR integer arrays twice, then a JSON frame);
-bytes carried as bytes is its own wire format change (card 6daa53cb). Not built yet:
-encryption at rest, a room-wide offer, and a fetch that waits on the route's own ready event
-instead of ending with a typed `Route` error to be run again.
+holds every byte; `airc file fetch --from <peer> <sha256> [--out <path>]` asks for it over the
+addressed session and receives it on a stream channel (`airc_lib::blob_transfer` on
+`airc_lib::stream_open` and `airc-stream`; design in `docs/stream-plane-crypto.md`, "The stream
+channel"): one `Ordered` lane, blocks sealed under keys derived from the two peers' session, on
+a TCP connection of the channel's own opened toward the address the peer advertises. Bytes land
+in a `.part` whose length is the lane's resume point, so a fetch run again after a break
+continues from the byte it held. The hash is not a capability: a holder answers only the peer
+the blob was offered to, and refuses everyone else with a typed `NotOffered`. The first version
+asked for one block per addressed command (0.4 MiB/s, 12.6 wire bytes a byte) and is deleted.
+Not built yet: a carrier where no direct TCP path exists (QUIC, relay: a typed `NoCarrier`
+today), a second carrier taking over a live lane, encryption at rest, a room-wide offer.
 
 **Hard rule**: a consumer trying to put a blob > N bytes (configurable,
 default 64KB) into `body_blob` gets an error. The blob goes via

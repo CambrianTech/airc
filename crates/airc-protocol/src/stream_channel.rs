@@ -182,7 +182,7 @@ pub struct ChannelKeys {
 /// and a 16 B tag, so the frame is the same. Measured on the M5 (2026-12-10, release, one core,
 /// 1 MiB blocks): AES-256-GCM 6,549 MiB/s, ChaCha20-Poly1305 1,935 MiB/s; a host without AES
 /// instructions is the other way round, which is why this is a choice and not a constant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ChannelCipher {
     Aes256Gcm,
     ChaCha20Poly1305,

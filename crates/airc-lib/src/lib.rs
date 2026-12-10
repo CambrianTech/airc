@@ -79,6 +79,7 @@ pub mod socket_path;
 pub mod store_admission;
 mod stream;
 pub mod stream_chunk;
+pub mod stream_open;
 pub mod subscriptions;
 pub mod task_negotiation;
 mod time;

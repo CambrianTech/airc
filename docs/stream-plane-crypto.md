@@ -259,7 +259,8 @@ each on a core):
 | The lane, ChaCha20-Poly1305 (pure Rust, the crate the session uses) | 607 |
 | AES-256-GCM alone, one core | 6,000-6,500 |
 | ChaCha20-Poly1305 (ring) alone, one core | 1,940 |
-| #1727's fetch on the control plane (debug build) | 0.4 |
+| #1727's first fetch, one addressed command a block (debug build; deleted) | 0.4 |
+| `airc file fetch` on the channel, two real peers, 19 MiB past a resume point (debug build, 22:51Z) | 23.0 |
 
 The lane runs at its cipher's single-core rate until the copy is the bound, so the cipher is a
 typed choice made when a channel opens (`ChannelCipher`), by what the two hosts measure, and the
@@ -268,7 +269,7 @@ machines, and a host without AES instructions.
 
 | Slice | Lands | Done when |
 |---|---|---|
-| C1 | BUILT except the last two: the binary frame and channel keys (`airc_protocol::stream_channel`), the `Ordered` lane (`stream_lane`), its pump over any byte stream (`airc-stream`); then the channel opened over the addressed session with a TCP carrier of its own, and the file consumer on it | the #1727 two-peer test passes on the channel; loopback within 2x of a raw TCP copy |
+| C1 | BUILT: the binary frame and channel keys (`airc_protocol::stream_channel`), the `Ordered` lane (`stream_lane`), its pump over any byte stream (`airc-stream`); then the channel opened over the addressed session with a TCP carrier of its own, and the file consumer on it | the #1727 two-peer test passes on the channel; loopback within 2x of a raw TCP copy |
 | C2 | the ring and the credit window | a slow consumer holds the producer at the ring's size, measured; no per-block await |
 | C3 | several carriers, striped | throughput rises with carriers on a link that has room; a killed carrier loses no byte |
 | C4 | the QUIC carrier: an `Ordered` lane on a QUIC stream, `Latest` lanes on QUIC datagrams (and the WebRTC data channel), beside the call's media tracks | two minds on two machines in one call: pose at 60 Hz within the AR latency contract's LAN budget, tokens and media sharing one peer connection |

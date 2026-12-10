@@ -4,9 +4,13 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use airc_blobs::{Arrival, ContentHash};
-use airc_lib::blob_transfer::{BlobFetchError, BlobRefusal, BlobShare, Fetched, BLOCK_BYTES};
+use airc_lib::blob_transfer::{BlobFetchError, BlobRefusal, BlobShare, Fetched};
+use airc_lib::route::{endpoints_to_json, RouteEndpoint};
 use airc_lib::Airc;
 use tempfile::TempDir;
+
+/// More than the lane's ring (8 MiB), so the holder must wait on the receiver's credit.
+const FILE_BYTES: usize = 19 * 1024 * 1024 + 1_234_567;
 
 /// Bytes no block boundary lines up with.
 fn content(len: usize) -> Vec<u8> {
@@ -35,19 +39,27 @@ async fn pair(room: &str) -> (TempDir, Airc, TempDir, Airc) {
         .connect_lan(address, bob.peer_id())
         .await
         .expect("alice connects");
+    // what a mesh node learns from the holder's advertisement: where its listener is. The
+    // channel's carrier is opened toward that address, never one a person typed.
+    let advertised = endpoints_to_json(&[RouteEndpoint::LanTcp { addr: address }]).expect("json");
+    airc_trust::set_endpoints_json(alice_home.path(), bob.peer_id(), Some(advertised), 1, None)
+        .await
+        .expect("alice's store")
+        .expect("bob is enrolled with alice");
     (alice_home, alice, bob_home, bob)
 }
 
 // what this catches: a file that cannot cross by peer id alone (the 2026-12-10 scp by LAN
 // address), a fetch that restarts from zero after it broke, and bytes that arrive different from
-// the holder's file. Bob offers Alice a file of several blocks; her store already holds the part
-// an earlier broken fetch left; the fetch starts at that byte and the blob equals the source.
+// the holder's file. Bob offers Alice a file longer than the lane's ring; her store already holds
+// the part an earlier broken fetch left; the stream starts at that byte, on a channel of its own
+// beside the addressed session, and the blob equals the source.
 #[test]
 fn an_offered_file_is_fetched_by_peer_id_and_resumes_where_it_broke() {
     let runtime = tokio::runtime::Runtime::new().expect("runtime");
     runtime.block_on(async {
         let (alice_home, alice, bob_home, bob) = pair("blob-transfer-fetch").await;
-        let bytes = content(2 * BLOCK_BYTES as usize + 1_234_567);
+        let bytes = content(FILE_BYTES);
         let source = bob_home.path().join("model.gguf");
         std::fs::write(&source, &bytes).expect("source");
         let reference = BlobShare::open(bob.home())
@@ -65,7 +77,8 @@ fn an_offered_file_is_fetched_by_peer_id_and_resumes_where_it_broke() {
             else {
                 panic!("test: alice holds nothing yet")
             };
-            part.append(0, &bytes[..broke_at]).expect("the part before the break");
+            part.append(0, &bytes[..broke_at])
+                .expect("the part before the break");
         }
 
         let mut served = bob.blob_served();
@@ -87,22 +100,28 @@ fn an_offered_file_is_fetched_by_peer_id_and_resumes_where_it_broke() {
         assert!(seen.windows(2).all(|pair| pair[0].held < pair[1].held));
         let moved = bytes.len() - broke_at;
         eprintln!(
-            "blob fetch: {moved} bytes in {} blocks, {seconds:.2} s, {:.1} MiB/s (loopback, debug build)",
+            "blob fetch: {moved} bytes in {} writes, {seconds:.2} s, {:.1} MiB/s (loopback, {})",
             seen.len() - 1,
-            moved as f64 / 1_048_576.0 / seconds
+            moved as f64 / 1_048_576.0 / seconds,
+            if cfg!(debug_assertions) {
+                "debug build"
+            } else {
+                "release build"
+            }
         );
 
-        // the holder's side of it, which is what ends `airc file send`: every block it served
-        // her, in order, then her word that she holds the whole file
+        // the holder's side of it, which is what ends `airc file send`: the stream it ended,
+        // confirmed to the file's last byte, and her word that she holds the whole file. The two
+        // are said by different tasks, so each is awaited, in either order.
         let mut said = Vec::new();
-        while let Ok(event) = served.try_recv() {
+        while said.len() < 2 {
+            let event = served.recv().await.expect("the holder says what it served");
             assert_eq!((event.to, &event.hash), (alice.peer_id(), &reference.hash));
             said.push((event.through, event.received));
         }
-        assert_eq!(said.last(), Some(&(bytes.len() as u64, true)));
-        let blocks: Vec<u64> = said.iter().filter(|(_, got)| !got).map(|(at, _)| *at).collect();
-        assert_eq!(blocks.len(), seen.len() - 1);
-        assert!(blocks.windows(2).all(|pair| pair[0] < pair[1]));
+        said.sort();
+        let whole = bytes.len() as u64;
+        assert_eq!(said, vec![(whole, false), (whole, true)]);
 
         let out = alice_home.path().join("out.gguf");
         BlobShare::open(alice.home())
@@ -115,7 +134,12 @@ fn an_offered_file_is_fetched_by_peer_id_and_resumes_where_it_broke() {
         // held now: a second fetch asks for a description and moves nothing
         let mut again = 0usize;
         alice
-            .fetch_blob(bob.peer_id(), reference.hash.clone(), Duration::from_secs(20), |_| again += 1)
+            .fetch_blob(
+                bob.peer_id(),
+                reference.hash.clone(),
+                Duration::from_secs(20),
+                |_| again += 1,
+            )
             .await
             .expect("second fetch");
         assert_eq!(again, 0);

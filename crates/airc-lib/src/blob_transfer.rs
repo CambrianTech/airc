@@ -8,16 +8,20 @@
 //! airc already knows every peer, its keys and its live route. A typed address is what it
 //! exists to replace.
 //!
-//! ## Pull, in blocks, over the addressed session
+//! ## Asked for on the control plane, moved on the stream plane
 //!
-//! The same shape as [`crate::backfill`]: the receiver asks, the holder answers, and nothing
-//! new is queued on the sender. A file is offered to one peer ([`BlobShare::offer`]: it enters
-//! the content-addressed store and a marker names who may fetch it); that peer asks the
-//! holder to describe the hash, then for one block at a time from the byte its own part ends
-//! at ([`Airc::fetch_blob`]). Each ask and block is a sealed addressed frame, so the bytes
-//! are encrypted to the peer and ride whichever route airc selects at that moment: a route
-//! change between blocks is invisible, and a fetch that fails mid-file resumes at the byte
-//! it held when it is run again (`airc_blobs::transfer`).
+//! A file is offered to one peer ([`BlobShare::offer`]: it enters the content-addressed store
+//! and a marker names who may fetch it). That peer asks the holder to describe the hash, then
+//! offers it a stream channel ([`crate::stream_open`]) and asks for the file from the byte its
+//! own part ends at ([`Airc::fetch_blob`]). The asks are sealed addressed frames. The bytes are
+//! not: they ride one `Ordered` lane of the channel (`airc_stream`), sealed block by block
+//! under keys derived from the two peers' session, on a TCP connection of the channel's own,
+//! the same carrier a token stream or a mind's KV takes. The receiver's part is the lane's
+//! resume point, so a fetch that fails mid-file continues at the byte it held when it is run
+//! again (`airc_blobs::transfer`).
+//!
+//! The first version asked for one block per addressed request and measured 0.4 MiB/s with a
+//! 13.6x wire expansion (CBOR and JSON byte arrays); it is deleted, not kept beside this.
 //!
 //! The hash is not a capability. A holder answers only the peer a blob was offered to;
 //! everyone else, enrolled or not, gets [`BlobRefusal::NotOffered`].
@@ -27,37 +31,46 @@ use std::time::Duration;
 
 use airc_blobs::{Arrival, BlobError, ContentHash, FsStore, MediaRef};
 use airc_core::{Body, Headers, MentionTarget, PeerId};
+use airc_protocol::stream_channel::ChannelCipher;
+use airc_protocol::stream_lane::{OrderedReceiver, OrderedSender};
+use airc_stream::{receive_ordered, send_ordered, CarrierError};
 use serde::{Deserialize, Serialize};
 
+use crate::stream_open::{ChannelOffer, ChannelRefusal, TakenChannel};
 use crate::{Airc, AircError};
 
 /// Marks an addressed frame of this exchange; the value is one of the kinds below.
 pub const HEADER_AIRC_BLOB: &str = "airc.blob";
 pub const BLOB_ASK: &str = "ask";
 const BLOB_DESCRIBED: &str = "described";
-const BLOB_BLOCK: &str = "block";
+const BLOB_STREAMING: &str = "streaming";
 const BLOB_THANKED: &str = "thanked";
 const BLOB_REFUSED: &str = "refused";
 
-/// The most bytes one block carries: the largest power of two whose frame fits the transport.
-/// Today a byte of a block costs about 13.6 on the wire: the addressed payload is CBOR, which
-/// writes a byte vector as an integer array (2 bytes each for values over 23); its ciphertext
-/// is CBOR'd the same way again (x1.9); and the LAN adapter sends the frame as JSON, a decimal
-/// array (x3.6). The frame cap is 16 MiB (`lan_tcp::MAX_FRAME_BYTES`), so 1 MiB is the most
-/// that fits; `a_worst_case_block_fits_one_frame` measures it through the same codecs. Bytes
-/// carried as bytes would lift this 13x and is a wire format change of its own (card 6daa53cb).
-pub const BLOCK_BYTES: u32 = 1024 * 1024;
+/// A file's lane in its channel. One file a channel, so one lane.
+const LANE: u32 = 0;
+/// One sealed block of the lane. Measured on the M5 (2026-12-10, loopback, release): 256 KiB to
+/// 1 MiB blocks move at 1.1-1.3x of a raw copy; 64 KiB loses a quarter and 4 MiB a fifth
+/// (`docs/stream-plane-crypto.md`, "Measured").
+const BLOCK_BYTES: usize = 1024 * 1024;
+/// The sender's ring and the receiver's window: how far the holder may read ahead of what the
+/// receiver has written to its part. Eight blocks; not yet measured against other depths (C2).
+const RING_BYTES: usize = 8 * BLOCK_BYTES;
+/// The cipher a file's blocks are sealed with. AES-256-GCM is the measured faster one on hosts
+/// with AES instructions (M5: 6,549 MiB/s a core against 1,935 for ChaCha20-Poly1305); choosing
+/// by what each host measures is the channel's next step, so it is named here, once.
+const CIPHER: ChannelCipher = ChannelCipher::Aes256Gcm;
 
 /// What a receiver asks a holder.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum BlobAsk {
     /// Size and type of the blob offered to me under this hash.
     Describe { hash: ContentHash },
-    /// At most `limit` bytes of it from `offset`.
-    Block {
+    /// Stream it to me from `offset` on the channel I am offering.
+    Stream {
         reference: MediaRef,
         offset: u64,
-        limit: u32,
+        channel: ChannelOffer,
     },
     /// I hold every byte of it, verified against its hash.
     Received { hash: ContentHash },
@@ -69,7 +82,7 @@ pub enum BlobAsk {
 pub struct BlobServed {
     pub to: PeerId,
     pub hash: ContentHash,
-    /// Bytes of the blob sent to `to` so far in this exchange.
+    /// The byte of the blob `to` has confirmed it holds, said when a stream to it ends.
     pub through: u64,
     pub size_bytes: u64,
     /// `to` said it holds the whole blob.
@@ -87,6 +100,8 @@ pub enum BlobRefusal {
     Unreadable { reason: String },
     #[error("the ask did not decode")]
     Malformed,
+    #[error("the stream channel did not open: {0}")]
+    Channel(ChannelRefusal),
 }
 
 /// Why a fetch stopped. `held` bytes stay in the receiver's part; the next fetch continues there.
@@ -100,9 +115,13 @@ pub enum BlobFetchError {
     Route { held: u64, source: AircError },
     #[error("the holder's answer did not decode: {0}")]
     Answer(String),
+    #[error("the stream channel did not open: {0}")]
+    Channel(#[from] ChannelRefusal),
+    #[error("the stream ended with {held} bytes held: {source}")]
+    Stream { held: u64, source: CarrierError },
 }
 
-/// How far a fetch has come, said after every block.
+/// How far a fetch has come, said each time bytes reach its part.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Fetched {
     pub held: u64,
@@ -174,21 +193,21 @@ impl BlobShare {
                 .map_err(unreadable)?
                 .map(Answer::Described)
                 .ok_or(BlobRefusal::NotOffered),
-            BlobAsk::Block {
+            BlobAsk::Stream {
                 reference,
                 offset,
-                limit,
+                channel,
             } => {
                 let offered = self
                     .offered(&reference.hash, from)
                     .map_err(unreadable)?
                     .ok_or(BlobRefusal::NotOffered)?;
-                let limit = limit.min(BLOCK_BYTES) as usize;
-                match self.store.read_block(&offered, offset, limit) {
-                    Ok(block) => Ok(Answer::Block {
-                        through: offset + block.len() as u64,
+                match self.store.open_from(&offered, offset) {
+                    Ok(file) => Ok(Answer::Stream {
                         offered,
-                        block,
+                        offset,
+                        file,
+                        channel,
                     }),
                     Err(BlobError::OutOfOrder {
                         expected_offset, ..
@@ -207,17 +226,18 @@ impl BlobShare {
 
 enum Answer {
     Described(MediaRef),
-    Block {
+    Stream {
         offered: MediaRef,
-        through: u64,
-        block: Vec<u8>,
+        offset: u64,
+        file: std::fs::File,
+        channel: ChannelOffer,
     },
     Thanked(MediaRef),
 }
 
 fn blob_headers(kind: &str) -> Headers {
     let mut headers = Headers::new();
-    // like a backfill page, an exchange of blocks is not history
+    // like a backfill page, the asks of a transfer are not history
     headers.insert(
         airc_protocol::headers_keys::HEADER_AIRC_DELIVERY_CLASS.to_string(),
         crate::publish::delivery_class_header_value(airc_bus::DeliveryClass::RequestResponse)
@@ -253,38 +273,59 @@ impl Airc {
             .await
             .map_err(|error| AircError::Transport(format!("blob answer task: {error}")))?,
         };
-        let (kind, body, served) = match answer {
+        let mut stream = None;
+        let (kind, body, thanked) = match answer {
             Ok(Answer::Described(reference)) => (BLOB_DESCRIBED, json(&reference)?, None),
-            Ok(Answer::Block {
+            Ok(Answer::Stream {
                 offered,
-                through,
-                block,
-            }) => (
-                BLOB_BLOCK,
-                Body::Binary(block),
-                Some((offered, through, false)),
-            ),
-            Ok(Answer::Thanked(offered)) => {
-                let size = offered.size_bytes;
-                (BLOB_THANKED, json(&offered)?, Some((offered, size, true)))
-            }
+                offset,
+                file,
+                channel,
+            }) => match self.take_channel(from, &channel).await {
+                Ok(taken) => {
+                    let at = taken.at;
+                    stream = Some((offered, offset, file, taken));
+                    (BLOB_STREAMING, json(&at)?, None)
+                }
+                Err(refusal) => (BLOB_REFUSED, json(&BlobRefusal::Channel(refusal))?, None),
+            },
+            Ok(Answer::Thanked(offered)) => (BLOB_THANKED, json(&offered)?, Some(offered)),
             Err(refusal) => (BLOB_REFUSED, json(&refusal)?, None),
         };
         self.reply(request, blob_headers(kind), body).await?;
-        if let Some((offered, through, received)) = served {
-            // nobody listening is not an error: a daemon serves with no sender waiting
-            let _ = self.inner.blob_served.send(BlobServed {
-                to: from,
-                hash: offered.hash,
-                through,
-                size_bytes: offered.size_bytes,
-                received,
+        if let Some(offered) = thanked {
+            self.say_served(from, &offered, offered.size_bytes, true);
+        }
+        if let Some((offered, offset, file, taken)) = stream {
+            let airc = self.clone();
+            // the stream outlives this answer; its end is said on `blob_served`
+            tokio::spawn(async move {
+                let TakenChannel { keys, carrier, .. } = taken;
+                let (credits, wire) = carrier.into_split();
+                let mut lane = OrderedSender::new(LANE, offset, RING_BYTES, BLOCK_BYTES);
+                let source = tokio::fs::File::from_std(file);
+                if let Err(error) = send_ordered(&keys, &mut lane, source, wire, credits).await {
+                    tracing::warn!(target: "airc::blob", to = %from, hash = %offered.hash.to_hex(),
+                        confirmed = lane.confirmed(), %error, "a blob stream ended early");
+                }
+                airc.say_served(from, &offered, lane.confirmed(), false);
             });
         }
         Ok(())
     }
 
-    /// Every block this identity serves and every peer's word that it holds a blob, from now.
+    fn say_served(&self, to: PeerId, offered: &MediaRef, through: u64, received: bool) {
+        // nobody listening is not an error: a daemon serves with no sender waiting
+        let _ = self.inner.blob_served.send(BlobServed {
+            to,
+            hash: offered.hash.clone(),
+            through,
+            size_bytes: offered.size_bytes,
+            received,
+        });
+    }
+
+    /// Every stream this identity ends and every peer's word that it holds a blob, from now.
     pub fn blob_served(&self) -> tokio::sync::broadcast::Receiver<BlobServed> {
         self.inner.blob_served.subscribe()
     }
@@ -324,7 +365,7 @@ impl Airc {
 
     /// Fetch the blob `holder` offered this peer under `hash` into this machine's store,
     /// continuing a part an earlier fetch left. `each` bounds one ask, never the file;
-    /// `progress` hears the position after every block.
+    /// `progress` hears the position each time bytes reach the part.
     pub async fn fetch_blob(
         &self,
         holder: PeerId,
@@ -349,7 +390,7 @@ impl Airc {
         let wanted = reference.clone();
         let arrival = blocking(move || BlobShare::open(&home)?.store.receive(wanted)).await?;
         let received = BlobAsk::Received { hash: hash.clone() };
-        let mut receiving = match arrival {
+        let receiving = match arrival {
             Arrival::Held => {
                 self.ask_blob(holder, &received, each, reference.size_bytes)
                     .await?;
@@ -361,36 +402,52 @@ impl Airc {
             held: receiving.held(),
             size_bytes: reference.size_bytes,
         });
-        while !receiving.complete() {
-            let offset = receiving.held();
-            let ask = BlobAsk::Block {
-                reference: reference.clone(),
-                offset,
-                limit: BLOCK_BYTES,
-            };
-            let reply = self.ask_blob(holder, &ask, each, offset).await?;
-            let Body::Binary(block) = reply.body() else {
-                return Err(BlobFetchError::Answer("a block that is not bytes".into()));
-            };
-            if block.is_empty() {
-                return Err(BlobFetchError::Answer(
-                    "an empty block before the end".into(),
-                ));
-            }
-            let reply = reply.clone();
-            receiving = blocking(move || {
-                let Body::Binary(block) = reply.body() else {
-                    return Err(BlobError::Io("the block changed kind".into()));
-                };
-                receiving.append(offset, block)?;
-                Ok(receiving)
+        let offset = receiving.held();
+        let offered = self.offer_channel(holder, CIPHER).await?;
+        let ask = BlobAsk::Stream {
+            reference: reference.clone(),
+            offset,
+            channel: offered.offer.clone(),
+        };
+        let reply = self.ask_blob(holder, &ask, each, offset).await?;
+        let at = match reply.body() {
+            Body::Json(value) => serde_json::from_value::<std::net::SocketAddr>(value.clone())
+                .map_err(|error| BlobFetchError::Answer(error.to_string()))?,
+            Body::Binary(_) => return Err(BlobFetchError::Answer("a carrier as bytes".into())),
+        };
+        let (keys, carrier) = offered.accept(at).await?;
+        let (wire, credits) = carrier.into_split();
+        let mut lane = OrderedReceiver::new(LANE, offset, RING_BYTES as u64);
+        let size_bytes = reference.size_bytes;
+        let mut part = Some(receiving);
+        let streamed = receive_ordered(&keys, &mut lane, wire, credits, async |fresh| {
+            let lost = || std::io::Error::other("the part was lost to a failed write");
+            let mut receiving = part.take().ok_or_else(lost)?;
+            let bytes = std::mem::take(fresh);
+            // the write leaves the reactor and the buffer comes back for the next block
+            let (receiving, bytes) = tokio::task::spawn_blocking(move || {
+                let at = receiving.held();
+                receiving.append(at, &bytes).map(|_| (receiving, bytes))
             })
-            .await?;
+            .await
+            .map_err(std::io::Error::other)?
+            .map_err(std::io::Error::other)?;
             progress(Fetched {
                 held: receiving.held(),
-                size_bytes: reference.size_bytes,
+                size_bytes,
             });
+            part = Some(receiving);
+            *fresh = bytes;
+            Ok(())
+        })
+        .await;
+        if let Err(source) = streamed {
+            let held = part.as_ref().map_or(lane.watermark(), |part| part.held());
+            return Err(BlobFetchError::Stream { held, source });
         }
+        let receiving = part.ok_or(BlobFetchError::Answer(
+            "the stream ended without its part".into(),
+        ))?;
         let reference = blocking(move || receiving.finish()).await?;
         self.ask_blob(holder, &received, each, reference.size_bytes)
             .await?;
@@ -405,53 +462,4 @@ async fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(work)
         .await
         .map_err(|error| BlobError::Io(format!("blob file task: {error}")))?
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // what this catches: a block size chosen without the codecs it rides (4 MiB was: the reply
-    // was refused FrameTooLarge at the holder and the asker waited out its deadline). The block
-    // goes through the encodings a reply takes: sealed payload, ciphertext, JSON frame body.
-    #[test]
-    fn a_worst_case_block_fits_one_frame() {
-        use airc_protocol::addressed::{AddressedKind, AddressedWire, SealedInner};
-        const FRAME_CAP: usize = 16 * 1024 * 1024; // lan_tcp::MAX_FRAME_BYTES
-        let inner = SealedInner {
-            kind: AddressedKind::CommandResult,
-            correlation: uuid::Uuid::nil(),
-            headers: blob_headers(BLOB_BLOCK),
-            body: Body::Binary(vec![0xFF; BLOCK_BYTES as usize]),
-        };
-        let plaintext = inner.to_plaintext().expect("payload").len();
-        // ciphertext is the plaintext's length plus a 16-byte tag, and looks random
-        let mut state = 0x9E37_79B9_7F4A_7C15u64;
-        let ciphertext: Vec<u8> = (0..plaintext + 16)
-            .map(|_| {
-                state = state
-                    .wrapping_mul(6_364_136_223_846_793_005)
-                    .wrapping_add(1);
-                (state >> 56) as u8
-            })
-            .collect();
-        let sealed = AddressedWire::Sealed(airc_protocol::session::SealedFrame {
-            counter: u64::MAX,
-            ciphertext,
-        });
-        let body = sealed.to_body().expect("sealed body");
-        let Body::Binary(wire) = &body else {
-            panic!("test: an addressed body is binary")
-        };
-        let frame = serde_json::to_vec(&body).expect("frame body").len();
-        eprintln!(
-            "blob block: {BLOCK_BYTES} B -> payload {plaintext} -> sealed {} -> frame body {frame} ({:.1}x)",
-            wire.len(),
-            frame as f64 / BLOCK_BYTES as f64
-        );
-        assert!(
-            frame + 64 * 1024 < FRAME_CAP,
-            "{frame} B does not fit a {FRAME_CAP} B frame"
-        );
-    }
 }
