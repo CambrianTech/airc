@@ -133,6 +133,19 @@ array for the payload, again for its ciphertext, then the adapters' `serde_json:
 with a per-frame Ed25519 signature, and moves at 0.4 MiB/s on loopback in a debug build. LAN TCP, UDP
 and the WebRTC data channel adapters all frame as JSON, so no route is exempt.
 
+**Where it sits.** `docs/architecture/AIRC-EVENT-SERVER.md` already owns the generic envelope
+(`airc_bus::Envelope`: opaque payload, `kind` and `delivery` class), its binary codec (`airc-wire`,
+FlatBuffers, payload zero-copy), the per-channel hot ring (§3.2) and latest-wins coalescing (§3.4).
+None of that is rebuilt here. The stream channel is the carrier under §3.7, "the daemon is the
+single grid client": how an owner hands bytes to another owner at stream rate. A lane's block is
+opaque to it: an `airc-wire` envelope for a typed event, or a raw block of a blob. A lane class is
+the carrier's guarantee for a delivery class, never a second vocabulary: `Durable`,
+`RequestResponse` and `StreamChunk` ride `Ordered`; `EphemeralLatest` and `EphemeralWindow` ride
+`Latest`. That chapter measured the same tax on local IPC (a 1,048,576 B payload is a 1,998,878 B
+frame as a CBOR integer sequence, 1,048,606 B as a byte string, and the byte string is refused by
+installed readers): the control plane's encoding is card 6daa53cb's other half, and it needs
+capability negotiation; the channel needs none, because a peer without it never opens one.
+
 **The object.** A `Channel` is opened between two peers and holds `Lane`s. A lane is one stream of
 blocks with a declared class; a consumer writes blocks into a lane and reads blocks out of one, and
 never sees a route, a socket or a retry.
