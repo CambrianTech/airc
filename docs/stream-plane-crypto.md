@@ -153,7 +153,18 @@ never sees a route, a socket or a retry.
 | Lane class | Guarantee | Consumers |
 |---|---|---|
 | `Ordered` | every byte, in order, resumable from a byte offset | a file, a gene, a model, a mind's KV, an inference token stream |
-| `Latest` | newest wins; a block past its deadline is dropped, never queued | audio and video samples, pose, live telemetry |
+| `Latest` | newest wins; a block past its deadline is dropped, never queued | avatar pose and animation, gaze, live telemetry |
+
+**The live call is the first test** (Joel, 2026-12-10: "live to live chats between ais at low
+latency, even across computers, live video avatars: seeing, hearing, speaking, learning, animated,
+embodied, and together or add any number of humans"). Its audio and video do NOT ride this
+channel: airc already owns them as WebRTC media tracks (`airc-lib/src/webrtc_media.rs`, Opus and
+VP8 under SRTP with the browser-compatible jitter and congestion control a human participant needs;
+`docs/architecture/WEBRTC-MEDIA-TRACKS-PLAN.md`, whose "next consumer proof" is this call). What
+the call takes from the stream channel is everything beside the media: each mind's tokens as she
+speaks (`Ordered`), her avatar's pose and animation (`Latest`), and the bulk a call sets up or
+moves (a voice, a gene, her KV when she moves nodes). One peer connection's lifecycle carries all
+three; nothing media-shaped is rebuilt here.
 
 **The frame.** Binary, fixed header, no serde: `lane: u32, sequence: u64, offset: u64, flags: u8,
 length: u32`, then the AEAD ciphertext of the block. The header is the AEAD's associated data.
@@ -193,8 +204,7 @@ of tokens out and, for a mind moving between nodes, her KV blocks.
 
 **Validator first.** A loopback bench that runs in seconds on any machine: bytes per second and CPU
 per byte for an `Ordered` lane against a raw TCP copy of the same bytes (the bound) and against
-today's 0.4 MiB/s; p50/p99 block latency and drop count for a `Latest` lane at 48 kHz audio and
-30 fps video block rates. Each slice below lands with its number.
+today's 0.4 MiB/s; p50/p99 block latency and drop count for a `Latest` lane at a 60 Hz pose rate. Each slice below lands with its number.
 
 **Measured, C1** (M5, loopback TCP, release build, 512 MiB, 2026-12-10 21:17Z,
 `cargo test --release -p airc-stream -- --nocapture`; one lane on one carrier, sender and receiver
@@ -220,5 +230,5 @@ machines, and a host without AES instructions.
 | C1 | BUILT except the last two: the binary frame and channel keys (`airc_protocol::stream_channel`), the `Ordered` lane (`stream_lane`), its pump over any byte stream (`airc-stream`); then the channel opened over the addressed session with a TCP carrier of its own, and the file consumer on it | the #1727 two-peer test passes on the channel; loopback within 2x of a raw TCP copy |
 | C2 | the ring and the credit window | a slow consumer holds the producer at the ring's size, measured; no per-block await |
 | C3 | several carriers, striped | throughput rises with carriers on a link that has room; a killed carrier loses no byte |
-| C4 | `Latest` lanes on UDP and the data channel | audio and video block rates within the AR latency contract's LAN budget |
+| C4 | `Latest` lanes on UDP and the data channel, beside the call's WebRTC media tracks | two minds on two machines in one call: pose at 60 Hz within the AR latency contract's LAN budget, tokens and media sharing one peer connection |
 | C5 | the relay carrier | a transfer survives a route change mid-file with no caller involved |
