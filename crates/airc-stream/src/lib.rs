@@ -11,6 +11,7 @@
 //! answers by giving the lane another carrier.
 
 use std::io;
+use std::ops::Range;
 
 use airc_protocol::stream_channel::{BlockHeader, ChannelError, ChannelKeys, HEADER_BYTES};
 use airc_protocol::stream_lane::{Credit, OrderedReceiver, OrderedSender};
@@ -147,13 +148,16 @@ pub async fn receive_ordered(
     lane: &mut OrderedReceiver,
     mut wire: impl AsyncRead + Unpin,
     mut credits: impl AsyncWrite + Unpin,
-    mut deliver: impl AsyncFnMut(&mut Vec<u8>) -> io::Result<()>,
+    mut deliver: impl AsyncFnMut(&mut Vec<u8>, Range<usize>) -> io::Result<()>,
 ) -> Result<u64, CarrierError> {
+    // A block is read from the carrier into `frame`, opened in place, and handed to the consumer
+    // as a range of that same buffer: no copy between the socket and the consumer. The consumer
+    // is awaited and may take the buffer (a file write on another thread) so long as it leaves
+    // one behind; the credit for these bytes is said only after it returns. `held` is only for
+    // blocks that waited out of order behind this one (several carriers), which were copied
+    // when they were held.
     let mut frame = Vec::new();
-    // what one frame made deliverable, in order. The consumer is awaited with it and may take
-    // the buffer (a file write on another thread) so long as it leaves a buffer behind; the
-    // credit for these bytes is said only after it returns.
-    let mut fresh = Vec::new();
+    let mut held = Vec::new();
     let mut credit = Vec::new();
     let mut said = None;
     loop {
@@ -174,6 +178,7 @@ pub async fn receive_ordered(
         if !read_frame(&mut wire, &mut frame).await? {
             return Err(ended());
         }
+        let base = frame.as_ptr() as usize;
         let (header, bytes) = keys.open(&mut frame)?;
         if header.credit || header.lane != lane.lane() {
             return Err(CarrierError::Misplaced {
@@ -181,14 +186,30 @@ pub async fn receive_ordered(
                 credit: header.credit,
             });
         }
-        fresh.clear();
-        let taken: Result<_, std::convert::Infallible> = lane.take(&header, bytes, |bytes| {
-            fresh.extend_from_slice(bytes);
+        held.clear();
+        let within = bytes.as_ptr_range();
+        let mut direct = None::<Range<usize>>;
+        let taken: Result<_, std::convert::Infallible> = lane.take(&header, bytes, |next| {
+            let at = next.as_ptr();
+            if direct.is_none() && held.is_empty() && within.start <= at && at <= within.end {
+                let start = at as usize - base;
+                direct = Some(start..start + next.len());
+            } else {
+                held.extend_from_slice(next);
+            }
             Ok(())
         });
         let Ok(_) = taken;
-        if !fresh.is_empty() {
-            deliver(&mut fresh).await.map_err(CarrierError::Consumer)?;
+        if let Some(range) = direct.filter(|range| !range.is_empty()) {
+            deliver(&mut frame, range)
+                .await
+                .map_err(CarrierError::Consumer)?;
+        }
+        if !held.is_empty() {
+            let all = 0..held.len();
+            deliver(&mut held, all)
+                .await
+                .map_err(CarrierError::Consumer)?;
         }
     }
 }
@@ -244,8 +265,8 @@ mod tests {
                 &mut receiver,
                 far_read.take(100_000),
                 far_write,
-                async |fresh: &mut Vec<u8>| {
-                    arrived.extend_from_slice(fresh);
+                async |buffer: &mut Vec<u8>, range: Range<usize>| {
+                    arrived.extend_from_slice(&buffer[range]);
                     Ok(())
                 }
             ),
@@ -268,8 +289,8 @@ mod tests {
                 &mut receiver,
                 far_read,
                 far_write,
-                async |fresh: &mut Vec<u8>| {
-                    arrived.extend_from_slice(fresh);
+                async |buffer: &mut Vec<u8>, range: Range<usize>| {
+                    arrived.extend_from_slice(&buffer[range]);
                     Ok(())
                 },
             ),
@@ -290,7 +311,7 @@ mod tests {
                 &mut other,
                 far_read,
                 far_write,
-                async |_: &mut Vec<u8>| Ok(())
+                async |_: &mut Vec<u8>, _: Range<usize>| Ok(())
             ),
         );
         assert!(
@@ -331,8 +352,8 @@ mod tests {
             &mut receiver,
             read,
             write,
-            async |fresh: &mut Vec<u8>| {
-                arrived += fresh.len() as u64;
+            async |_: &mut Vec<u8>, range: Range<usize>| {
+                arrived += range.len() as u64;
                 Ok(())
             },
         )

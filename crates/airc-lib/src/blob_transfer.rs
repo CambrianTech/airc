@@ -420,14 +420,17 @@ impl Airc {
         let mut lane = OrderedReceiver::new(LANE, offset, RING_BYTES as u64);
         let size_bytes = reference.size_bytes;
         let mut part = Some(receiving);
-        let streamed = receive_ordered(&keys, &mut lane, wire, credits, async |fresh| {
+        let streamed = receive_ordered(&keys, &mut lane, wire, credits, async |fresh, range| {
             let lost = || std::io::Error::other("the part was lost to a failed write");
             let mut receiving = part.take().ok_or_else(lost)?;
             let bytes = std::mem::take(fresh);
-            // the write leaves the reactor and the buffer comes back for the next block
+            // the block is written from the buffer the carrier read it into, off the reactor,
+            // and the buffer comes back for the next block
             let (receiving, bytes) = tokio::task::spawn_blocking(move || {
                 let at = receiving.held();
-                receiving.append(at, &bytes).map(|_| (receiving, bytes))
+                receiving
+                    .append(at, &bytes[range])
+                    .map(|_| (receiving, bytes))
             })
             .await
             .map_err(std::io::Error::other)?

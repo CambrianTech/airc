@@ -183,6 +183,24 @@ Buffering has one owner per layer and no layer hides a queue: the producer's rin
 the carrier's send buffer (the kernel's or QUIC's, sized by its congestion window), the reassembly
 window (lane, receiver). Each is bounded and published, so a stall is attributable to one of three.
 
+**What a byte costs on the way** (Joel, 2026-12-10: "avoid extra copies, serialization,
+conversions of all kind... enums as headers, not parsed at body level"). The body is ciphertext to
+everything between the two consumers, so nothing can parse it and nothing tries: every routing
+decision reads the 26-byte header (lane, class and end as flag bits, position, length), fixed
+binary, no text. Counted in the code as of the file consumer:
+
+| Side | Touches of a payload byte | |
+|---|---|---|
+| Receive | carrier -> frame buffer (the read), opened in place, written from that same buffer | no copy of ours; the buffer is reused for the next block |
+| Send | source -> ring (the read), ring -> frame buffer (one copy), sealed in place, written | ONE copy of ours: the ring keeps what is unconfirmed so another carrier can repeat it |
+
+Still owed, named so they are not forgotten: the send-side copy goes when a block is read from
+the source straight into its frame and a re-readable source (a file, a KV block) is re-read on
+carrier loss instead of kept in a ring; a block held out of order behind a slower stripe is copied
+once (striping, C3); the three control asks of a file transfer are JSON on the addressed session
+(three a file, not per block) and their kind is a string header, which the binary envelope work
+(card 6daa53cb) replaces with an enum.
+
 **Not built and not measured:** the QUIC carrier, the WebRTC data-channel carrier, striping. The
 existing `UdpAdapter` stays what it says it is (interrupt-style events); stream traffic does not go
 through it.
