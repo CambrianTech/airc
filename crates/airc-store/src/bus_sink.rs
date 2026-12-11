@@ -752,7 +752,7 @@ fn page_rows(
 /// A read-only connection to the store file at `path`: the typed filename (`?` and `#` in a path
 /// never become connection parameters), never created, waiting as long as the pool does, and no
 /// pragma that writes. The one shape for the sink's reader pool and `open_read_only_path`.
-fn read_only_options(path: &Path) -> sea_orm::sqlx::sqlite::SqliteConnectOptions {
+pub(crate) fn read_only_options(path: &Path) -> sea_orm::sqlx::sqlite::SqliteConnectOptions {
     sea_orm::sqlx::sqlite::SqliteConnectOptions::new()
         .filename(path)
         .read_only(true)
