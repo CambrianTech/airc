@@ -21,7 +21,7 @@ use crate::lan_tcp::adapter::inner::Inner;
 pub(super) async fn dispatch_to_subscribers(inner: &Arc<Inner>, frame: Frame) {
     // 1. Snapshot under lock — drop the lock as soon as we have the
     //    sender handles we need.
-    type Target = (u64, mpsc::Sender<Result<Frame, LanTcpError>>);
+    type Target = (u64, mpsc::Sender<Result<Arc<Frame>, LanTcpError>>);
     let targets: Vec<Target> = {
         let subs = inner.subscribers.lock().await;
         subs.iter()
@@ -50,7 +50,10 @@ pub(super) async fn dispatch_to_subscribers(inner: &Arc<Inner>, frame: Frame) {
         return;
     }
 
-    // 2. Dispatch outside the lock — slow consumers no longer block
+    // 2. Wrap once — cheap pointer clone per subscriber after.
+    let frame = Arc::new(frame);
+
+    // 3. Dispatch outside the lock — slow consumers no longer block
     //    other subscribers or new registrations.
     let mut dead_ids: Vec<u64> = Vec::new();
     for (id, tx) in targets {
@@ -61,11 +64,11 @@ pub(super) async fn dispatch_to_subscribers(inner: &Arc<Inner>, frame: Frame) {
             | FrameKind::CommandResult
             | FrameKind::Addressed => {
                 // Backpressure-bearing — block on slow consumer.
-                tx.send(Ok(frame.clone())).await.map_err(|_| ())
+                tx.send(Ok(Arc::clone(&frame))).await.map_err(|_| ())
             }
             FrameKind::Event => {
                 // Lossy — drop on full subscriber buffer.
-                match tx.try_send(Ok(frame.clone())) {
+                match tx.try_send(Ok(Arc::clone(&frame))) {
                     Ok(()) => Ok(()),
                     Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
                     Err(mpsc::error::TrySendError::Closed(_)) => Err(()),
@@ -77,7 +80,7 @@ pub(super) async fn dispatch_to_subscribers(inner: &Arc<Inner>, frame: Frame) {
         }
     }
 
-    // 3. Reap dead subscribers under a brief lock.
+    // 4. Reap dead subscribers under a brief lock.
     if !dead_ids.is_empty() {
         let mut subs = inner.subscribers.lock().await;
         subs.retain(|sub| !dead_ids.contains(&sub.id));

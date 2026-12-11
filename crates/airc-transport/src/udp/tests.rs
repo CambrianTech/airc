@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use airc_core::{
@@ -66,7 +67,7 @@ async fn event_round_trips_between_two_udp_adapters() {
         .unwrap()
         .unwrap();
 
-    assert_eq!(received, outbound);
+    assert_eq!(received, Arc::new(outbound));
     assert_eq!(received.envelope.sender, alice_id);
 }
 
@@ -103,7 +104,7 @@ async fn channel_subscription_filters_udp_events() {
         .unwrap()
         .unwrap();
 
-    assert_eq!(received, right);
+    assert_eq!(received, Arc::new(right));
 }
 
 #[tokio::test]

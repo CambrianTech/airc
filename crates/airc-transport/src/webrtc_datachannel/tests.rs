@@ -216,7 +216,7 @@ async fn web_rtc_datachannel_adapter_carries_airc_event_frames() {
         .expect("stream item")
         .expect("frame result");
 
-    assert_eq!(received, frame);
+    assert_eq!(received, Arc::new(frame));
 
     offerer_pc.close().await.expect("close offerer");
     answerer_pc.close().await.expect("close answerer");

@@ -83,7 +83,7 @@ impl Session {
 pub(super) struct SubscriberHandle {
     pub(super) id: u64,
     pub(super) subscription: Subscription,
-    pub(super) tx: mpsc::Sender<Result<Frame, LanTcpError>>,
+    pub(super) tx: mpsc::Sender<Result<Arc<Frame>, LanTcpError>>,
 }
 
 /// Everything shared across the accept loop, per-connection tasks,
