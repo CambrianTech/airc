@@ -60,6 +60,7 @@ pub mod peer_trust;
 mod reader_pool;
 pub mod refresh_lock;
 pub mod retention;
+pub mod scope_contents;
 pub mod scoped_state;
 mod settling;
 pub mod sqlite;

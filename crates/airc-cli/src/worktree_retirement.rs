@@ -129,6 +129,7 @@ fn proven_terminal(path: &Path) -> Result<(String, String), String> {
     if ignored.lines().any(|file| !is_own_scope(file)) {
         return Err("worktree contains ignored files; retain until reviewed".into());
     }
+    scope_authored_nothing(path)?;
     let head = git(path, &["rev-parse", "HEAD"])?;
     Ok((branch, head))
 }
@@ -138,6 +139,33 @@ fn proven_terminal(path: &Path) -> Result<(String, String), String> {
 fn is_own_scope(file: &str) -> bool {
     file.starts_with(".airc/")
 }
+
+/// The checkout's own scope holds no event. A message published while no peer is reachable is not
+/// queued anywhere else: the author's store is its only copy until a peer pulls it, and a finished
+/// card proves nothing about that (Cormac's review of #1721). So a scope whose store holds an event,
+/// or cannot be read without writing it, keeps its checkout; a scope that authored nothing takes its
+/// unused key with it.
+fn scope_authored_nothing(path: &Path) -> Result<(), String> {
+    let store = path.join(".airc").join(SCOPE_STORE);
+    if !store.exists() {
+        return Ok(());
+    }
+    let held = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("reading the checkout's airc scope: {e}"))?
+        .block_on(airc_store::scope_contents::holds_events(&store))
+        .map_err(|e| format!("the checkout's airc scope could not be read; retained: {e}"))?;
+    if held {
+        return Err(
+            "the checkout's airc scope holds events; retained until they are pulled".into(),
+        );
+    }
+    Ok(())
+}
+
+/// The store file of a scope, as `airc-identity` and `airc-trust` name it.
+const SCOPE_STORE: &str = "events.sqlite";
 
 /// A card clone: its recovery ref is written into the mirror its objects come from, then the
 /// clone (a directory that is only this card's) is removed. Proven again just before removal.
@@ -1088,7 +1116,7 @@ mod tests {
     // 114 Merged or Closed checkouts were retained. Its scope goes with it; any other
     // ignored file beside it still keeps the checkout.
     #[test]
-    fn retires_a_checkout_whose_only_ignored_files_are_its_own_scope() {
+    fn retains_a_checkout_for_another_ignored_file_or_a_scope_that_holds_events() {
         let f = Fixture::new();
         let exclude = f
             .tree
@@ -1096,12 +1124,69 @@ mod tests {
         std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
         std::fs::write(&exclude, ".airc/\nartifact\n").unwrap();
         std::fs::create_dir_all(f.tree.join(".airc")).unwrap();
-        std::fs::write(f.tree.join(".airc/events.sqlite"), "scope").unwrap();
+        let store = f.tree.join(".airc/events.sqlite");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let opened = runtime
+            .block_on(airc_store::SqliteEventStore::open_path(&store))
+            .unwrap();
         std::fs::write(f.tree.join(".airc/identity.key"), "key").unwrap();
         std::fs::write(f.tree.join("artifact"), "valuable").unwrap();
         let error = retire(&f.tree, &f.root).unwrap_err();
         assert!(error.contains("ignored files"), "{error}");
         std::fs::remove_file(f.tree.join("artifact")).unwrap();
+        // what this catches (Cormac, #1721): a scope's store is the only copy of what was
+        // published from the checkout while no peer was reachable; a finished card does not
+        // prove a peer pulled it, so a scope holding an event keeps its checkout.
+        use airc_store::EventStore as _;
+        runtime
+            .block_on(opened.append(airc_core::TranscriptEvent {
+                event_id: airc_core::EventId::new(),
+                room_id: airc_core::RoomId::new(),
+                peer_id: airc_core::PeerId::new(),
+                client_id: airc_core::ClientId::new(),
+                kind: airc_core::TranscriptKind::Message,
+                occurred_at_ms: 1,
+                lamport: 1,
+                target: airc_core::MentionTarget::All,
+                headers: airc_core::Headers::new(),
+                body: Some(airc_core::Body::text("unpulled")),
+                attachment: None,
+                receipt: None,
+                metadata: serde_json::Value::Null,
+            }))
+            .unwrap();
+        drop(opened);
+        drop(runtime);
+        let error = retire(&f.tree, &f.root).unwrap_err();
+        assert!(error.contains("holds events"), "{error}");
+        assert!(store.exists());
+    }
+
+    #[test]
+    fn retires_a_checkout_whose_scope_authored_nothing() {
+        let f = Fixture::new();
+        let exclude = f
+            .tree
+            .join(git(&f.tree, &["rev-parse", "--git-path", "info/exclude"]).unwrap());
+        std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+        std::fs::write(&exclude, ".airc/\n").unwrap();
+        std::fs::create_dir_all(f.tree.join(".airc")).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        drop(
+            runtime
+                .block_on(airc_store::SqliteEventStore::open_path(
+                    &f.tree.join(".airc/events.sqlite"),
+                ))
+                .unwrap(),
+        );
+        drop(runtime);
+        std::fs::write(f.tree.join(".airc/identity.key"), "key").unwrap();
         retire(&f.tree, &f.root).unwrap();
         assert!(!f.tree.exists());
     }
