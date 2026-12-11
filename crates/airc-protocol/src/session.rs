@@ -142,9 +142,18 @@ pub struct StreamSession {
     open_key: ChaCha20Poly1305,
     seal_ctr: u64,
     replay: ReplayWindow,
+    /// What stream channels key themselves from (`crate::stream_channel`): its own expansion of
+    /// the handshake secret, so no channel key equals or reveals a session key.
+    exporter: [u8; 32],
+    role: SessionRole,
 }
 
 impl StreamSession {
+    /// The exporter secret and this side's role, for [`crate::stream_channel::ChannelKeys`].
+    pub(crate) fn exporter(&self) -> (&[u8; 32], SessionRole) {
+        (&self.exporter, self.role)
+    }
+
     /// Derive a session from the handshake's shared secret. `transcript` binds
     /// the keys to the specific handshake (the ephemeral pubkeys + peer ids) so
     /// a key can't be lifted to a different session. Both peers pass the SAME
@@ -157,6 +166,7 @@ impl StreamSession {
         let hk = Hkdf::<Sha256>::new(Some(transcript), shared);
         let key_i2r = expand_key(&hk, b"airc stream v1 i2r")?;
         let key_r2i = expand_key(&hk, b"airc stream v1 r2i")?;
+        let exporter = expand_key(&hk, b"airc stream v1 exporter")?;
         let (seal_bytes, open_bytes) = match role {
             SessionRole::Initiator => (key_i2r, key_r2i),
             SessionRole::Responder => (key_r2i, key_i2r),
@@ -166,6 +176,8 @@ impl StreamSession {
             open_key: ChaCha20Poly1305::new(Key::from_slice(&open_bytes)),
             seal_ctr: 0,
             replay: ReplayWindow::default(),
+            exporter,
+            role,
         })
     }
 
@@ -221,7 +233,7 @@ impl StreamSession {
     }
 }
 
-fn expand_key(hk: &Hkdf<Sha256>, info: &[u8]) -> Result<[u8; 32], SessionError> {
+pub(crate) fn expand_key(hk: &Hkdf<Sha256>, info: &[u8]) -> Result<[u8; 32], SessionError> {
     let mut okm = [0u8; 32];
     // HKDF-Expand only errors when the output exceeds 255×HashLen; 32 bytes is
     // one SHA-256 block, so this is unreachable — but propagate rather than

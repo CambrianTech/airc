@@ -31,6 +31,8 @@ airc-ipc = { path = "../airc-ipc" }
 # socket_path: 16-char account key namespacing the machine-singular socket
 sha2 = "0.10"
 airc-protocol = { path = "../airc-protocol" }
+# the stream channel's pump: a file transfer rides a lane (blob_transfer, stream_open)
+airc-stream = { path = "../airc-stream" }
 # A submission built whole in a unit test (its artifact is a blob reference).
 airc-blobs = { path = "../airc-blobs" }
 airc-wire = { path = "../airc-wire" }
@@ -56,11 +58,11 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "1"
-tokio = { version = "1", features = ["rt", "sync", "time", "macros", "process"] }
+tokio = { version = "1", features = ["rt", "sync", "time", "macros", "process", "net", "fs", "io-util"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 rtc = "0.20.0-alpha.1"
 rtc-media = "0.20.0-alpha.1"
-uuid = { version = "1", features = ["v4", "v5"] }
+uuid = { version = "1", features = ["v4", "v5", "v7"] }
 webrtc = { version = "0.20.0-alpha.1", default-features = false, features = ["runtime-tokio"] }
 
 [features]

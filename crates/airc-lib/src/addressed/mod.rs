@@ -265,6 +265,21 @@ impl crate::Airc {
         self.inner.addressed.sessions.reset();
     }
 
+    /// The keys of stream channel `channel` with `peer`, derived where their session lives.
+    pub(crate) fn channel_keys(
+        &self,
+        peer: airc_core::PeerId,
+        channel: uuid::Uuid,
+        cipher: airc_protocol::stream_channel::ChannelCipher,
+    ) -> Result<airc_protocol::stream_channel::ChannelKeys, crate::stream_open::ChannelRefusal>
+    {
+        self.inner
+            .addressed
+            .sessions
+            .channel_keys(peer, channel, cipher)
+            .map_err(|_| crate::stream_open::ChannelRefusal::NoSession)
+    }
+
     /// Every payload addressed to this identity, from any peer, in any room.
     pub async fn addressed_inbox(
         &self,

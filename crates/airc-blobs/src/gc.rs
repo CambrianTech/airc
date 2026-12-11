@@ -78,7 +78,12 @@ pub fn run<P: AsRef<Path>>(root: P, policy: &RetentionPolicy) -> Result<GcReport
         for blob_entry in inner {
             let blob_entry = blob_entry.map_err(|e| BlobError::Io(format!("dir entry: {e}")))?;
             let blob_path = blob_entry.path();
-            if blob_path.extension().and_then(|s| s.to_str()) != Some("blob") {
+            // A `.part` (a transfer not yet whole, `transfer.rs`) is stored bytes like a blob:
+            // one being appended to has a fresh mtime, an abandoned one ages out with the rest.
+            if !matches!(
+                blob_path.extension().and_then(|s| s.to_str()),
+                Some("blob" | "part")
+            ) {
                 // Skip .tmp.* files (in-flight writes) + anything else
                 continue;
             }
@@ -223,6 +228,45 @@ mod tests {
 
     /// What this catches: age-based deletion removes only blobs older
     /// than max_age. Pins the cutoff math.
+    /// What this catches: a transfer that broke and never resumed leaving its part on disk
+    /// forever (parts were invisible to GC), while a part still being appended to survives.
+    #[test]
+    fn gc_ages_out_an_abandoned_part_and_keeps_a_live_one() {
+        let root = fresh_root();
+        let store = FsStore::new(&root).expect("new");
+        let abandoned = crate::MediaRef {
+            hash: crate::ContentHash::from_bytes(b"abandoned"),
+            size_bytes: 9,
+            mime: None,
+        };
+        let live = crate::MediaRef {
+            hash: crate::ContentHash::from_bytes(b"live file"),
+            size_bytes: 9,
+            mime: None,
+        };
+        for reference in [&abandoned, &live] {
+            let crate::Arrival::Receiving(mut part) =
+                store.receive(reference.clone()).expect("receive")
+            else {
+                panic!("test: nothing held yet")
+            };
+            part.append(0, b"abcd").expect("append");
+        }
+        let abandoned_part = store_path_for(&root, &abandoned.hash).with_extension("part");
+        let live_part = store_path_for(&root, &live.hash).with_extension("part");
+        set_mtime_seconds_ago(&abandoned_part, 3600);
+        let policy = RetentionPolicy {
+            max_age: Some(Duration::from_secs(60)),
+            ..Default::default()
+        };
+        let report = run(&root, &policy).expect("gc");
+        assert_eq!(
+            (report.scanned, report.deleted, report.bytes_freed),
+            (2, 1, 4)
+        );
+        assert!(!abandoned_part.exists() && live_part.exists());
+    }
+
     #[test]
     fn gc_age_deletes_only_older_than_cutoff() {
         let root = fresh_root();

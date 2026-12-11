@@ -294,6 +294,27 @@ impl SessionManager {
         Ok(session.seal(aad, plaintext)?)
     }
 
+    /// The keys of stream channel `channel` with `peer`, from the session they already hold: no
+    /// new handshake. `channel` is minted fresh by whoever opens it, and never reused.
+    pub fn channel_keys(
+        &self,
+        peer: PeerId,
+        channel: uuid::Uuid,
+        cipher: crate::stream_channel::ChannelCipher,
+    ) -> Result<crate::stream_channel::ChannelKeys, SessionManagerError> {
+        let state = self
+            .peers
+            .get(&peer)
+            .ok_or(SessionManagerError::NoSession)?;
+        let session = state
+            .session
+            .as_ref()
+            .ok_or(SessionManagerError::NoSession)?;
+        Ok(crate::stream_channel::ChannelKeys::derive(
+            session, channel, cipher,
+        )?)
+    }
+
     /// Open a sealed frame from `peer` (requires an established session).
     pub fn open_from(
         &self,

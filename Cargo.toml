@@ -5,6 +5,7 @@ members = [
     "crates/airc-diagnostics",
     "crates/airc-blobs",
     "crates/airc-protocol",
+    "crates/airc-stream",
     "crates/airc-transport",
     "crates/airc-store",
     "crates/airc-bus",

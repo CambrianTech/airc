@@ -32,10 +32,12 @@ use serde::{Deserialize, Serialize};
 pub mod fs;
 pub mod gc;
 pub mod hash;
+pub mod transfer;
 
 pub use fs::FsStore;
 pub use gc::{run as gc_run, GcReport, RetentionPolicy};
 pub use hash::ContentHash;
+pub use transfer::{Arrival, Receiving};
 
 // ─── Errors ───────────────────────────────────────────────────────────
 
@@ -72,6 +74,13 @@ pub enum BlobError {
     SizeMismatch {
         expected_bytes: u64,
         actual_bytes: u64,
+    },
+    /// A block offered or asked for at an offset the transfer is not at. Nothing changed; the
+    /// caller continues from `expected_offset`.
+    #[error("blob block at offset {offered_offset}, the transfer is at {expected_offset}")]
+    OutOfOrder {
+        expected_offset: u64,
+        offered_offset: u64,
     },
 
     /// Underlying I/O error. Backend-agnostic carrier for the
