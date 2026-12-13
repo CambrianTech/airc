@@ -54,6 +54,17 @@ pub(crate) fn zero_transcript_cursor() -> TranscriptCursor {
 /// True iff `left` is strictly before `right` in transcript order —
 /// lamport first, event_id tiebreaker. Same total order the stores
 /// page by.
+/// With nothing after a snapshot's cursor, whether the snapshot is still the
+/// log's state: the tip is its cursor, or after it (an event landed between
+/// the two reads, which the next read folds in). A missing tip, or one before
+/// the cursor, is a rewound or wiped log.
+pub(crate) fn snapshot_holds_at_tip(
+    cursor: &TranscriptCursor,
+    tip: Option<&TranscriptCursor>,
+) -> bool {
+    tip.is_some_and(|tip| tip == cursor || cursor_strictly_before(cursor, tip))
+}
+
 pub(crate) fn cursor_strictly_before(left: &TranscriptCursor, right: &TranscriptCursor) -> bool {
     left.lamport < right.lamport
         || (left.lamport == right.lamport && left.event_id.0 < right.event_id.0)
@@ -459,5 +470,27 @@ mod tests {
         assert!(cursor_strictly_before(&b, &b_tie));
         assert!(!cursor_strictly_before(&b, &b));
         assert!(!cursor_strictly_before(&b, &a));
+    }
+
+    // what this catches: a tip that moved past the snapshot between the board
+    // read's two queries treated as a rewound log, so a busy room replayed from
+    // event zero on most reads (the M5's core, 2026-12-12); a rewound or wiped
+    // log must still be refused.
+    #[test]
+    fn a_snapshot_holds_at_or_behind_the_tip_never_past_it() {
+        let at = |lamport| TranscriptCursor {
+            lamport,
+            event_id: EventId::from_u128(7),
+        };
+        assert!(snapshot_holds_at_tip(&at(42), Some(&at(42))), "at the tip");
+        assert!(
+            snapshot_holds_at_tip(&at(42), Some(&at(43))),
+            "an event landed after it"
+        );
+        assert!(
+            !snapshot_holds_at_tip(&at(42), Some(&at(41))),
+            "the log rewound below it"
+        );
+        assert!(!snapshot_holds_at_tip(&at(42), None), "the log was wiped");
     }
 }
