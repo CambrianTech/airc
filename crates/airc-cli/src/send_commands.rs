@@ -96,13 +96,12 @@ fn format_send_receipt(
         } else {
             format!("{connected_lan_peers} ")
         };
+        // The same facts as one short line: every agent paid ~400 characters of
+        // prose on every send (airc#1729), the reasons for which live here.
         format!(
             "queued to {channel_name} ({channel_id}) — live to {count}{peers} now; \
-             delivery is asynchronous and confirmed by ACK, not by this line \
-             (run `airc doctor --health` for the delivery ledger). \
-             {enrolled_peers} peer(s) are enrolled in this scope's address book, \
-             which is not this room's audience — do not read it as a reach ratio. \
-             Any scope tailing this channel on this machine also receives it."
+             delivery is asynchronous, by ACK (`airc doctor --health`); \
+             {enrolled_peers} enrolled, not this room's audience"
         )
     }
 }
@@ -616,6 +615,11 @@ mod tests {
             line.contains("not this room's audience"),
             "must disclaim the address book explicitly: {line}"
         );
+        // ...in one short line: every agent reads it on every send (airc#1729).
+        assert!(
+            line.chars().count() < 180,
+            "a healthy receipt is one short line: {line}"
+        );
         // And it must point at the ACK ledger, which is what delivery actually
         // means (#280: delivery is a returned ack, never a connection's existence).
         assert!(
@@ -692,7 +696,7 @@ mod tests {
             "the live-link count is still reported: {line}"
         );
         assert!(
-            line.contains("42 peer(s) are enrolled"),
+            line.contains("42 enrolled"),
             "the address-book size is still reported, as its own fact: {line}"
         );
         assert!(
