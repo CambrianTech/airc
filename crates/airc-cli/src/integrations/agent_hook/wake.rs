@@ -19,44 +19,33 @@ use fs2::FileExt;
 use super::{compose, consumer_id, io, prepare, HookOptions, HookRuntime};
 use crate::client_id::current_client_id;
 
-/// Whether a wake holds this consumer's lock.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Wake {
-    Armed,
-    NotArmed,
+/// Arms this consumer's wake: the lock held for as long as the returned file lives, or `None` when
+/// another wake already holds it (this session is armed; a second would only duplicate it).
+fn arm(home: &Path, consumer: &str) -> Result<Option<File>, Box<dyn std::error::Error>> {
+    let file = open_lock(home, consumer)?;
+    match file.try_lock_exclusive() {
+        Ok(()) => Ok(Some(file)),
+        Err(error) if error.kind() == fs2::lock_contended_error().kind() => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
-impl Wake {
-    /// Read by trying the lock: one we can take is one no wake holds. Never left held.
-    pub(super) fn of(home: &Path, consumer: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        let file = open_lock(home, consumer)?;
-        match file.try_lock_exclusive() {
-            Ok(()) => {
-                file.unlock()?;
-                Ok(Self::NotArmed)
-            }
-            Err(error) if error.kind() == fs2::lock_contended_error().kind() => Ok(Self::Armed),
-            Err(error) => Err(error.into()),
-        }
-    }
+/// The wake's exit when something reached the session: code 2, which Claude Code's `asyncRewake`
+/// turns into a wake carrying the stderr line already printed.
+#[derive(Debug)]
+pub struct WokeSession;
 
-    /// The line a turn shows when the consumer has no wake, naming the one command that arms it.
-    /// `client` is the session's identity as the hook knows it: the wake must read the same
-    /// consumer the hooks and the stop gate deliver to, so the command binds it explicitly.
-    pub(super) fn line(self, runtime: &HookRuntime, client: Option<&str>) -> Option<String> {
-        let bind = client.map_or_else(String::new, |client| {
-            format!(" --client {}", serde_json::json!(client))
-        });
-        match self {
-            Self::Armed => None,
-            Self::NotArmed => Some(format!(
-                "AIRC wake is not armed for this session, so a message addressed to you waits until \
-                 your next turn. Arm it: run `airc {} wake{bind}` as a background command. It exits \
-                 on the next message addressed to you, which wakes you; arm it again after.",
-                runtime.verb
-            )),
-        }
+impl std::fmt::Display for WokeSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the session was woken")
     }
+}
+
+impl std::error::Error for WokeSession {}
+
+/// `main`'s exit code for a wake that woke its session.
+pub fn command_exit_code(error: &(dyn std::error::Error + 'static)) -> Option<u8> {
+    error.is::<WokeSession>().then_some(2)
 }
 
 fn lock_path(home: &Path, consumer: &str) -> PathBuf {
@@ -85,87 +74,70 @@ fn open_lock(home: &Path, consumer: &str) -> Result<File, Box<dyn std::error::Er
         .open(path)?)
 }
 
-/// Why a wake ended. Every ending is a wake: the session reads its digest next.
-#[derive(Debug, PartialEq, Eq)]
-enum WakeEnd {
-    Woke(AddressedWake),
-    AlreadyArmed,
-}
-
-impl WakeEnd {
-    fn line(&self) -> String {
-        match self {
-            Self::Woke(AddressedWake::Addressed { from, .. }) => {
-                format!(
-                    "airc wake: a message addressed to you arrived from {from}; read your digest"
-                )
-            }
-            Self::Woke(AddressedWake::Lagged) => {
-                "airc wake: the live feed lagged; read your digest for what was missed".into()
-            }
-            Self::Woke(AddressedWake::FeedClosed) => {
-                "airc wake: the daemon's feed closed; run `airc join`".into()
-            }
-            Self::AlreadyArmed => "airc wake: already armed for this session".into(),
+/// Why a wake woke its session: the line the session reads.
+fn woke_line(woke: &AddressedWake) -> String {
+    match woke {
+        AddressedWake::Addressed { from, .. } => {
+            format!("airc wake: a message addressed to you arrived from {from}; read your digest")
         }
+        AddressedWake::Lagged => {
+            "airc wake: the live feed lagged; read your digest for what was missed".into()
+        }
+        AddressedWake::FeedClosed => "airc wake: the daemon's feed closed; run `airc join`".into(),
     }
 }
 
-/// `airc <runtime>-hook wake`: wait for the first event addressed to this consumer, then exit.
-/// `client` is the session the hook named (`--client`), else this process's own identity.
+/// `airc <runtime>-hook wake`, the Stop hook's background wake: wait for the first event addressed
+/// to this session, print why on stderr and exit 2 (`WokeSession`), which wakes it. The session is
+/// the one the hook's stdin names, as for every other hook.
 pub async fn run_wake(
     runtime: &HookRuntime,
     home: &Path,
-    named: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let client = match named {
-        Some(client) => Some(client),
-        None => current_client_id()?,
-    };
+    let input = io::drain_stdin(runtime)?;
+    let client = input.session.or(current_client_id()?);
     let consumer = consumer_id(runtime, client.as_deref());
     // The order closes every gap (Codex on 4768de58): subscribed first, so nothing published from
-    // here on is missed; armed (the lock) only once subscribed, so a stop hook that sees the wake
-    // armed can trust it hears; then the backlog, so a message that arrived before the
-    // subscription, after a stop hook looked, still wakes the session.
+    // here on is missed; armed (the lock) only once subscribed, so a stop gate that delivered
+    // before can trust the wake hears what follows; then the backlog, so a message that arrived
+    // before the subscription still wakes the session.
     let airc = crate::commands::attached_airc(home).await?;
     let mut addressed = airc.addressed_feed(client.as_deref()).await?;
-    let lock = open_lock(home, &consumer)?;
-    let end = match lock.try_lock_exclusive() {
-        Err(error) if error.kind() == fs2::lock_contended_error().kind() => WakeEnd::AlreadyArmed,
-        Err(error) => return Err(error.into()),
-        Ok(()) => match airc
-            .addressed_undelivered(&consumer, client.as_deref())
-            .await?
-        {
-            Some(already) => WakeEnd::Woke(already),
-            None => {
-                // While armed the session is present, as a joined session is (the join's own beat).
-                let presence = airc
-                    .start_agent_heartbeat_with_metadata(
-                        runtime.presence,
-                        client.clone(),
-                        std::env::current_dir()
-                            .ok()
-                            .map(|dir| dir.display().to_string()),
-                        None,
-                        airc_lib::agent_heartbeat::DEFAULT_HEARTBEAT_INTERVAL,
-                    )
-                    .await?;
-                let woke = addressed.next().await;
-                presence.stop().await;
-                WakeEnd::Woke(woke)
-            }
-        },
+    let Some(_armed) = arm(home, &consumer)? else {
+        return Ok(());
     };
-    let mut output = std::io::stdout().lock();
-    writeln!(output, "{}", end.line())?;
+    let woke = match airc
+        .addressed_undelivered(&consumer, client.as_deref())
+        .await?
+    {
+        Some(already) => already,
+        None => {
+            // While armed the session is present, as a joined session is (the join's own beat).
+            let presence = airc
+                .start_agent_heartbeat_with_metadata(
+                    runtime.presence,
+                    client.clone(),
+                    std::env::current_dir()
+                        .ok()
+                        .map(|dir| dir.display().to_string()),
+                    None,
+                    airc_lib::agent_heartbeat::DEFAULT_HEARTBEAT_INTERVAL,
+                )
+                .await?;
+            let woke = addressed.next().await;
+            presence.stop().await;
+            woke
+        }
+    };
+    let mut output = std::io::stderr().lock();
+    writeln!(output, "{}", woke_line(&woke))?;
     output.flush()?;
-    Ok(())
+    Err(WokeSession.into())
 }
 
 /// `airc <runtime>-hook stop`: the agent is about to go idle. Hand over what is addressed and
-/// undelivered, so it is answered now rather than at the next prompt; with nothing addressed and no
-/// wake armed, ask once for one. A second stop in the same idle (`stop_hook_active`) is never held.
+/// undelivered, so it is answered now rather than at the next prompt. The wake this idle needs is
+/// the Stop's own background hook (`run_wake`), never the agent's to arm.
 pub async fn run_stop(
     runtime: &HookRuntime,
     home: &Path,
@@ -181,7 +153,7 @@ pub async fn run_stop(
         .live_events()
         .iter()
         .any(|event| me.is_addressed(event));
-    let reason = if addressed {
+    if addressed {
         let (context, live_end) =
             compose(runtime, &airc, &mut turn, client.as_deref(), options, None).await?;
         let held = context
@@ -190,15 +162,8 @@ pub async fn run_stop(
             io::print_stop_block(reason)?;
         }
         turn.acknowledge(live_end, held.is_some()).await?;
-        return Ok(());
-    } else if input.stop_hook_active {
-        None
     } else {
-        Wake::of(home, &consumer)?.line(runtime, client.as_deref())
-    };
-    turn.acknowledge(0, false).await?;
-    if let Some(reason) = reason {
-        io::print_stop_block(&reason)?;
+        turn.acknowledge(0, false).await?;
     }
     Ok(())
 }
@@ -207,22 +172,28 @@ pub async fn run_stop(
 mod tests {
     use super::*;
 
-    // what this catches: a consumer reported as armed when nothing holds its wake (the agent
-    // would idle deaf), or as unarmed while a wake waits (it would be told to arm a second).
+    // what this catches: a second wake armed for a session that has one (every Stop starts a
+    // wake, so it must exit at once), or one session's wake silencing another's.
     #[test]
-    fn a_wake_is_armed_exactly_while_its_lock_is_held() {
+    fn one_wake_is_armed_per_session_while_it_lives() {
         let home = tempfile::tempdir().unwrap();
         let consumer = "claude-hook:claude:session-1";
-        assert_eq!(Wake::of(home.path(), consumer).unwrap(), Wake::NotArmed);
-        let held = open_lock(home.path(), consumer).unwrap();
-        held.try_lock_exclusive().unwrap();
-        assert_eq!(Wake::of(home.path(), consumer).unwrap(), Wake::Armed);
-        assert_eq!(
-            Wake::of(home.path(), "claude-hook:claude:session-2").unwrap(),
-            Wake::NotArmed,
-            "each consumer has its own wake"
+        let first = arm(home.path(), consumer).unwrap();
+        assert!(first.is_some());
+        assert!(
+            arm(home.path(), consumer).unwrap().is_none(),
+            "already armed"
         );
-        held.unlock().unwrap();
-        assert_eq!(Wake::of(home.path(), consumer).unwrap(), Wake::NotArmed);
+        assert!(
+            arm(home.path(), "claude-hook:claude:session-2")
+                .unwrap()
+                .is_some(),
+            "each session has its own wake"
+        );
+        drop(first);
+        assert!(
+            arm(home.path(), consumer).unwrap().is_some(),
+            "re-armed after it exits"
+        );
     }
 }

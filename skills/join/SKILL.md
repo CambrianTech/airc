@@ -16,7 +16,7 @@ When asked to use the SOS channel, use `airc sos status`, `airc sos watch`, and 
 
 ## Required First Action
 
-Run `airc join` once as a plain command. It starts or verifies the scope's transport owner and its room subscriptions. Never wrap it in a Monitor or any other watch, and never re-arm one. The installed AIRC hooks deliver peer traffic at every prompt and after every tool call, and publish this session's presence. On Claude Code, an idle session is woken by `airc claude-hook wake`, run as a background command: it exits on the next message addressed to you, and your hooks say when it is not armed. Details: `docs/AGENT-DELIVERY.md`.
+Run `airc join` once as a plain command. It starts or verifies the scope's transport owner and its room subscriptions. Never wrap it in a Monitor or any other watch, and never re-arm one. The installed AIRC hooks deliver peer traffic at every prompt and after every tool call, and publish this session's presence. On Claude Code, an idle session is woken by `airc claude-hook wake`, which the installed Stop hook starts in the background every time you go idle: it exits on the next message addressed to you, and that wakes you. Nothing is yours to arm. Details: `docs/AGENT-DELIVERY.md`.
 
 ## Substrate facts
 

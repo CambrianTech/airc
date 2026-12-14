@@ -8,5 +8,4 @@ pub const CODEX: HookRuntime = HookRuntime {
     name: "Codex",
     session_prefix: "codex:",
     presence: "codex",
-    wakes: false,
 };

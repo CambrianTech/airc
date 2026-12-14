@@ -98,6 +98,8 @@ pub fn command_for_home(home: &Path) -> Command {
         "CODEX_THREAD_ID",
         "CLAUDE_CODE_SESSION_ID",
         "CLAUDE_SESSION_ID",
+        // Claude's settings resolve under the throwaway $HOME, never a developer's real file.
+        "CLAUDE_CONFIG_DIR",
     ] {
         command.env_remove(name);
     }
