@@ -56,6 +56,8 @@ pub struct SqliteDurableSink {
     custody: crate::custody::WriteGate,
     /// The file's write gate, shared by every handle on it in this process ([`crate::write_gate`]).
     gate: std::sync::Arc<crate::write_gate::FileGate>,
+    /// What every append derives in its own transaction ([`crate::append_derivation`]).
+    derivations: crate::Derivations,
 }
 
 impl SqliteDurableSink {
@@ -158,6 +160,7 @@ impl SqliteDurableSink {
             readers,
             custody,
             gate,
+            derivations: crate::Derivations::default(),
         })
     }
 
@@ -175,6 +178,13 @@ impl SqliteDurableSink {
         Ok(crate::write_gate::Write::new(
             &self.gate, queued, entered, epoch, true, turn, ticket,
         ))
+    }
+
+    /// This sink with `derivations` run in every append's transaction. The daemon's sink derives
+    /// the work board's rows; a store without derivations stores events only.
+    pub fn deriving(mut self, derivations: crate::Derivations) -> Self {
+        self.derivations = derivations;
+        self
     }
 
     /// Open a file-backed durable tier from a filesystem path. Keeps
@@ -217,6 +227,7 @@ impl SqliteDurableSink {
             custody: crate::custody::WriteGate::new(crate::custody::Admission::Unmanaged)
                 .map_err(BusError::sink_source)?,
             gate: crate::write_gate::unshared(),
+            derivations: crate::Derivations::default(),
         })
     }
 
@@ -264,6 +275,32 @@ impl DurableSink for SqliteDurableSink {
             .map(|e| to_active_model(e))
             .collect::<Result<Vec<_>, _>>()?;
         let txn = self.db.begin().await.map_err(sink)?;
+        // What this append stores, for its derivations: an event already in the log is a replay.
+        let inserted = if self.derivations.is_empty() {
+            Vec::new()
+        } else {
+            // bounded: the primary keys of this append's own batch
+            let stored: std::collections::HashSet<uuid::Uuid> = bus_event::Entity::find()
+                .select_only()
+                .column(bus_event::Column::EventId)
+                .filter(
+                    bus_event::Column::EventId.is_in(events.iter().map(|e| e.event_id.as_uuid())),
+                )
+                .into_tuple::<uuid::Uuid>()
+                .all(&txn)
+                .await
+                .map_err(sink)?
+                .into_iter()
+                .collect();
+            let mut seen = std::collections::HashSet::new();
+            let mut inserted: Vec<&Envelope> = events
+                .iter()
+                .copied()
+                .filter(|e| !stored.contains(&e.event_id.as_uuid()) && seen.insert(e.event_id))
+                .collect();
+            inserted.sort_by_key(|e| (e.seq.epoch, e.seq.counter, e.event_id.as_uuid()));
+            inserted
+        };
         match bus_event::Entity::insert_many(actives)
             .on_conflict(
                 OnConflict::column(bus_event::Column::EventId)
@@ -284,6 +321,10 @@ impl DurableSink for SqliteDurableSink {
         )
         .await
         .map_err(sink)?;
+        self.derivations
+            .run(&txn, &inserted)
+            .await
+            .map_err(BusError::SinkSource)?;
         txn.commit().await.map_err(sink)
     }
 
@@ -791,6 +832,9 @@ fn has_windows_drive_prefix(path: &str) -> bool {
     let bytes = path.as_bytes();
     bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic()
 }
+
+mod gated;
+pub use gated::Gated;
 
 #[cfg(test)]
 mod tests;

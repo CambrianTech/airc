@@ -19,12 +19,12 @@ use airc_core::scoped_state::{ScopeRef, PEER_IDENTITY_STATE_KEY};
 use airc_core::{Body, ClientId, PeerId, RoomId};
 use airc_ipc::request::{
     AddPeerRequest, InboxRequest, IpcCursor, IpcTarget, PeerIdentityCardRequest, PresenceRequest,
-    PublishRequest, RemovePeerRequest, Request, RoomTipRequest, SendRequest,
+    PublishRequest, RemovePeerRequest, Request, RoomTipRequest, SendRequest, WorkBoardRequest,
 };
 use airc_ipc::response::{
     InboxResponse, IpcIdentityCard, IpcRoomInfo, PeerEntry, PeerIdentityCardResponse,
     PeersResponse, PresenceResponse, PublishResponse, Response, RoomTipResponse, RoomsResponse,
-    RouteEndpointsResponse, StatusResponse,
+    RouteEndpointsResponse, StatusResponse, WorkBoardResponse, WorkBoardRows,
 };
 use bytes::Bytes;
 
@@ -79,6 +79,7 @@ pub async fn dispatch(state: Arc<DaemonState>, request: Request) -> Response {
         Request::ScanInbox(scan) => handle_scan_inbox(state, scan).await,
         Request::CountInbox(count) => handle_count_inbox(state, count).await,
         Request::RoomTip(tip) => handle_room_tip(state, tip).await,
+        Request::WorkBoard(request) => handle_work_board(&state, request).await,
         Request::Presence(request) => handle_presence(&state, request),
         Request::PeerIdentityCard(req) => handle_peer_identity_card(state, req).await,
         Request::Attach(_) => Response::Error {
@@ -418,6 +419,29 @@ async fn handle_room_tip(state: Arc<DaemonState>, request: RoomTipRequest) -> Re
         }),
         Err(error) => Response::Error {
             message: format!("room_tip: {error}"),
+        },
+    }
+}
+
+/// #1731: a room's work board selected from the rows the sink derives, in one read snapshot;
+/// a room whose rows are rebuilding says so, typed.
+async fn handle_work_board(state: &DaemonState, request: WorkBoardRequest) -> Response {
+    // The router writes behind its ring: wait for every write published before this read (a
+    // client's own `work close` included) to reach the sink and its rows.
+    if let Err(error) = state.router.written().await {
+        return Response::Error {
+            message: format!("work_board: {error}"),
+        };
+    }
+    match airc_work_store::read_board(&state.work_rows.sink, request.channel).await {
+        Ok(airc_work_store::BoardRead::Live(rows)) => Response::WorkBoard(WorkBoardResponse {
+            board: WorkBoardRows::Live(rows),
+        }),
+        Ok(airc_work_store::BoardRead::Rebuilding) => Response::WorkBoard(WorkBoardResponse {
+            board: WorkBoardRows::Rebuilding,
+        }),
+        Err(error) => Response::Error {
+            message: format!("work_board: {error}"),
         },
     }
 }

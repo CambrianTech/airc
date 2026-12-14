@@ -25,6 +25,10 @@ pub enum BusError {
     /// marked lagged (§3.5). Not fatal — the subscriber resumes from the sink.
     #[error("subscriber lagged behind the live stream")]
     Lagged,
+
+    /// The router's write-behind is gone, so a barrier on its commits can never be met.
+    #[error("the router's write-behind stopped")]
+    WriteBehindStopped,
 }
 
 /// Crate result alias.

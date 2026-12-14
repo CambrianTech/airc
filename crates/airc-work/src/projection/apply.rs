@@ -54,7 +54,18 @@ impl WorkBoardProjection {
         Self::default()
     }
 
+    /// Applies one event to exactly the records it [touches](crate::WorkEvent::touches): the same
+    /// working-set fold a store runs ([`super::fold`]), so the in-memory board and the tables cannot
+    /// differ. An error leaves the board unchanged.
     pub fn apply(&mut self, event: &WorkEvent) -> Result<(), ProjectionError> {
+        let touches = event.touches();
+        let after = Self::folded(self.records(&touches), &touches, event)?;
+        self.stored(&touches, after);
+        Ok(())
+    }
+
+    /// The fold's rules, over a working set holding the records the event touches.
+    pub(super) fn apply_records(&mut self, event: &WorkEvent) -> Result<(), ProjectionError> {
         match event {
             WorkEvent::CardCreated(e) => self.apply_card_created(e),
             WorkEvent::CardUpdated(e) => self.apply_card_updated(e),
@@ -201,6 +212,7 @@ impl WorkBoardProjection {
     }
 
     pub fn card(&self, card_id: WorkCardId) -> Option<&WorkCard> {
+        self.reading(super::RecordKind::Card, |t| t.cards.contains(&card_id));
         self.cards.get(&card_id)
     }
 
@@ -723,7 +735,7 @@ impl WorkBoardProjection {
 
     fn apply_agent_availability_reported(&mut self, e: &AgentAvailabilityReported) {
         self.agent_availability.insert(
-            format!("{}:{}", e.repo, e.peer),
+            super::touches::agent_availability_key(e),
             AgentAvailabilityRecord {
                 report: e.clone(),
                 expires_at_ms: e.reported_at_ms + e.ttl_ms,

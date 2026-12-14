@@ -35,7 +35,7 @@ pub(crate) enum SqliteOnly {
     IncrementalVacuum(u64),
     /// `EXPLAIN QUERY PLAN` of an ORM-built statement: how SQLite will run it
     /// (which index a scan searches). One row per plan step, column `detail`.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-fixtures"))]
     QueryPlan(Statement),
 }
 
@@ -60,7 +60,7 @@ pub(crate) async fn sqlite_only(
         SqliteOnly::WalCheckpointTruncate => sql("PRAGMA wal_checkpoint(TRUNCATE)".into()),
         SqliteOnly::WalCheckpointPassive => sql("PRAGMA wal_checkpoint(PASSIVE)".into()),
         SqliteOnly::IncrementalVacuum(pages) => sql(format!("PRAGMA incremental_vacuum({pages})")),
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-fixtures"))]
         SqliteOnly::QueryPlan(built) => Statement {
             sql: format!("EXPLAIN QUERY PLAN {}", built.sql),
             values: built.values,
@@ -85,7 +85,7 @@ pub(crate) async fn pragma_u64(
 }
 
 /// The plan steps of an ORM-built statement, for index evidence in tests.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-fixtures"))]
 pub(crate) async fn query_plan(
     db: &impl ConnectionTrait,
     built: Statement,

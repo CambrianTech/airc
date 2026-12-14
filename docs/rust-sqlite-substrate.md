@@ -260,19 +260,28 @@ CREATE TABLE files (
   created_at_ms INTEGER NOT NULL
 );
 
-CREATE TABLE queue_cards (
-  repo TEXT NOT NULL,
-  issue_number INTEGER NOT NULL,
-  status TEXT NOT NULL,
-  owner TEXT,
-  branch TEXT,
-  priority TEXT,
-  next_action TEXT,
-  evidence TEXT,
-  last_event_id TEXT REFERENCES events(event_id),
-  updated_at_ms INTEGER NOT NULL,
-  raw_json BLOB NOT NULL,
-  PRIMARY KEY(repo, issue_number)
+CREATE TABLE work_cards (
+  room_id BLOB NOT NULL,
+  card_id BLOB NOT NULL,
+  state INTEGER NOT NULL,           -- CardState, typed rank
+  priority INTEGER NOT NULL,        -- p0 = 0 .. p3 = 3
+  owner BLOB,
+  claim_id BLOB,
+  claim_generation INTEGER NOT NULL,
+  lease_expires_at_ms INTEGER,
+  activity_at_ms INTEGER NOT NULL,  -- card activity; a lease renewal never moves it
+  record BLOB NOT NULL,             -- the WorkCard, CBOR
+  PRIMARY KEY(room_id, card_id)
+);
+
+CREATE INDEX work_cards_listing_idx
+  ON work_cards(room_id, state, priority, activity_at_ms DESC, card_id);
+
+CREATE TABLE work_projection_cursors (
+  room_id BLOB PRIMARY KEY,
+  epoch INTEGER NOT NULL,
+  counter INTEGER NOT NULL,
+  event_id BLOB NOT NULL
 );
 
 CREATE TABLE health_samples (
@@ -287,6 +296,56 @@ CREATE TABLE health_samples (
 
 Projection tables are caches. They can be rebuilt from `events`. If a projection
 cannot be rebuilt, it is the wrong abstraction.
+
+### The work board is rows, selected by the database
+
+Measured on the M5 2026-12-13: each resident's board was a 1-2.6 MB JSON snapshot per scope (Atlas held
+656 of them), parsed whole, resumed by replay, rewritten whole and filtered in Rust; claim heartbeats were
+~2,800 of the last 3,000 rows in the busiest board room. The board is now rows (#1731):
+
+- **Tables.** `work_cards` (one row per card: room, card id, state, priority, owner, claim id, lease
+  expiry, activity time, the card it reviews, and its CBOR `record`), `work_records` (every other keyed
+  record by kind code and CBOR key: lanes, workspaces, pressure, pending drains, repo tracking, pull
+  requests, manager hats, availability, submission reviews, review rejections and requests) and
+  `work_history` (the append-only drain and hygiene histories, in order). Kind and state codes are stored,
+  so never renumbered. `work_projection_cursors` holds each room's position (`through`, the log position
+  its rows hold) and state (`Live` or `Rebuilding`).
+- **One writer, in the append's transaction.** The daemon's sink derives (`airc_store::AppendDerivation`,
+  `airc_work_store::WorkRows`): each append hands the derivation the events it actually inserted, deduped
+  and in log order, inside the append's transaction; a derivation error rolls the whole append back. The
+  fold is `airc-work`'s, over `BoardRecords` (the rows, or the in-memory projection: one fold, two
+  stores). A live room folds each event after `through`; a rebuilding room leaves new events to the
+  rebuild.
+- **Order is the log's.** An event at or behind `through` (a peer's late delivery) cannot be folded in
+  order, so its room restarts: rows cleared, rebuilt from the room's start. An event the fold refuses does
+  the same and the rebuild stops on it, loudly. A late heartbeat restarts too: only a fast path proven
+  replay-equivalent for expired, released and reclaimed leases may skip that (Codex, 2026-12-14).
+- **The rebuild.** `rebuild_rooms` runs only in the daemon holding the bind guard, woken by the
+  derivation whenever it leaves a room rebuilding. It waits for the file to settle (header-filtered log
+  reads are exact only then), lists rebuilding rooms, and rebuilds each `REBUILD_CHUNK` events at a time,
+  one gated transaction per chunk, so appends interleave between chunks; the chunk that reaches the tip
+  turns the room live in the same transaction. Measured on a copy of the M5's store: a chunk costs ~41 us
+  per event; at 128 the gate is held p50 5.2 ms, max 13.8 ms, and every room (192 rooms, 834k+ work
+  events in the six largest) rebuilds in 29 s.
+- **Reads are selections, after the writes land.** `airc work board` on an attached scope is one IPC
+  read (`WorkBoard`): the daemon waits for `EventRouter::written` (the router writes behind its ring, so a
+  read must not answer before the caller's own write commits), then reads the room's rows in one reader
+  snapshot and hands their stored bytes on undecoded; the client decodes them once. A rebuilding room
+  answers `Rebuilding` and the client replays the log (`WorkBoardSource::Log`). A listing over states is
+  one ordered walk of `work_cards_listing_idx` per state (`room_id, state, priority, activity_at_ms DESC,
+  card_id`), merged by that key, with `count(*)` per state on the same index, never `state IN (...)` (a
+  temp B-tree sort; a plan test pins it). Measured: a rows read of the M5's largest boards took 0.3-7 ms
+  where the replay of the same log took 0.1-1.6 s.
+- **Parity before deletion.** `rows_parity` (an example, run on a `VACUUM INTO` copy) rebuilds every room
+  and compares the rows' board with the client's replay of the same log: 192 of 192 rooms on the M5 were
+  equal (2026-12-14). The client snapshot cache now serves only the log path; it is deleted once detached
+  scopes no longer replay.
+- **Two logs keep their visibility.** An attached board was read from `bus_events` only and the rows are
+  derived from it, so attached visibility is unchanged. A detached scope (no daemon: continuum's
+  in-process test harness) still writes and replays its own `events` log. Measured: no work event exists
+  only in `events` on the M5 or the 5090's project scope.
+- **Superseded heartbeats leave the log** only when a rebuild from the remaining log still recovers the
+  latest lease and claim generation (a retention class, its own slice after parity).
 
 ## Rust Traits And ORM Boundary
 

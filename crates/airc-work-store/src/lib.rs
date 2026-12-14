@@ -8,6 +8,20 @@
 
 #![deny(unsafe_code)]
 
+mod board_list;
+mod board_read;
+pub use board_list::{list_cards, state_seek, CardListing};
+mod board_rows;
+pub use board_read::{board_from_rows, read_board, read_board_rows, BoardFromRowsError, BoardRead};
+mod derivation;
+mod rebuild;
+pub use board_rows::{priority_code, state_code, BoardRows, BoardRowsError};
+pub use derivation::{
+    room_cursor, set_room_cursor, DerivationRowError, Position, Refusal, RoomCursor, RowsState,
+    WorkRows,
+};
+pub use rebuild::{rebuild_rooms, RebuildError, REBUILD_CHUNK};
+
 use airc_core::{EventId, RoomId, TranscriptCursor, TranscriptEvent};
 use airc_store::{EventStore, StoreError};
 use airc_work::{

@@ -27,6 +27,7 @@ airc-store = { path = "../airc-store" }
 airc-transport = { path = "../airc-transport" }
 airc-trust = { path = "../airc-trust" }
 airc-wire = { path = "../airc-wire" }
+airc-work-store = { path = "../airc-work-store" }
 
 async-trait = "0.1"
 base64 = "0.22"

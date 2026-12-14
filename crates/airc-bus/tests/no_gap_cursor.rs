@@ -286,3 +286,43 @@ async fn saturated_publish_has_no_visible_state_and_can_retry() {
     .unwrap();
     assert_eq!(backing.len(ch), 3);
 }
+
+// what this catches: a read of what the sink derives (the work board's rows) answered before the
+// reader's own publish reached the sink, because the router writes behind its ring (a `work close`
+// then read a board that still had the card open). `written` returns only once every durable
+// publish before it is committed.
+#[tokio::test]
+async fn written_returns_only_once_every_earlier_publish_is_in_the_sink() {
+    let ch = RoomId::from_u128(0x3a1);
+    let backing = Arc::new(InMemoryDurableSink::new());
+    let gated = Arc::new(GatedSink::new(backing.clone()));
+    let epoch_store = airc_bus::InMemoryEpochStore::new();
+    let clock = airc_bus::ManualClock::new(1_700_000_000_000);
+    let r = Arc::new(EventRouter::new(
+        RouterConfig::default(),
+        Arc::new(clock) as Arc<dyn Clock>,
+        Arc::new(SeqSource::start(&epoch_store)),
+        gated.clone(),
+    ));
+    r.written().await.unwrap();
+    r.publish(durable(ch, 1, "m1")).await.unwrap();
+    let barrier = tokio::spawn({
+        let r = r.clone();
+        async move { r.written().await }
+    });
+    tokio::task::yield_now().await;
+    assert!(
+        !barrier.is_finished(),
+        "nothing is committed while the sink is shut"
+    );
+    gated.open();
+    barrier.await.unwrap().unwrap();
+    assert_eq!(
+        airc_bus::DurableSink::page(backing.as_ref(), ch, None, 8)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "the publish is in the sink when the barrier returns"
+    );
+}

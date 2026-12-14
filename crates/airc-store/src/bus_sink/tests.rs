@@ -422,6 +422,7 @@ async fn persists_across_handles_on_disk() {
         readers,
         custody: _,
         gate: _,
+        derivations: _,
     } = sink;
     readers.close().await.unwrap();
     db.close().await.unwrap();
@@ -787,4 +788,76 @@ async fn a_cursor_range_seeks_the_order_index_on_both_bounds() {
             );
         }
     }
+}
+
+/// A derivation that records what it was given, or refuses every append.
+struct Recording {
+    seen: std::sync::Mutex<Vec<EventId>>,
+    refuse: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("refused by the test derivation")]
+struct Refused;
+
+#[async_trait]
+impl crate::AppendDerivation for Recording {
+    async fn derive(
+        &self,
+        _txn: &sea_orm::DatabaseTransaction,
+        inserted: &[&Envelope],
+    ) -> Result<(), crate::DerivationError> {
+        if self.refuse {
+            return Err(Box::new(Refused));
+        }
+        let mut seen = self.seen.lock().unwrap();
+        seen.extend(inserted.iter().map(|e| e.event_id));
+        Ok(())
+    }
+}
+
+fn recording(refuse: bool) -> std::sync::Arc<Recording> {
+    std::sync::Arc::new(Recording {
+        seen: std::sync::Mutex::new(Vec::new()),
+        refuse,
+    })
+}
+
+// what this catches: a derivation folding an event twice (a replayed or repeated event in a batch)
+// or out of owner order: it sees exactly what the append stored, once, in (epoch, counter) order.
+#[tokio::test]
+async fn a_derivation_sees_each_stored_event_once_in_owner_order() {
+    let ch = RoomId::from_u128(0xd1);
+    let derivation = recording(false);
+    let sink = SqliteDurableSink::in_memory()
+        .await
+        .unwrap()
+        .deriving(crate::Derivations::default().with(derivation.clone()));
+    let first = durable_at(ch, 1, 1);
+    sink.append_batch(&[&first]).await.unwrap();
+    let (late, early) = (durable_at(ch, 1, 3), durable_at(ch, 1, 2));
+    sink.append_batch(&[&late, &first, &early, &late])
+        .await
+        .unwrap();
+    assert_eq!(
+        *derivation.seen.lock().unwrap(),
+        vec![first.event_id, early.event_id, late.event_id]
+    );
+}
+
+// what this catches: an event stored without its derived rows. A derivation's refusal rolls the
+// whole append back, events and header rows with it.
+#[tokio::test]
+async fn a_refused_derivation_stores_nothing() {
+    let ch = RoomId::from_u128(0xd2);
+    let sink = SqliteDurableSink::in_memory()
+        .await
+        .unwrap()
+        .deriving(crate::Derivations::default().with(recording(true)));
+    let event = durable_at(ch, 1, 1);
+    assert!(matches!(
+        sink.append_batch(&[&event]).await,
+        Err(BusError::SinkSource(_))
+    ));
+    assert!(sink.page(ch, None, 10).await.unwrap().is_empty());
 }

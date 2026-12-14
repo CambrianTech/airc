@@ -47,6 +47,9 @@ pub struct DaemonState {
     /// cursor + write-behind to the machine ORM. The single source of
     /// truth for same-machine delivery and durable transcript.
     pub router: EventRouter,
+    /// The work board's rows, derived in each append of the router's sink: reads select them
+    /// (`WorkBoard`), and the serving daemon runs their rebuild driver.
+    pub(crate) work_rows: WorkRowsStore,
     /// Non-transcript durable rows: subscriptions (room membership),
     /// beacons (presence), mesh identity. The durable *event* transcript
     /// is the router's sink, not this store.
@@ -144,7 +147,12 @@ impl DaemonState {
     ) -> Result<Self, BusError> {
         #[cfg(unix)]
         crate::file_capacity::prepare();
-        let sink = Arc::new(SqliteDurableSink::open_path(db_path).await?);
+        let work_rows_wake = Arc::new(Notify::new());
+        let sink = Arc::new(SqliteDurableSink::open_path(db_path).await?.deriving(
+            airc_store::Derivations::default().with(Arc::new(airc_work_store::WorkRows::new(
+                work_rows_wake.clone(),
+            ))),
+        ));
         let trust = airc_trust::TrustStore::open(&home)
             .await
             .map_err(|error| BusError::SinkSource(Box::new(error)))?;
@@ -155,7 +163,7 @@ impl DaemonState {
             RouterConfig::default(),
             clock,
             seq,
-            sink,
+            sink.clone(),
             Arc::new(StderrJsonDiagnosticSink),
         );
         Ok(Self {
@@ -174,6 +182,10 @@ impl DaemonState {
             home,
             started_at: Instant::now(),
             router,
+            work_rows: WorkRowsStore {
+                sink,
+                wake: work_rows_wake,
+            },
             coordinator_store,
             trust,
             trusted_roots: Mutex::new(HashMap::new()),
@@ -191,6 +203,13 @@ impl DaemonState {
     pub fn uptime_seconds(&self) -> u64 {
         self.started_at.elapsed().as_secs()
     }
+}
+
+/// The router's sink seen as the work board's rows, and the wake its derivation signals when it
+/// leaves a room rebuilding.
+pub(crate) struct WorkRowsStore {
+    pub(crate) sink: Arc<SqliteDurableSink>,
+    pub(crate) wake: Arc<Notify>,
 }
 
 #[derive(Debug, Clone, Default)]
