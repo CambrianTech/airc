@@ -740,3 +740,51 @@ async fn a_feed_scan_has_no_delivery_predicate() {
         assert!(predicate.contains("room_id"), "{}", built.sql);
     }
 }
+
+// what this catches: a cursor range SQLite cannot seek. The OR expansion (`epoch > ? OR (epoch = ?
+// AND counter > ?) OR …`) plans as `SEARCH … (room_id=?)` and walks the whole room, which passes a
+// "SEARCHes an index" check; on the M5 daemon 2026-12-13 264 empty resume pages each walked a
+// 228,808-row room for 1-17 s and starved the reader pool. Both bounds of a range must reach the
+// composite index as row values (`cursor_range`).
+#[tokio::test]
+async fn a_cursor_range_seeks_the_order_index_on_both_bounds() {
+    use sea_orm::{EntityTrait, QueryFilter, QueryTrait};
+    let dir = tempfile::tempdir().unwrap();
+    let sink = SqliteDurableSink::open_path(&dir.path().join("range.sqlite"))
+        .await
+        .unwrap();
+    let ch = RoomId::from_u128(0x5eed);
+    let after = Cursor::new(Seq::new(3, 7), EventId::from_u128(1));
+    let through = Cursor::new(Seq::new(9, 9), EventId::from_u128(u128::MAX));
+    let resume = bus_event::Entity::find()
+        .filter(bus_event::Column::RoomId.eq(ch.as_uuid()))
+        .filter(crate::cursor_range::bus_after(after));
+    let ranged = bus_event::Entity::find().filter(in_range(ch, after, through));
+    let older = bus_event::Entity::find()
+        .filter(bus_event::Column::RoomId.eq(ch.as_uuid()))
+        .filter(crate::cursor_range::bus_before(after));
+    for (name, query, bounds) in [
+        ("resume", resume, &[">"][..]),
+        ("range", ranged, &[">", "<"][..]),
+        ("older", older, &["<"][..]),
+    ] {
+        let built = query.build(sea_orm::DbBackend::Sqlite);
+        let plan = crate::sqlite_only::query_plan(&sink.readers, built)
+            .await
+            .unwrap();
+        let search = plan
+            .iter()
+            .find(|step| step.starts_with("SEARCH"))
+            .unwrap_or_else(|| panic!("{name}: no index search: {plan:?}"));
+        assert!(
+            search.contains("idx_bus_events_room_epoch_counter_event_id"),
+            "{name}: the order index: {plan:?}"
+        );
+        for bound in bounds {
+            assert!(
+                search.contains(&format!("(epoch,counter,event_id){bound}")),
+                "{name}: seeks its {bound} bound: {plan:?}"
+            );
+        }
+    }
+}
