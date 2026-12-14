@@ -21,7 +21,7 @@ mod apply;
 mod records;
 mod touches;
 pub use apply::TAKEOVER_ON_RECORD_SINCE_MS;
-pub use records::{fold, BoardRecords, FoldError, RecordKind};
+pub use records::{fold, BoardRecords, FoldError, RecordKind, RecordSet};
 pub use touches::Touches;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

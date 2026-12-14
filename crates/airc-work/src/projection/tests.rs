@@ -2232,7 +2232,7 @@ fn the_owners_own_events_renew_her_lease() {
 #[test]
 fn a_read_outside_the_declared_records_is_refused() {
     let undeclared = WorkCardId::from_u128(0xbad);
-    let working = WorkBoardProjection::new().loaded(&Touches::default());
+    let working = WorkBoardProjection::working(RecordSet::default(), &Touches::default());
     assert_eq!(working.card(undeclared), None);
     assert!(matches!(
         working.checked(&Touches::default()),

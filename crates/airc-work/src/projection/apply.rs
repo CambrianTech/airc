@@ -59,15 +59,13 @@ impl WorkBoardProjection {
     /// differ. An error leaves the board unchanged.
     pub fn apply(&mut self, event: &WorkEvent) -> Result<(), ProjectionError> {
         let touches = event.touches();
-        let mut working = self.loaded(&touches);
-        working.apply_records(event)?;
-        let working = working.checked(&touches)?;
-        self.stored(&touches, working);
+        let after = Self::folded(self.records(&touches), &touches, event)?;
+        self.stored(&touches, after);
         Ok(())
     }
 
     /// The fold's rules, over a working set holding the records the event touches.
-    fn apply_records(&mut self, event: &WorkEvent) -> Result<(), ProjectionError> {
+    pub(super) fn apply_records(&mut self, event: &WorkEvent) -> Result<(), ProjectionError> {
         match event {
             WorkEvent::CardCreated(e) => self.apply_card_created(e),
             WorkEvent::CardUpdated(e) => self.apply_card_updated(e),

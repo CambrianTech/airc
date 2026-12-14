@@ -62,7 +62,7 @@ pub use model::{
     PrMergeState, PrReviewState, PressureLevel, Priority, PullRequestRef, WorkCard, WorkspaceLease,
     WorkspaceStatus,
 };
-pub use projection::{fold, BoardRecords, FoldError, RecordKind, Touches};
+pub use projection::{fold, BoardRecords, FoldError, RecordKind, RecordSet, Touches};
 pub use projection::{
     AgentAvailabilityRecord, BoardSnapshot, BranchTrackingRecord, LaneRecord, ManagerHat,
     ProjectionError, PullRequestRecord, RepoTrackingRecord, StaleClaim, WorkBoardProjection,
