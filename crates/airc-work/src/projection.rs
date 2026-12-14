@@ -18,7 +18,11 @@ use crate::model::{
 };
 
 mod apply;
+mod records;
+mod touches;
 pub use apply::TAKEOVER_ON_RECORD_SINCE_MS;
+pub use records::{fold, BoardRecords, FoldError, RecordKind};
+pub use touches::Touches;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkBoardProjection {
@@ -55,6 +59,12 @@ pub struct WorkBoardProjection {
     pub(super) review_requests: BTreeMap<WorkCardId, crate::SubmissionReviewRequested>,
     #[serde(default)]
     pub(super) review_request_rejections: BTreeMap<WorkCardId, crate::WorkReviewRejectionReason>,
+    /// On a working set: the records its event declared. A read outside them is remembered and
+    /// the fold refuses, since a read that found nothing would fold a different board.
+    #[serde(skip)]
+    pub(super) scope: Option<Touches>,
+    #[serde(skip)]
+    pub(super) read_outside: std::cell::Cell<Option<RecordKind>>,
 }
 
 impl WorkBoardProjection {
@@ -62,6 +72,9 @@ impl WorkBoardProjection {
         &self,
         review_card: WorkCardId,
     ) -> Option<&crate::SubmissionReviewRequested> {
+        self.reading(RecordKind::ReviewRequest, |t| {
+            t.review_requests.contains(&review_card)
+        });
         self.review_requests.get(&review_card)
     }
 
@@ -102,6 +115,9 @@ impl WorkBoardProjection {
         &self,
         id: crate::WorkReviewId,
     ) -> Option<&crate::WorkSubmissionReview> {
+        self.reading(RecordKind::SubmissionReview, |t| {
+            t.submission_reviews.contains(&id)
+        });
         self.submission_reviews.get(&id)
     }
 
@@ -322,6 +338,12 @@ pub enum ProjectionError {
     UnknownLane(LaneId),
     #[error("unknown workspace {0}")]
     UnknownWorkspace(WorkspaceId),
+    /// A defect in [`crate::WorkEvent::touches`]: the fold wrote a record its event did not name.
+    #[error("the fold wrote a {0:?} record its event did not declare")]
+    Undeclared(RecordKind),
+    /// A defect in [`crate::WorkEvent::touches`]: the fold read a record its event did not name.
+    #[error("the fold read a {0:?} record its event did not declare")]
+    UndeclaredRead(RecordKind),
 }
 
 impl ProjectionError {

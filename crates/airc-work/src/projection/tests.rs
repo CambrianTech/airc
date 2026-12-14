@@ -2224,3 +2224,18 @@ fn the_owners_own_events_renew_her_lease() {
         "a stranger's event is not her presence"
     );
 }
+
+// what this catches: a fold that reads a record its event did not declare. On a working set loaded
+// with only the declared records, such a read finds nothing and folds a different board without a
+// word: WorkSubmissionReviewed read the review card and its request undeclared, and the review was
+// silently refused (airc-work-store's signed-authority replay test, 2026-12-14). The read is refused.
+#[test]
+fn a_read_outside_the_declared_records_is_refused() {
+    let undeclared = WorkCardId::from_u128(0xbad);
+    let working = WorkBoardProjection::new().loaded(&Touches::default());
+    assert_eq!(working.card(undeclared), None);
+    assert!(matches!(
+        working.checked(&Touches::default()),
+        Err(ProjectionError::UndeclaredRead(RecordKind::Card))
+    ));
+}
