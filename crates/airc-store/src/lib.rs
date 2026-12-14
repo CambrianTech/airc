@@ -37,6 +37,7 @@
 // than scattering `#[allow(elided_lifetimes_in_paths)]` per impl.
 
 pub mod account_registry;
+pub mod append_derivation;
 pub mod beacon;
 pub mod bus_epoch_store;
 pub mod bus_sink;
@@ -71,6 +72,7 @@ pub mod subscriptions;
 mod write_gate;
 
 pub use account_registry::{StoredAccountRegistry, StoredAccountRegistryGistSentinel};
+pub use append_derivation::{AppendDerivation, DerivationError, Derivations};
 pub use beacon::StoredBeacon;
 pub use bus_epoch_store::SqliteEpochStore;
 pub use bus_sink::SqliteDurableSink;
