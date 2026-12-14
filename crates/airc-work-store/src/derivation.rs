@@ -222,18 +222,28 @@ async fn step(
     }
 }
 
-/// The daemon's derivation of the work board's rows.
-pub struct WorkRows;
+/// The daemon's derivation of the work board's rows. It wakes the rebuild driver
+/// ([`crate::rebuild_rooms`]) whenever it leaves a room rebuilding.
+pub struct WorkRows {
+    wake: std::sync::Arc<tokio::sync::Notify>,
+}
 
 impl WorkRows {
+    pub fn new(wake: std::sync::Arc<tokio::sync::Notify>) -> Self {
+        Self { wake }
+    }
+
     async fn room(
+        &self,
         txn: &DatabaseTransaction,
         room: RoomId,
         events: &[&Envelope],
     ) -> Result<(), DerivationRowError> {
         let Some(mut cursor) = room_cursor(txn, room).await? else {
             // Never derived: the room's earlier work is in its log, not here.
-            return set_room_cursor(txn, room, RoomCursor::RESTART).await;
+            set_room_cursor(txn, room, RoomCursor::RESTART).await?;
+            self.wake.notify_one();
+            return Ok(());
         };
         for event in events {
             let position = Position::of(event);
@@ -250,7 +260,12 @@ impl WorkRows {
                 },
             };
         }
-        set_room_cursor(txn, room, cursor).await
+        set_room_cursor(txn, room, cursor).await?;
+        if cursor.state == RowsState::Rebuilding {
+            // Read by the driver under the write gate, so after this append commits.
+            self.wake.notify_one();
+        }
+        Ok(())
     }
 
     /// One chunk of `room`'s rebuild, at most `chunk` events, in one gated transaction: returns the
@@ -325,7 +340,7 @@ impl AppendDerivation for WorkRows {
             rooms.entry(event.channel).or_default().push(event);
         }
         for (room, events) in rooms {
-            Self::room(txn, room, &events).await?;
+            self.room(txn, room, &events).await?;
         }
         Ok(())
     }

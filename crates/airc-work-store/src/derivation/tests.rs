@@ -36,7 +36,7 @@ async fn sink() -> SqliteDurableSink {
     SqliteDurableSink::in_memory()
         .await
         .unwrap()
-        .deriving(airc_store::Derivations::default().with(Arc::new(WorkRows)))
+        .deriving(airc_store::Derivations::default().with(Arc::new(WorkRows::new(Arc::default()))))
 }
 
 async fn append(sink: &SqliteDurableSink, events: &[&Envelope]) {
@@ -186,7 +186,7 @@ async fn a_refused_append_rolls_back_every_record_and_the_cursor() {
     let before = cursor(&live).await;
     let refusing = live.deriving(
         airc_store::Derivations::default()
-            .with(Arc::new(WorkRows))
+            .with(Arc::new(WorkRows::new(Arc::default())))
             .with(Arc::new(Refusing)),
     );
     let claimed = at(2, &card_claimed(card, 7, 2, 1500));
@@ -202,10 +202,9 @@ async fn the_rows_and_cursor_survive_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("events.sqlite");
     let open = || async {
-        SqliteDurableSink::open_path(&path)
-            .await
-            .unwrap()
-            .deriving(airc_store::Derivations::default().with(Arc::new(WorkRows)))
+        SqliteDurableSink::open_path(&path).await.unwrap().deriving(
+            airc_store::Derivations::default().with(Arc::new(WorkRows::new(Arc::default()))),
+        )
     };
     let card = WorkCardId::from_u128(0xca5);
     let created = at(1, &card_created(card));
@@ -223,4 +222,35 @@ async fn the_rows_and_cursor_survive_a_restart() {
         Some(Position::of(&claimed))
     );
     assert_rows_fold(&reopened, &[&created, &claimed]).await;
+}
+
+// what this catches: a room left rebuilding with no one to rebuild it (the derivation's wake lost,
+// or the driver listing rooms before the append that woke it committed). The driver alone takes a
+// new room live, and live again after a late event.
+#[tokio::test]
+async fn the_driver_rebuilds_every_room_the_derivation_leaves_rebuilding() {
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let sink =
+        Arc::new(SqliteDurableSink::in_memory().await.unwrap().deriving(
+            airc_store::Derivations::default().with(Arc::new(WorkRows::new(wake.clone()))),
+        ));
+    let driver = tokio::spawn(crate::rebuild_rooms(sink.clone(), wake));
+    let live = async |sink: &SqliteDurableSink| {
+        for _ in 0..400 {
+            if cursor(sink).await.state == RowsState::Live {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("the room never went live");
+    };
+    let card = WorkCardId::from_u128(0xca6);
+    let (created, changed) = (at(1, &card_created(card)), at(3, &card_state_changed(card)));
+    append(&sink, &[&created, &changed]).await;
+    live(&sink).await;
+    let late = at(2, &card_claimed(card, 7, 2, 1500));
+    append(&sink, &[&late]).await;
+    live(&sink).await;
+    assert_rows_fold(&sink, &[&created, &late, &changed]).await;
+    driver.abort();
 }

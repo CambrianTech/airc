@@ -10,11 +10,13 @@
 
 mod board_rows;
 mod derivation;
+mod rebuild;
 pub use board_rows::{priority_code, state_code, BoardRows, BoardRowsError};
 pub use derivation::{
     room_cursor, set_room_cursor, DerivationRowError, Position, Refusal, RoomCursor, RowsState,
     WorkRows,
 };
+pub use rebuild::{rebuild_rooms, RebuildError, REBUILD_CHUNK};
 
 use airc_core::{EventId, RoomId, TranscriptCursor, TranscriptEvent};
 use airc_store::{EventStore, StoreError};

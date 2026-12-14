@@ -17,6 +17,7 @@ airc-core = { path = "../airc-core" }
 airc-store = { path = "../airc-store" }
 airc-bus = { path = "../airc-bus" }
 async-trait = "0.1"
+tokio = { version = "1", features = ["sync"] }
 uuid = "1"
 airc-work = { path = "../airc-work" }
 thiserror = "1"
@@ -30,5 +31,5 @@ tempfile = "3"
 airc-store = { path = "../airc-store", features = ["test-fixtures"] }
 airc-blobs = { path = "../airc-blobs" }
 airc-protocol = { path = "../airc-protocol" }
-tokio = { version = "1", features = ["rt", "macros"] }
+tokio = { version = "1", features = ["rt", "macros", "time"] }
 serde_json = "1"
