@@ -128,6 +128,11 @@ impl ClaudeHookArgs {
                 agent_hook::run_hook(&CLAUDE, home, &read.options(), HookEvent::PostToolUse).await
             }
             ClaudeHookAction::Stop(read) => {
+                // A build that arrived by `airc update` was installed by the build before it, which
+                // knew only its own hooks: the stop, once per turn, brings this session's settings
+                // to this build's hooks (the wake among them), so no user re-joins to get them.
+                // Idempotent: the file is written only when an AIRC entry differs.
+                install_hooks_for_default_config_if_present()?;
                 agent_hook::run_stop(&CLAUDE, home, &read.options()).await
             }
             ClaudeHookAction::Wake => agent_hook::run_wake(&CLAUDE, home).await,
