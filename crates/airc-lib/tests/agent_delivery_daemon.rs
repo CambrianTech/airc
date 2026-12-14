@@ -59,8 +59,11 @@ async fn daemon_history_is_counted_once_and_settles_when_searched() {
     panic!("history never settled");
 }
 
+// what this catches (2026-12-14 22:13-22:24Z): a session whose cursor authority changed (a hook
+// that reached the daemon, then one that did not) was refused on every hook until its source
+// matched again; it continues from the agent's read marker instead, either way, and back.
 #[tokio::test]
-async fn switching_cursor_authority_refuses_existing_delivery_state() {
+async fn switching_cursor_authority_continues_from_the_read_marker() {
     let machine = common::Machine::boot().await;
     machine.pin_identity("delivery-domain").await;
     let daemon = machine.attach("delivery-domain-runtime").await;
@@ -74,13 +77,12 @@ async fn switching_cursor_authority_refuses_existing_delivery_state() {
     let embedded = airc_lib::Airc::open_with_wire_root_for_test(daemon.home(), daemon.wire_root())
         .await
         .unwrap();
-    let result = embedded.prepare_agent_delivery("same-consumer", 8, 2).await;
-    assert!(result
-        .err()
-        .unwrap()
-        .to_string()
-        .contains("changed delivery scope/state"));
-    // Refusal preserves the daemon partition; a fresh daemon turn still opens.
+    drop(
+        embedded
+            .prepare_agent_delivery("same-consumer", 8, 2)
+            .await
+            .unwrap(),
+    );
     drop(
         daemon
             .prepare_agent_delivery("same-consumer", 8, 2)
