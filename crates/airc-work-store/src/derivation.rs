@@ -291,7 +291,11 @@ impl WorkRows {
         chunk: u64,
     ) -> Result<RowsState, DerivationRowError> {
         let txn = gated.txn();
-        let mut cursor = room_cursor(txn, room).await?.unwrap_or(RoomCursor::RESTART);
+        let mut cursor = match room_cursor(txn, room).await? {
+            Some(cursor) => cursor,
+            // Never derived: its rows hold nothing yet, so the rebuild starts at the room's start.
+            None => RoomCursor::RESTART,
+        };
         if cursor.state == RowsState::Live {
             return Ok(RowsState::Live);
         }

@@ -13,9 +13,12 @@ use tokio::sync::Notify;
 
 use crate::{DerivationRowError, RowsState, WorkRows};
 
-/// Events one rebuild chunk folds while it holds the write gate. Unmeasured: the first live rebuild
-/// on the M5 sets it from its chunk times (follow-up on #1731).
-pub const REBUILD_CHUNK: u64 = 256;
+/// Events one rebuild chunk folds while it holds the write gate (appends wait that long). Measured
+/// 2026-12-14 on a VACUUM INTO copy of the M5's store (rows_parity, release, room 11c1a7ac, 118,609
+/// work events): a chunk costs ~41 us per event, the whole rebuild is flat in chunk size (32: 5.9 s,
+/// 64: 5.4 s, 128: 4.9 s, 256: 5.1 s, 1024: 4.8 s), and 128 holds the gate least at its worst
+/// (p50 5.2 ms, max 13.8 ms; 256: max 38.3 ms; 1024: p50 40.7 ms).
+pub const REBUILD_CHUNK: u64 = 128;
 
 #[derive(Debug, thiserror::Error)]
 pub enum RebuildError {
