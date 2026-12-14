@@ -19,12 +19,28 @@ use serde_json::{json, Value};
 /// Seconds a runtime waits for one hook call. Unchanged from the Codex install.
 const HOOK_TIMEOUT_SECS: u64 = 5;
 
+/// Seconds Claude Code lets a background (`asyncRewake`) hook live: it enforces a timeout even on
+/// those, and a killed wake leaves the session deaf until its next turn ends. A week, so an idle
+/// session stays armed across any idle period an agent has; the next Stop re-arms after one.
+const REWAKE_TIMEOUT_SECS: u64 = 7 * 24 * 60 * 60;
+
+/// How the runtime runs one hook.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HookRun {
+    /// Inside the event: the runtime waits for it and reads its output.
+    Inline,
+    /// In the background (Claude Code's `asyncRewake`): the event does not wait, and the hook's
+    /// exit with code 2 wakes an idle session with its stderr.
+    Rewake,
+}
+
 /// One hook AIRC installs.
 pub struct ManagedHook {
     pub event: &'static str,
     /// The arguments after `airc`; also the suffix that marks an entry as AIRC's.
     pub args: &'static str,
     pub matcher: Option<&'static str>,
+    pub run: HookRun,
 }
 
 /// Every hook one runtime gets, and how its entries are labelled.
@@ -119,11 +135,19 @@ fn remove_managed(groups: &mut Vec<Value>, spec: &ManagedHooks) {
 }
 
 fn group(hook: &ManagedHook, spec: &ManagedHooks) -> Value {
-    let mut entry = json!({
-        "type": "command",
-        "command": format!("airc {}", hook.args),
-        "timeout": HOOK_TIMEOUT_SECS,
-    });
+    let mut entry = match hook.run {
+        HookRun::Inline => json!({
+            "type": "command",
+            "command": format!("airc {}", hook.args),
+            "timeout": HOOK_TIMEOUT_SECS,
+        }),
+        HookRun::Rewake => json!({
+            "type": "command",
+            "command": format!("airc {}", hook.args),
+            "timeout": REWAKE_TIMEOUT_SECS,
+            "asyncRewake": true,
+        }),
+    };
     if let Some(status) = spec.status_message {
         entry["statusMessage"] = json!(status);
     }
@@ -219,11 +243,13 @@ mod tests {
                 event: "UserPromptSubmit",
                 args: "test-hook user-prompt-submit",
                 matcher: None,
+                run: HookRun::Inline,
             },
             ManagedHook {
                 event: "PostToolUse",
                 args: "test-hook post-tool-use",
                 matcher: Some("*"),
+                run: HookRun::Inline,
             },
         ],
         status_message: None,

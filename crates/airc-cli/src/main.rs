@@ -238,6 +238,9 @@ fn exit_code(result: Result<(), Box<dyn std::error::Error>>) -> ExitCode {
             if let Some(code) = collaboration_commands::command_exit_code(error.as_ref()) {
                 return ExitCode::from(code);
             }
+            if let Some(code) = integrations::agent_hook::wake_exit_code(error.as_ref()) {
+                return ExitCode::from(code);
+            }
             if let Some(code) = identity_commands::command_exit_code(error.as_ref()) {
                 return ExitCode::from(code);
             }
