@@ -677,6 +677,7 @@ impl Airc {
 fn route_class_for_frame(kind: FrameKind) -> RouteClass {
     match kind {
         FrameKind::Message
+        | FrameKind::Receipt
         | FrameKind::Command
         | FrameKind::CommandResult
         | FrameKind::Addressed => RouteClass::DataInteractive,

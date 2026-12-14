@@ -82,6 +82,9 @@ pub enum FrameKind {
     Message,
     Event,
     Control,
+    /// A reader's acknowledgment of one earlier event: its body is the
+    /// `airc_core::Receipt` (CBOR), decoded only when transcribed.
+    Receipt,
     /// Addressed protocol request. Never a conversational message.
     Command,
     /// Addressed protocol response to a correlated command.

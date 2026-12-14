@@ -73,7 +73,7 @@ pub use humanhash::{humanhash, HumanhashError};
 pub use identity::Identity;
 pub use ids::{ClientId, ContentHash, EventId, FileId, PeerId, RoomId};
 pub use persona::{PersonaCapabilities, PersonaCapabilitiesError, PERSONA_CAPABILITIES_KEY};
-pub use receipt::{Receipt, ReceiptKind};
+pub use receipt::{Receipt, ReceiptKind, ReceiptUnreadable};
 pub use retention::{Retention, RetentionKey};
 pub use scoped_state::{ScopeRef, ScopedStateEntry, PEER_IDENTITY_STATE_KEY};
 pub use settlement::{HistoryPage, Settlement};

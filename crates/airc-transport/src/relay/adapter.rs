@@ -174,6 +174,7 @@ async fn dispatch(inner: &Arc<Inner>, frame: Frame) {
                 let _ = tx.try_send(Ok(frame.clone()));
             }
             airc_protocol::FrameKind::Message
+            | airc_protocol::FrameKind::Receipt
             | airc_protocol::FrameKind::Control
             | airc_protocol::FrameKind::Command
             | airc_protocol::FrameKind::CommandResult
