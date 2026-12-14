@@ -352,3 +352,103 @@ async fn a_listing_walks_its_index_per_state_and_counts_every_card() {
         );
     }
 }
+
+/// `event` as a detached scope's store holds it: a transcript in the `events` log.
+fn detached(event_id: EventId, event: &WorkEvent) -> airc_core::TranscriptEvent {
+    let (headers, body) = encode_work_event(event).unwrap();
+    airc_core::TranscriptEvent {
+        event_id,
+        room_id: room(),
+        peer_id: PeerId::from_u128(2),
+        client_id: ClientId::from_u128(3),
+        kind: airc_core::TranscriptKind::System,
+        occurred_at_ms: event.occurred_at_ms(),
+        lamport: 1,
+        target: airc_core::MentionTarget::All,
+        headers,
+        body: Some(body),
+        attachment: None,
+        receipt: None,
+        metadata: serde_json::Value::Null,
+    }
+}
+
+fn card_ids(board: &WorkBoardProjection) -> Vec<WorkCardId> {
+    let mut ids: Vec<WorkCardId> = board
+        .snapshot()
+        .cards
+        .into_iter()
+        .map(|card| card.card_id)
+        .collect();
+    ids.sort();
+    ids
+}
+
+// what this catches (#1731, the two logs): rows that take a detached scope's work (the `events` log a
+// scope with no daemon writes, which an attached board never showed), rows that fold an event twice
+// when both logs hold it, or a restart that changes either. An attached board holds the bus log's
+// cards and a detached board its own log's, as before the rows.
+#[tokio::test]
+async fn the_rows_hold_the_bus_log_alone_and_both_boards_keep_their_visibility_across_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events.sqlite");
+    let open = async || {
+        SqliteDurableSink::open_path(&path).await.unwrap().deriving(
+            airc_store::Derivations::default().with(Arc::new(WorkRows::new(Arc::default()))),
+        )
+    };
+    let (both, detached_only) = (WorkCardId::from_u128(0xd1), WorkCardId::from_u128(0xd2));
+    let in_both = at(1, &card_created(both));
+    let store = airc_store::SqliteEventStore::open_path(&path)
+        .await
+        .unwrap();
+    airc_store::EventStore::append(&store, detached(in_both.event_id, &card_created(both)))
+        .await
+        .unwrap();
+    airc_store::EventStore::append(
+        &store,
+        detached(EventId::from_u128(0xd2e), &card_created(detached_only)),
+    )
+    .await
+    .unwrap();
+    let sink = open().await;
+    append(&sink, &[&in_both]).await;
+    rebuild(&sink, 16).await;
+    let attached = async |sink: &SqliteDurableSink| {
+        let crate::BoardRead::Live(rows) = crate::read_board(sink, room()).await.unwrap() else {
+            panic!("rebuilt rows read live");
+        };
+        crate::board_from_rows(&rows).unwrap()
+    };
+    let detached_board = async |store: &airc_store::SqliteEventStore| {
+        let page = crate::WorkEventStore::new(store)
+            .page_recent(Some(room()), 64)
+            .await
+            .unwrap();
+        let mut board = WorkBoardProjection::new();
+        for event in &page.events {
+            board.apply_windowed(event).unwrap();
+        }
+        board
+    };
+    assert_eq!(card_ids(&attached(&sink).await), vec![both]);
+    assert_eq!(
+        card_ids(&detached_board(&store).await),
+        vec![both, detached_only]
+    );
+    let before = cursor(&sink).await;
+    drop((sink, store));
+
+    let (sink, store) = (
+        open().await,
+        airc_store::SqliteEventStore::open_path(&path)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(cursor(&sink).await, before);
+    assert_eq!(card_ids(&attached(&sink).await), vec![both]);
+    assert_eq!(
+        card_ids(&detached_board(&store).await),
+        vec![both, detached_only]
+    );
+}
