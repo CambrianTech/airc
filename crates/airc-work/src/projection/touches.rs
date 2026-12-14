@@ -36,6 +36,22 @@ pub(crate) fn agent_availability_key(e: &AgentAvailabilityReported) -> String {
 }
 
 impl Touches {
+    /// Adds every record `other` names: what a sequence of events touched, together.
+    pub fn extend(&mut self, other: Touches) {
+        self.cards.extend(other.cards);
+        self.lanes.extend(other.lanes);
+        self.workspaces.extend(other.workspaces);
+        self.workspace_pressure.extend(other.workspace_pressure);
+        self.pending_drains.extend(other.pending_drains);
+        self.repo_tracking.extend(other.repo_tracking);
+        self.pull_requests.extend(other.pull_requests);
+        self.manager_hats.extend(other.manager_hats);
+        self.agent_availability.extend(other.agent_availability);
+        self.submission_reviews.extend(other.submission_reviews);
+        self.review_rejections.extend(other.review_rejections);
+        self.review_requests.extend(other.review_requests);
+    }
+
     fn card(card_id: WorkCardId) -> Self {
         Self {
             cards: BTreeSet::from([card_id]),

@@ -314,6 +314,7 @@ async fn drain_sequence_through_store_replays_into_projection_state() {
         .unwrap();
     assert_eq!(page.events.len(), 3);
 
+    assert_rows_match(&page.events).await;
     let projection = WorkBoardProjection::replay(page.events).unwrap();
     assert_eq!(
         projection.workspace_pressure(&workspace_id).unwrap().level,
@@ -539,6 +540,7 @@ async fn reviewed_submission_preserves_signed_authority_across_every_replay_boun
         WorkEvent::WorkSubmissionReviewed(repeated),
         WorkEvent::WorkSubmissionReviewed(conflict),
     ];
+    assert_rows_match(&events).await;
     let transcripts: Vec<_> = events
         .iter()
         .enumerate()
@@ -1083,4 +1085,48 @@ fn apply_transcripts_resume_applies_relink_after_snapshot_boundary() {
     let caught_up = resumed.card(card).unwrap();
     assert_eq!(caught_up.pull_request, Some(pr(1137, "feat/round-2")));
     assert_eq!(caught_up.state, CardState::Review);
+}
+
+/// Folds `events` into the daemon's board rows (migrated SQLite, one transaction per event) and into
+/// the in-memory board, and requires the same outcome per event, the same record for every key the
+/// sequence touched, and the same appended history.
+async fn assert_rows_match(events: &[WorkEvent]) {
+    use airc_work::{fold, BoardRecords, Touches};
+    use sea_orm::{EntityTrait, PaginatorTrait, TransactionTrait};
+    let store = airc_store::sqlite::SqliteEventStore::in_memory()
+        .await
+        .unwrap();
+    let db = store.fixture_connection();
+    let room = RoomId::from_u128(0x0b0a);
+    let mut memory = WorkBoardProjection::new();
+    let mut touched = Touches::default();
+    for event in events {
+        let in_memory = fold(&mut memory, event).await.is_ok();
+        let txn = db.begin().await.unwrap();
+        let in_rows = fold(&mut BoardRows::new(&txn, room), event).await.is_ok();
+        txn.commit().await.unwrap();
+        assert_eq!(in_rows, in_memory, "same outcome for {event:?}");
+        touched.extend(event.touches());
+    }
+    assert_eq!(
+        BoardRows::new(db, room).load(&touched).await.unwrap(),
+        memory.load(&touched).await.unwrap()
+    );
+    let snapshot = memory.snapshot();
+    let history = airc_store::entities::work_history::Entity::find()
+        .count(db)
+        .await
+        .unwrap();
+    assert_eq!(
+        history as usize,
+        touched
+            .pending_drains
+            .iter()
+            .map(|(workspace, _)| *workspace)
+            .collect::<std::collections::BTreeSet<_>>()
+            .iter()
+            .map(|workspace| memory.drain_history_for(workspace).len())
+            .sum::<usize>()
+            + snapshot.hygiene_reports.len()
+    );
 }

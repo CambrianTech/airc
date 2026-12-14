@@ -8,6 +8,9 @@
 
 #![deny(unsafe_code)]
 
+mod board_rows;
+pub use board_rows::{priority_code, state_code, BoardRows, BoardRowsError};
+
 use airc_core::{EventId, RoomId, TranscriptCursor, TranscriptEvent};
 use airc_store::{EventStore, StoreError};
 use airc_work::{

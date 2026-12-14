@@ -17,8 +17,12 @@ airc-core = { path = "../airc-core" }
 airc-store = { path = "../airc-store" }
 airc-work = { path = "../airc-work" }
 thiserror = "1"
+ciborium = "0.2"
+sea-orm = { version = "1", default-features = false }
+serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
+airc-store = { path = "../airc-store", features = ["test-fixtures"] }
 airc-blobs = { path = "../airc-blobs" }
 airc-protocol = { path = "../airc-protocol" }
 tokio = { version = "1", features = ["rt", "macros"] }

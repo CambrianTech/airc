@@ -193,6 +193,13 @@ impl SqliteEventStore {
         Self::open("sqlite::memory:", crate::custody::Admission::Unmanaged).await
     }
 
+    /// The migrated connection of a test store, for a domain's rows over it (the work board's
+    /// `BoardRows`). Fixture only: production rows are reached through the store's own paths.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn fixture_connection(&self) -> &DatabaseConnection {
+        &self.db
+    }
+
     /// Admit one write: the file's turn among this process's writers ([`crate::write_gate`]), then
     /// this process's custody for it ([`crate::custody`]), then the database must not have been
     /// migrated past this binary since it was opened ([`StoreError::AheadOfBinary`]). Held until the
