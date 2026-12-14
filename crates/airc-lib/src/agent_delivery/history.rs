@@ -81,9 +81,9 @@ impl AgentDeliveryTurn {
         self.progress = Some(HistoryProgress {
             counted_shown: !self.state.history_counted,
             unsearched: page.unsearched,
-            owed: recent
+            owed: page
+                .shown
                 .iter()
-                .chain(&page.shown)
                 .filter_map(|event| crate::Owed::of(event, me.peer()))
                 .collect(),
         });
