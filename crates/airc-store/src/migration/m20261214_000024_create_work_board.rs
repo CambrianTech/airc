@@ -122,16 +122,17 @@ impl MigrationTrait for Migration {
                     .col(
                         ColumnDef::new(WorkProjectionCursors::Epoch)
                             .big_integer()
-                            .not_null(),
+                            .null(),
                     )
                     .col(
                         ColumnDef::new(WorkProjectionCursors::Counter)
                             .big_integer()
-                            .not_null(),
+                            .null(),
                     )
+                    .col(ColumnDef::new(WorkProjectionCursors::EventId).uuid().null())
                     .col(
-                        ColumnDef::new(WorkProjectionCursors::EventId)
-                            .uuid()
+                        ColumnDef::new(WorkProjectionCursors::State)
+                            .small_integer()
                             .not_null(),
                     )
                     .to_owned(),
@@ -194,4 +195,5 @@ enum WorkProjectionCursors {
     Epoch,
     Counter,
     EventId,
+    State,
 }

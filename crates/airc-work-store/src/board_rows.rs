@@ -112,6 +112,24 @@ fn card_row(room: RoomId, card: &WorkCard) -> Result<work_card::ActiveModel, Boa
 }
 
 impl<C: ConnectionTrait + Sync> BoardRows<'_, C> {
+    /// Deletes every row of this room's board: where a rebuild from the room's log starts.
+    pub async fn clear(&self) -> Result<(), BoardRowsError> {
+        let room = self.room.as_uuid();
+        work_card::Entity::delete_many()
+            .filter(work_card::Column::RoomId.eq(room))
+            .exec(self.conn)
+            .await?;
+        work_record::Entity::delete_many()
+            .filter(work_record::Column::RoomId.eq(room))
+            .exec(self.conn)
+            .await?;
+        work_history::Entity::delete_many()
+            .filter(work_history::Column::RoomId.eq(room))
+            .exec(self.conn)
+            .await?;
+        Ok(())
+    }
+
     async fn cards(
         &self,
         ids: &BTreeSet<airc_work::WorkCardId>,

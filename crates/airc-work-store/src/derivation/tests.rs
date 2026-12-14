@@ -1,0 +1,226 @@
+use std::sync::Arc;
+
+use airc_bus::envelope::{DeliveryClass, Kind};
+use airc_bus::DurableSink;
+use airc_core::{ClientId, PeerId};
+use airc_work::{
+    encode_work_event, BoardRecords, Touches, WorkBoardProjection, WorkCardId, WorkEvent,
+};
+use bytes::Bytes;
+
+use super::*;
+use crate::tests::{card_claimed, card_created, card_state_changed};
+
+fn room() -> RoomId {
+    RoomId::from_u128(0x0b0a)
+}
+
+/// A work event as the bus stores it, at `(1, counter)` in `ROOM`.
+fn at(counter: u64, event: &WorkEvent) -> Envelope {
+    let (headers, body) = encode_work_event(event).unwrap();
+    let mut envelope = Envelope::new(
+        room(),
+        (PeerId::from_u128(2), ClientId::from_u128(3)),
+        Kind::Event,
+        DeliveryClass::Durable,
+        Bytes::from(body.to_payload()),
+    )
+    .with_event_id(EventId::from_u128(0xe000 + u128::from(counter)));
+    envelope.headers = headers;
+    envelope.seq = Seq::new(1, counter);
+    envelope.occurred_at_ms = event.occurred_at_ms();
+    envelope
+}
+
+async fn sink() -> SqliteDurableSink {
+    SqliteDurableSink::in_memory()
+        .await
+        .unwrap()
+        .deriving(airc_store::Derivations::default().with(Arc::new(WorkRows)))
+}
+
+async fn append(sink: &SqliteDurableSink, events: &[&Envelope]) {
+    sink.append_batch(events).await.unwrap();
+}
+
+async fn cursor(sink: &SqliteDurableSink) -> RoomCursor {
+    room_cursor(sink.fixture_connection(), room())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn rebuild(sink: &SqliteDurableSink, chunk: u64) {
+    while WorkRows::rebuild_chunk(sink, room(), chunk).await.unwrap() == RowsState::Rebuilding {}
+}
+
+/// The rows equal the in-memory fold of `events` in owner order, for every record they touch.
+async fn assert_rows_fold(sink: &SqliteDurableSink, events: &[&Envelope]) {
+    let mut ordered = events.to_vec();
+    ordered.sort_by_key(|e| Position::of(e));
+    let mut memory = WorkBoardProjection::new();
+    let mut touched = Touches::default();
+    for envelope in ordered {
+        let body = Body::from_payload(&envelope.payload).ok();
+        let work = decode_work_source(WorkSource {
+            event_id: envelope.event_id,
+            peer_id: envelope.from.0,
+            headers: &envelope.headers,
+            body: body.as_ref(),
+        })
+        .unwrap();
+        touched.extend(work.touches());
+        fold(&mut memory, &work).await.unwrap();
+    }
+    assert_eq!(
+        BoardRows::new(sink.fixture_connection(), room())
+            .load(&touched)
+            .await
+            .unwrap(),
+        memory.load(&touched).await.unwrap()
+    );
+}
+
+// what this catches: a room's rows starting from its newest event instead of its log (a room never
+// derived must rebuild before any append folds into it), or never going live.
+#[tokio::test]
+async fn a_room_rebuilds_from_its_log_then_folds_live() {
+    let card = WorkCardId::from_u128(0xca1);
+    let (created, claimed) = (
+        at(1, &card_created(card)),
+        at(2, &card_claimed(card, 7, 2, 1500)),
+    );
+    let sink = sink().await;
+    append(&sink, &[&created]).await;
+    assert_eq!(cursor(&sink).await, RoomCursor::RESTART);
+    append(&sink, &[&claimed]).await;
+    assert_eq!(cursor(&sink).await.state, RowsState::Rebuilding);
+    rebuild(&sink, 1).await;
+    assert_eq!(
+        cursor(&sink).await,
+        RoomCursor {
+            through: Some(Position::of(&claimed)),
+            state: RowsState::Live,
+        }
+    );
+    let changed = at(3, &card_state_changed(card));
+    append(&sink, &[&changed]).await;
+    assert_eq!(cursor(&sink).await.through, Some(Position::of(&changed)));
+    assert_rows_fold(&sink, &[&created, &claimed, &changed]).await;
+}
+
+// what this catches: a late event (behind the cursor) dropped from live rows, or a rebuild resuming
+// past it: the room restarts from nothing and its rows equal the whole log folded in owner order.
+#[tokio::test]
+async fn a_late_event_restarts_the_rebuild_and_the_rows_hold_it() {
+    let card = WorkCardId::from_u128(0xca2);
+    let created = at(1, &card_created(card));
+    let changed = at(3, &card_state_changed(card));
+    let sink = sink().await;
+    append(&sink, &[&created, &changed]).await;
+    rebuild(&sink, 10).await;
+    assert_eq!(cursor(&sink).await.state, RowsState::Live);
+    let late = at(2, &card_claimed(card, 7, 2, 1500));
+    append(&sink, &[&late]).await;
+    assert_eq!(cursor(&sink).await, RoomCursor::RESTART);
+    rebuild(&sink, 1).await;
+    assert_rows_fold(&sink, &[&created, &late, &changed]).await;
+}
+
+// what this catches: an append arriving between rebuild chunks lost (the rebuild must reach it) or
+// folded twice (appends leave a rebuilding room to the rebuild); a late one mid-rebuild restarts.
+#[tokio::test]
+async fn appends_between_rebuild_chunks_are_held_once() {
+    let card = WorkCardId::from_u128(0xca3);
+    let created = at(1, &card_created(card));
+    let claimed = at(3, &card_claimed(card, 7, 2, 1500));
+    let sink = sink().await;
+    append(&sink, &[&created, &claimed]).await;
+    assert_eq!(
+        WorkRows::rebuild_chunk(&sink, room(), 2).await.unwrap(),
+        RowsState::Rebuilding,
+        "a full chunk has not seen the tip"
+    );
+    assert_eq!(cursor(&sink).await.through, Some(Position::of(&claimed)));
+    let ahead = at(4, &card_state_changed(card));
+    append(&sink, &[&ahead]).await;
+    assert_eq!(
+        cursor(&sink).await.through,
+        Some(Position::of(&claimed)),
+        "an event ahead of the rebuild is left to it"
+    );
+    let late = at(2, &card_claimed(card, 8, 2, 1400));
+    append(&sink, &[&late]).await;
+    assert_eq!(cursor(&sink).await, RoomCursor::RESTART);
+    rebuild(&sink, 1).await;
+    assert_rows_fold(&sink, &[&created, &late, &claimed, &ahead]).await;
+}
+
+/// A derivation after the work rows that refuses every append.
+struct Refusing;
+
+#[derive(Debug, thiserror::Error)]
+#[error("refused")]
+struct Refused;
+
+#[async_trait]
+impl AppendDerivation for Refusing {
+    async fn derive(
+        &self,
+        _txn: &DatabaseTransaction,
+        _inserted: &[&Envelope],
+    ) -> Result<(), DerivationError> {
+        Err(Box::new(Refused))
+    }
+}
+
+// what this catches: a failed append leaving part of a fold behind: every record it wrote, and the
+// cursor it advanced, roll back with the event (Codex on #1731: rollback with the watermark).
+#[tokio::test]
+async fn a_refused_append_rolls_back_every_record_and_the_cursor() {
+    let card = WorkCardId::from_u128(0xca4);
+    let created = at(1, &card_created(card));
+    let live = sink().await;
+    append(&live, &[&created]).await;
+    rebuild(&live, 10).await;
+    let before = cursor(&live).await;
+    let refusing = live.deriving(
+        airc_store::Derivations::default()
+            .with(Arc::new(WorkRows))
+            .with(Arc::new(Refusing)),
+    );
+    let claimed = at(2, &card_claimed(card, 7, 2, 1500));
+    assert!(refusing.append_batch(&[&claimed]).await.is_err());
+    assert_eq!(cursor(&refusing).await, before);
+    assert_rows_fold(&refusing, &[&created]).await;
+}
+
+// what this catches: the cursor or its state lost across a restart: a reopened store resumes the
+// room live where it stood, and folds the next event onto the rows it kept.
+#[tokio::test]
+async fn the_rows_and_cursor_survive_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events.sqlite");
+    let open = || async {
+        SqliteDurableSink::open_path(&path)
+            .await
+            .unwrap()
+            .deriving(airc_store::Derivations::default().with(Arc::new(WorkRows)))
+    };
+    let card = WorkCardId::from_u128(0xca5);
+    let created = at(1, &card_created(card));
+    let first = open().await;
+    append(&first, &[&created]).await;
+    rebuild(&first, 10).await;
+    let held = cursor(&first).await;
+    drop(first);
+    let reopened = open().await;
+    assert_eq!(cursor(&reopened).await, held);
+    let claimed = at(2, &card_claimed(card, 7, 2, 1500));
+    append(&reopened, &[&claimed]).await;
+    assert_eq!(
+        cursor(&reopened).await.through,
+        Some(Position::of(&claimed))
+    );
+    assert_rows_fold(&reopened, &[&created, &claimed]).await;
+}

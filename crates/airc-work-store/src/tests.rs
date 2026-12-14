@@ -12,7 +12,7 @@ use airc_work::{
 
 use super::*;
 
-fn card_created(card_id: WorkCardId) -> WorkEvent {
+pub(crate) fn card_created(card_id: WorkCardId) -> WorkEvent {
     WorkEvent::CardCreated(CardCreated {
         card_id,
         repo: RepoId::new("CambrianTech/airc").unwrap(),
@@ -27,7 +27,7 @@ fn card_created(card_id: WorkCardId) -> WorkEvent {
     })
 }
 
-fn card_state_changed(card_id: WorkCardId) -> WorkEvent {
+pub(crate) fn card_state_changed(card_id: WorkCardId) -> WorkEvent {
     WorkEvent::CardStateChanged(CardStateChanged {
         card_id,
         state: CardState::Review,
@@ -332,7 +332,12 @@ async fn drain_sequence_through_store_replays_into_projection_state() {
 // anywhere, including across a first-write-wins arbitration boundary.
 // ---------------------------------------------------------------------
 
-fn card_claimed(card_id: WorkCardId, claim: u128, owner: u128, claimed_at_ms: u64) -> WorkEvent {
+pub(crate) fn card_claimed(
+    card_id: WorkCardId,
+    claim: u128,
+    owner: u128,
+    claimed_at_ms: u64,
+) -> WorkEvent {
     WorkEvent::CardClaimed(airc_work::WorkCardClaimed {
         selected_at_ms: None,
         card_id,

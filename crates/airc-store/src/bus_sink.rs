@@ -832,5 +832,8 @@ fn has_windows_drive_prefix(path: &str) -> bool {
     bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic()
 }
 
+mod gated;
+pub use gated::Gated;
+
 #[cfg(test)]
 mod tests;

@@ -75,7 +75,7 @@ pub use account_registry::{StoredAccountRegistry, StoredAccountRegistryGistSenti
 pub use append_derivation::{AppendDerivation, DerivationError, Derivations};
 pub use beacon::StoredBeacon;
 pub use bus_epoch_store::SqliteEpochStore;
-pub use bus_sink::SqliteDurableSink;
+pub use bus_sink::{Gated, SqliteDurableSink};
 pub use consumer_registry::{check_consumer_compatibility, ConsumerRegistration};
 pub use error::{AheadOfBinary, StoreError, AHEAD_OF_BINARY_DEFAULT_ADVICE};
 pub use history_count::CountHistory;
