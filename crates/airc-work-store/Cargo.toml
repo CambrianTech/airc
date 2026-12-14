@@ -22,6 +22,7 @@ uuid = "1"
 airc-work = { path = "../airc-work" }
 thiserror = "1"
 ciborium = "0.2"
+serde_bytes = "0.11"
 sea-orm = { version = "1", default-features = false }
 serde = { version = "1", features = ["derive"] }
 

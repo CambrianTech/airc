@@ -8,7 +8,9 @@
 
 #![deny(unsafe_code)]
 
+mod board_read;
 mod board_rows;
+pub use board_read::{board_from_rows, read_board_rows, BoardFromRowsError, BoardRead};
 mod derivation;
 mod rebuild;
 pub use board_rows::{priority_code, state_code, BoardRows, BoardRowsError};

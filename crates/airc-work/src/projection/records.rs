@@ -331,6 +331,30 @@ impl WorkBoardProjection {
     }
 }
 
+impl WorkBoardProjection {
+    /// A whole board from every record a store holds for it: a board read from rows instead of a
+    /// replay. The projection keeps no state beyond its records.
+    pub fn from_records(set: RecordSet) -> Self {
+        let mut board = Self::new();
+        board.cards = set.cards;
+        board.lanes = set.lanes;
+        board.workspaces = set.workspaces;
+        board.workspace_pressure = set.workspace_pressure;
+        board.pending_drains = set.pending_drains;
+        board.drain_history = set.drains_completed;
+        board.repo_tracking = set.repo_tracking;
+        board.pull_requests = set.pull_requests;
+        board.manager_hats = set.manager_hats;
+        board.agent_availability = set.agent_availability;
+        board.hygiene_reports = set.hygiene_reports;
+        board.submission_reviews = set.submission_reviews;
+        board.review_rejections = set.review_rejections;
+        board.review_requests = set.review_requests;
+        board.review_request_rejections = set.review_request_rejections;
+        board
+    }
+}
+
 /// The in-memory projection is a board's records too: the replay a table is proven against.
 impl BoardRecords for WorkBoardProjection {
     type Error = std::convert::Infallible;

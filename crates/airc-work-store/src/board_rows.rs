@@ -41,7 +41,7 @@ impl<'c, C> BoardRows<'c, C> {
 
 /// The stored code of each keyed record kind. Stored, so never renumbered.
 #[derive(Debug, Clone, Copy)]
-enum Keyed {
+pub(crate) enum Keyed {
     Lane = 1,
     Workspace = 2,
     WorkspacePressure = 3,
@@ -56,11 +56,41 @@ enum Keyed {
     ReviewRequestRejection = 12,
 }
 
+impl Keyed {
+    pub(crate) fn from_code(code: i16) -> Option<Self> {
+        Some(match code {
+            1 => Self::Lane,
+            2 => Self::Workspace,
+            3 => Self::WorkspacePressure,
+            4 => Self::PendingDrain,
+            5 => Self::RepoTracking,
+            6 => Self::PullRequest,
+            7 => Self::ManagerHat,
+            8 => Self::AgentAvailability,
+            9 => Self::SubmissionReview,
+            10 => Self::ReviewRejection,
+            11 => Self::ReviewRequest,
+            12 => Self::ReviewRequestRejection,
+            _ => return None,
+        })
+    }
+}
+
 /// The stored code of each append-only history. Stored, so never renumbered.
 #[derive(Debug, Clone, Copy)]
-enum History {
+pub(crate) enum History {
     DrainCompleted = 1,
     HygieneReport = 2,
+}
+
+impl History {
+    pub(crate) fn from_code(code: i16) -> Option<Self> {
+        match code {
+            1 => Some(Self::DrainCompleted),
+            2 => Some(Self::HygieneReport),
+            _ => None,
+        }
+    }
 }
 
 /// A card state's stored code: the listing index orders and seeks on it. Never renumbered.
@@ -86,13 +116,13 @@ pub fn priority_code(priority: Priority) -> i16 {
     }
 }
 
-fn encoded<T: Serialize>(value: &T) -> Result<Vec<u8>, BoardRowsError> {
+pub(crate) fn encoded<T: Serialize>(value: &T) -> Result<Vec<u8>, BoardRowsError> {
     let mut bytes = Vec::new();
     ciborium::into_writer(value, &mut bytes)?;
     Ok(bytes)
 }
 
-fn decoded<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, BoardRowsError> {
+pub(crate) fn decoded<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, BoardRowsError> {
     Ok(ciborium::from_reader(bytes)?)
 }
 

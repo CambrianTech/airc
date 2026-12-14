@@ -1,5 +1,6 @@
 //! Work a derivation does outside an append, under the same rule as an append: one transaction
-//! under the file's write gate, so no append interleaves with it. A rebuild of a room's derived
+//! under the file's write gate, so no append interleaves with it ([`SqliteDurableSink::gated`]);
+//! and reads of derived rows as one consistent snapshot ([`SqliteDurableSink::snapshot`]). A rebuild of a room's derived
 //! rows runs here a chunk at a time, reading the room's log in owner order
 //! ([`Gated::log_after`]), and can take a room live at its tip with nothing arriving in between.
 
@@ -65,6 +66,18 @@ impl SqliteDurableSink {
         let value = work(&Gated { txn: &txn })
             .await
             .map_err(BusError::SinkSource)?;
+        txn.commit().await.map_err(BusError::sink_source)?;
+        Ok(value)
+    }
+
+    /// Runs `read` in one read transaction on the reader pool: one consistent snapshot (WAL), so a
+    /// listing and its counts agree, and no read waits on the write gate.
+    pub async fn snapshot<T>(
+        &self,
+        read: impl AsyncFnOnce(&DatabaseTransaction) -> Result<T, DerivationError>,
+    ) -> Result<T, BusError> {
+        let txn = self.readers.begin().await.map_err(BusError::sink_source)?;
+        let value = read(&txn).await.map_err(BusError::SinkSource)?;
         txn.commit().await.map_err(BusError::sink_source)?;
         Ok(value)
     }

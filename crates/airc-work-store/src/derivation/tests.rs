@@ -254,3 +254,47 @@ async fn the_driver_rebuilds_every_room_the_derivation_leaves_rebuilding() {
     assert_rows_fold(&sink, &[&created, &late, &changed]).await;
     driver.abort();
 }
+
+// what this catches: a board read from rows that differs from the log's fold (a kind left out of
+// the wire form, history out of order), or rows served while rebuilding.
+#[tokio::test]
+async fn a_board_read_from_rows_equals_the_fold_of_its_log() {
+    let card = WorkCardId::from_u128(0xca7);
+    let events = [
+        at(1, &card_created(card)),
+        at(2, &card_claimed(card, 7, 2, 1500)),
+        at(3, &card_state_changed(card)),
+    ];
+    let sink = sink().await;
+    let read = async |sink: &SqliteDurableSink| {
+        sink.snapshot(async |txn: &DatabaseTransaction| {
+            crate::read_board_rows(txn, room())
+                .await
+                .map_err(|error| Box::new(error) as DerivationError)
+        })
+        .await
+        .unwrap()
+    };
+    append(&sink, &events.iter().collect::<Vec<_>>()).await;
+    assert_eq!(read(&sink).await, crate::BoardRead::Rebuilding);
+    rebuild(&sink, 2).await;
+    let crate::BoardRead::Live(bytes) = read(&sink).await else {
+        panic!("a rebuilt room reads live");
+    };
+    let mut memory = WorkBoardProjection::new();
+    for envelope in &events {
+        let body = Body::from_payload(&envelope.payload).ok();
+        let work = decode_work_source(WorkSource {
+            event_id: envelope.event_id,
+            peer_id: envelope.from.0,
+            headers: &envelope.headers,
+            body: body.as_ref(),
+        })
+        .unwrap();
+        fold(&mut memory, &work).await.unwrap();
+    }
+    assert_eq!(
+        serde_json::to_value(crate::board_from_rows(&bytes).unwrap().snapshot()).unwrap(),
+        serde_json::to_value(memory.snapshot()).unwrap()
+    );
+}
