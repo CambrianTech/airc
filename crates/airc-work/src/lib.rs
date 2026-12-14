@@ -77,6 +77,7 @@ pub use pull_requests::{
 };
 pub use recipe::{NextStepProposal, Recipe, RecipeContext, RecipeRef, RecipeRegistry};
 pub use replay::{
-    decode_transcript_work_event, project_transcript_work_events, transcript_is_work_event,
-    WorkReplayError, WorkReplayItem,
+    decode_transcript_work_event, decode_work_source, is_work_event,
+    project_transcript_work_events, transcript_is_work_event, WorkReplayError, WorkReplayItem,
+    WorkSource,
 };

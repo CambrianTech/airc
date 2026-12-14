@@ -1,6 +1,6 @@
 //! Replay work-domain events from recorded AIRC transcripts.
 
-use airc_core::{EventId, TranscriptCursor, TranscriptEvent};
+use airc_core::{Body, EventId, Headers, PeerId, TranscriptCursor, TranscriptEvent};
 use airc_protocol::HEADER_FORGE_BODY_HINT;
 
 use crate::{decode_work_event, ProjectionError, WorkBoardProjection, WorkEvent};
@@ -41,62 +41,93 @@ pub enum WorkReplayError {
     },
 }
 
-pub fn transcript_is_work_event(event: &TranscriptEvent) -> bool {
-    event
-        .headers
+/// The four facts the work decode reads from a stored event, whichever log holds it: a transcript
+/// (a client's read) or a bus envelope (the store's append, where the board's rows are derived).
+#[derive(Debug, Clone, Copy)]
+pub struct WorkSource<'a> {
+    pub event_id: EventId,
+    pub peer_id: PeerId,
+    pub headers: &'a Headers,
+    pub body: Option<&'a Body>,
+}
+
+impl<'a> From<&'a TranscriptEvent> for WorkSource<'a> {
+    fn from(event: &'a TranscriptEvent) -> Self {
+        Self {
+            event_id: event.event_id,
+            peer_id: event.peer_id,
+            headers: &event.headers,
+            body: event.body.as_ref(),
+        }
+    }
+}
+
+/// Whether these headers mark a work-domain event: the one selector, cheap, before any decode.
+pub fn is_work_event(headers: &Headers) -> bool {
+    headers
         .get(HEADER_FORGE_BODY_HINT)
         .is_some_and(|hint| crate::codec::is_work_event_hint(hint))
+}
+
+pub fn transcript_is_work_event(event: &TranscriptEvent) -> bool {
+    is_work_event(&event.headers)
 }
 
 pub fn decode_transcript_work_event(
     event: &TranscriptEvent,
 ) -> Result<WorkReplayItem, WorkReplayError> {
-    if !transcript_is_work_event(event) {
+    Ok(WorkReplayItem {
+        cursor: event.cursor(),
+        event: decode_work_source(event.into())?,
+    })
+}
+
+/// Decodes one work event and applies the sender checks (a claim, a submission or a review signed
+/// by someone else is rejected, typed), from either log.
+pub fn decode_work_source(event: WorkSource<'_>) -> Result<WorkEvent, WorkReplayError> {
+    if !is_work_event(event.headers) {
         return Err(WorkReplayError::NotWorkEvent {
             event_id: event.event_id,
         });
     }
-    let mut work_event =
-        decode_work_event(&event.headers, event.body.as_ref()).map_err(|source| {
-            // The body discriminator wins over the optional routing hint. A
-            // spoofed hint must not hide corruption in another event family.
-            let body_kind = match event.body.as_ref() {
-                Some(airc_core::Body::Json(value)) => {
-                    value.get("kind").and_then(|kind| kind.as_str())
-                }
-                _ => None,
-            };
-            let kind = body_kind.or_else(|| {
-                event
-                    .headers
-                    .get(crate::HEADER_FORGE_WORK_EVENT_KIND)
-                    .map(String::as_str)
-            });
-            // Nothing under the extension hint may mutate a legacy board. Drop
-            // unsupported/mismatched review packets visibly, exactly as older
-            // readers ignore the extension, while preserving stream progress.
-            if event
+    let mut work_event = decode_work_event(event.headers, event.body).map_err(|source| {
+        // The body discriminator wins over the optional routing hint. A
+        // spoofed hint must not hide corruption in another event family.
+        let body_kind = match event.body {
+            Some(airc_core::Body::Json(value)) => value.get("kind").and_then(|kind| kind.as_str()),
+            _ => None,
+        };
+        let kind = body_kind.or_else(|| {
+            event
                 .headers
-                .get(HEADER_FORGE_BODY_HINT)
-                .is_some_and(|hint| hint == crate::BODY_HINT_FORGE_WORK_REVIEW)
-                || kind == Some("work_submission_reviewed")
-            {
-                WorkReplayError::RejectedReview {
-                    event_id: event.event_id,
-                    source,
-                }
-            } else if kind == Some("work_submitted") {
-                WorkReplayError::RejectedSubmission {
-                    event_id: event.event_id,
-                    source,
-                }
-            } else {
-                WorkReplayError::Codec {
-                    event_id: event.event_id,
-                    source,
-                }
+                .get(crate::HEADER_FORGE_WORK_EVENT_KIND)
+                .map(String::as_str)
+        });
+        // Nothing under the extension hint may mutate a legacy board. Drop
+        // unsupported/mismatched review packets visibly, exactly as older
+        // readers ignore the extension, while preserving stream progress.
+        if event
+            .headers
+            .get(HEADER_FORGE_BODY_HINT)
+            .is_some_and(|hint| hint == crate::BODY_HINT_FORGE_WORK_REVIEW)
+            || kind == Some("work_submission_reviewed")
+        {
+            WorkReplayError::RejectedReview {
+                event_id: event.event_id,
+                source,
             }
-        })?;
+        } else if kind == Some("work_submitted") {
+            WorkReplayError::RejectedSubmission {
+                event_id: event.event_id,
+                source,
+            }
+        } else {
+            WorkReplayError::Codec {
+                event_id: event.event_id,
+                source,
+            }
+        }
+    })?;
     if let WorkEvent::CardUpdated(update) = &mut work_event {
         if update.claim_selection.as_ref().is_some_and(|choice| {
             choice.owner != event.peer_id || update.updated_by != event.peer_id
@@ -137,10 +168,7 @@ pub fn decode_transcript_work_event(
             });
         }
     }
-    Ok(WorkReplayItem {
-        cursor: event.cursor(),
-        event: work_event,
-    })
+    Ok(work_event)
 }
 
 pub fn project_transcript_work_events(
