@@ -260,19 +260,28 @@ CREATE TABLE files (
   created_at_ms INTEGER NOT NULL
 );
 
-CREATE TABLE queue_cards (
-  repo TEXT NOT NULL,
-  issue_number INTEGER NOT NULL,
-  status TEXT NOT NULL,
-  owner TEXT,
-  branch TEXT,
-  priority TEXT,
-  next_action TEXT,
-  evidence TEXT,
-  last_event_id TEXT REFERENCES events(event_id),
-  updated_at_ms INTEGER NOT NULL,
-  raw_json BLOB NOT NULL,
-  PRIMARY KEY(repo, issue_number)
+CREATE TABLE work_cards (
+  room_id BLOB NOT NULL,
+  card_id BLOB NOT NULL,
+  state INTEGER NOT NULL,           -- CardState, typed rank
+  priority INTEGER NOT NULL,        -- p0 = 0 .. p3 = 3
+  owner BLOB,
+  claim_id BLOB,
+  claim_generation INTEGER NOT NULL,
+  lease_expires_at_ms INTEGER,
+  activity_at_ms INTEGER NOT NULL,  -- card activity; a lease renewal never moves it
+  record BLOB NOT NULL,             -- the WorkCard, CBOR
+  PRIMARY KEY(room_id, card_id)
+);
+
+CREATE INDEX work_cards_listing_idx
+  ON work_cards(room_id, state, priority, activity_at_ms DESC, card_id);
+
+CREATE TABLE work_projection_cursors (
+  room_id BLOB PRIMARY KEY,
+  epoch INTEGER NOT NULL,
+  counter INTEGER NOT NULL,
+  event_id BLOB NOT NULL
 );
 
 CREATE TABLE health_samples (
@@ -287,6 +296,29 @@ CREATE TABLE health_samples (
 
 Projection tables are caches. They can be rebuilt from `events`. If a projection
 cannot be rebuilt, it is the wrong abstraction.
+
+### The work board is rows, selected by the database
+
+Measured on the M5 2026-12-13: each resident's board was a 1-2.6 MB JSON snapshot per scope (Atlas held
+656 of them), parsed whole, resumed by replay, rewritten whole and filtered in Rust; claim heartbeats were
+~2,800 of the last 3,000 rows in the busiest board room. The board moves into `work_cards`:
+
+- **One writer, transactional with its watermark.** The daemon's ingest projects a work event in the same
+  transaction as its `bus_events` row and advances `work_projection_cursors` to it. The fold stays
+  `airc-work`'s (read the card's row, apply the one event with the existing arbitration and close guards,
+  write the row; an event whose fold touches several records writes each in that transaction); there is
+  no second fold and no client-side cache.
+- **Reads are selections.** `work list` is `WHERE room_id = ? AND state IN (...) ORDER BY priority,
+  activity_at_ms DESC, card_id LIMIT ?` plus a `count(*)` per group, on `work_cards_listing_idx`. Only the
+  returned rows' `record` is decoded; the card id is the deterministic tie-break.
+- **A lease renewal is not activity.** A heartbeat updates `lease_expires_at_ms` only, never
+  `activity_at_ms`, and is refused unless it names the card's current `claim_generation`.
+- **Parity before deletion.** A rebuild replays the room's log into the table (the log stays the
+  authority). For every room the rows equal `WorkBoardProjection`'s fold before the per-scope snapshots
+  (`work-board-cache/`) and their replay path are deleted. Lanes, workspaces, pull requests and reviews
+  follow as their own keyed tables, one slice each; the snapshot is deleted with the last one.
+- **Superseded heartbeats leave the log** once the lease row holds their only effect (a retention class,
+  its own slice after parity).
 
 ## Rust Traits And ORM Boundary
 
