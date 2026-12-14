@@ -452,3 +452,78 @@ async fn the_rows_hold_the_bus_log_alone_and_both_boards_keep_their_visibility_a
         vec![both, detached_only]
     );
 }
+
+fn heartbeat(card: WorkCardId, claim: u128, owner: u128, at_ms: u64) -> WorkEvent {
+    WorkEvent::ClaimHeartbeat(airc_work::ClaimHeartbeat {
+        card_id: card,
+        claim_id: airc_work::ClaimId::from_u128(claim),
+        owner: PeerId::from_u128(owner),
+        ttl_ms: 600_000,
+        heartbeat_at_ms: at_ms,
+    })
+}
+
+fn released(card: WorkCardId, claim: u128, owner: u128, at_ms: u64) -> WorkEvent {
+    WorkEvent::ClaimReleased(airc_work::ClaimReleased {
+        card_id: card,
+        claim_id: airc_work::ClaimId::from_u128(claim),
+        owner: PeerId::from_u128(owner),
+        reason: None,
+        released_at_ms: at_ms,
+        taken_over_from: None,
+    })
+}
+
+// what this catches (Codex, 2026-12-14: lease semantics before any heartbeat fast path): rows whose
+// lease differs from the full fold when a heartbeat lands on an expired lease, after its claim was
+// released, or after the card was reclaimed by another peer, delivered in order or late (behind the
+// rows' watermark, so the room restarts). Any future fast-applied late heartbeat must keep this green.
+#[tokio::test]
+async fn leases_equal_the_full_fold_for_expired_released_and_reclaimed_claims_in_any_arrival() {
+    let card = WorkCardId::from_u128(0x1ea5e);
+    let created = at(1, &card_created(card));
+    let claimed = at(2, &card_claimed(card, 7, 2, 1_500));
+    let on_expired = at(3, &heartbeat(card, 7, 2, 1_500 + 600_000 + 1));
+    let release = at(4, &released(card, 7, 2, 700_000));
+    let after_release = at(5, &heartbeat(card, 7, 2, 700_001));
+    let reclaimed = at(6, &card_claimed(card, 8, 3, 700_100));
+    let stale_claim = at(7, &heartbeat(card, 7, 2, 700_200));
+    let current = at(8, &heartbeat(card, 8, 3, 700_300));
+    let renewed = at(9, &heartbeat(card, 8, 3, 900_000));
+    let log = [
+        &created,
+        &claimed,
+        &on_expired,
+        &release,
+        &after_release,
+        &reclaimed,
+        &stale_claim,
+        &current,
+        &renewed,
+    ];
+
+    let in_order = sink().await;
+    append(&in_order, &log).await;
+    rebuild(&in_order, 3).await;
+    assert_rows_fold(&in_order, &log).await;
+
+    // each heartbeat arrives last, behind everything after it in the log
+    for late in [&on_expired, &after_release, &stale_claim, &current] {
+        let sink = sink().await;
+        let rest: Vec<&Envelope> = log
+            .iter()
+            .copied()
+            .filter(|e| e.event_id != late.event_id)
+            .collect();
+        append(&sink, &rest).await;
+        rebuild(&sink, 3).await;
+        append(&sink, &[late]).await;
+        assert_eq!(
+            cursor(&sink).await,
+            RoomCursor::RESTART,
+            "a late heartbeat restarts its room"
+        );
+        rebuild(&sink, 3).await;
+        assert_rows_fold(&sink, &log).await;
+    }
+}
