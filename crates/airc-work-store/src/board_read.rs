@@ -53,6 +53,9 @@ pub async fn read_board_rows<C: ConnectionTrait>(
         Some(_) | None => return Ok(BoardRead::Rebuilding),
     }
     let room = room.as_uuid();
+    // bounded: one room's live board, the set every consumer folds whole today; it replaces a replay of the
+    // room's whole log (the M5's largest: 1,167 cards, 2.3 MB, against 118,609 events). Listings replace it per
+    // consumer and this read is deleted (card e04edb92).
     let cards = work_card::Entity::find()
         .filter(work_card::Column::RoomId.eq(room))
         .all(conn)
@@ -60,6 +63,7 @@ pub async fn read_board_rows<C: ConnectionTrait>(
         .into_iter()
         .map(|row| serde_bytes::ByteBuf::from(row.record))
         .collect();
+    // bounded: the same room's keyed records, read whole for the same consumers (card e04edb92)
     let keyed = work_record::Entity::find()
         .filter(work_record::Column::RoomId.eq(room))
         .all(conn)
@@ -71,6 +75,7 @@ pub async fn read_board_rows<C: ConnectionTrait>(
             record: row.record.into(),
         })
         .collect();
+    // bounded: the same room's histories, read whole for the same consumers (card e04edb92)
     let history = work_history::Entity::find()
         .filter(work_history::Column::RoomId.eq(room))
         .order_by_asc(work_history::Column::Kind)

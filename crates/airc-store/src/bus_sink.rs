@@ -279,6 +279,7 @@ impl DurableSink for SqliteDurableSink {
         let inserted = if self.derivations.is_empty() {
             Vec::new()
         } else {
+            // bounded: the primary keys of this append's own batch
             let stored: std::collections::HashSet<uuid::Uuid> = bus_event::Entity::find()
                 .select_only()
                 .column(bus_event::Column::EventId)

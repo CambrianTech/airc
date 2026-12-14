@@ -167,6 +167,7 @@ impl<C: ConnectionTrait + Sync> BoardRows<'_, C> {
         if ids.is_empty() {
             return Ok(BTreeMap::new());
         }
+        // bounded: the card ids one event's fold touches (`Touches`), by primary key
         work_card::Entity::find()
             .filter(work_card::Column::RoomId.eq(self.room.as_uuid()))
             .filter(work_card::Column::CardId.is_in(ids.iter().map(|id| id.as_uuid())))
@@ -193,6 +194,7 @@ impl<C: ConnectionTrait + Sync> BoardRows<'_, C> {
             return Ok(BTreeMap::new());
         }
         let encoded_keys = keys.iter().map(encoded).collect::<Result<Vec<_>, _>>()?;
+        // bounded: the keys of one kind one event's fold touches (`Touches`), by primary key
         work_record::Entity::find()
             .filter(work_record::Column::RoomId.eq(self.room.as_uuid()))
             .filter(work_record::Column::Kind.eq(kind as i16))

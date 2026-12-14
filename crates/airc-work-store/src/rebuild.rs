@@ -8,7 +8,7 @@ use airc_bus::BusError;
 use airc_core::{RoomId, Settlement};
 use airc_store::entities::work_projection_cursor;
 use airc_store::{DerivationError, Gated, SqliteDurableSink};
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 use tokio::sync::Notify;
 
 use crate::{DerivationRowError, RowsState, WorkRows};
@@ -35,18 +35,22 @@ pub async fn rebuild_rooms(sink: Arc<SqliteDurableSink>, wake: Arc<Notify>) -> R
         if let Err(error) = settled(&sink).await {
             return error;
         }
-        let rooms = match sink
-            .gated(async |gated: &Gated<'_>| {
-                rebuilding(gated)
-                    .await
-                    .map_err(|error| Box::new(error) as DerivationError)
-            })
-            .await
-        {
-            Ok(rooms) => rooms,
-            Err(error) => return error.into(),
-        };
-        for room in rooms {
+        // one rebuilding room at a time, in room order: a room a refusal leaves rebuilding is passed, not re-read
+        let mut after = None;
+        loop {
+            let room = match sink
+                .gated(async |gated: &Gated<'_>| {
+                    next_rebuilding(gated, after)
+                        .await
+                        .map_err(|error| Box::new(error) as DerivationError)
+                })
+                .await
+            {
+                Ok(Some(room)) => room,
+                Ok(None) => break,
+                Err(error) => return error.into(),
+            };
+            after = Some(room);
             loop {
                 match WorkRows::rebuild_chunk(&sink, room, REBUILD_CHUNK).await {
                     Ok(RowsState::Rebuilding) => continue,
@@ -73,15 +77,22 @@ async fn settled(sink: &SqliteDurableSink) -> Result<(), RebuildError> {
     Ok(())
 }
 
-async fn rebuilding(gated: &Gated<'_>) -> Result<Vec<RoomId>, DerivationRowError> {
-    Ok(work_projection_cursor::Entity::find()
+/// The first rebuilding room after `after`, in room order.
+async fn next_rebuilding(
+    gated: &Gated<'_>,
+    after: Option<RoomId>,
+) -> Result<Option<RoomId>, DerivationRowError> {
+    let mut query = work_projection_cursor::Entity::find()
         .select_only()
         .column(work_projection_cursor::Column::RoomId)
         .filter(work_projection_cursor::Column::State.eq(RowsState::Rebuilding.code()))
+        .order_by_asc(work_projection_cursor::Column::RoomId);
+    if let Some(after) = after {
+        query = query.filter(work_projection_cursor::Column::RoomId.gt(after.as_uuid()));
+    }
+    Ok(query
         .into_tuple::<uuid::Uuid>()
-        .all(gated.txn())
+        .one(gated.txn())
         .await?
-        .into_iter()
-        .map(RoomId::from_uuid)
-        .collect())
+        .map(RoomId::from_uuid))
 }
