@@ -131,6 +131,15 @@ pub async fn run_with_startup_check(
     // idle window. Production homes never start this watchdog.
     let idle_tracker = IdleTracker::new(state.clone());
     let watchdog = spawn_temp_home_idle_watchdog(&state, &idle_tracker);
+    // The work board's rebuild driver runs only in the daemon that holds the bind guard: a
+    // daemon that lost it exits and must not write.
+    let _work_rows = AbortOnDrop(tokio::spawn({
+        let (sink, wake) = (state.work_rows.sink.clone(), state.work_rows.wake.clone());
+        async move {
+            let error = airc_work_store::rebuild_rooms(sink, wake).await;
+            eprintln!("airc work rows: the rebuild driver stopped: {error}");
+        }
+    }));
 
     // Keep ONE `Notified` future alive across loop iterations. `select!`
     // otherwise creates and drops a fresh `notified()` each turn, leaving
@@ -212,6 +221,15 @@ pub async fn run_with_startup_check(
         watchdog.abort();
     }
     Ok(())
+}
+
+/// A task that lives exactly as long as the serve loop, however it returns.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Default idle window for the temp-home self-exit policy: five
