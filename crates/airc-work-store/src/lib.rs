@@ -8,7 +8,9 @@
 
 #![deny(unsafe_code)]
 
+mod board_list;
 mod board_read;
+pub use board_list::{list_cards, state_seek, CardListing};
 mod board_rows;
 pub use board_read::{board_from_rows, read_board_rows, BoardFromRowsError, BoardRead};
 mod derivation;

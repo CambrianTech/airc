@@ -88,6 +88,16 @@ impl SqliteDurableSink {
         &self.db
     }
 
+    /// SQLite's plan for `built` on the reader pool, so a domain's tests can prove its selections
+    /// walk their index. Fixture only.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub async fn fixture_query_plan(
+        &self,
+        built: sea_orm::Statement,
+    ) -> Result<Vec<String>, crate::StoreError> {
+        crate::sqlite_only::query_plan(&self.readers, built).await
+    }
+
     /// Whether filtered reads of this file are exact yet.
     pub fn settlement(&self) -> Settlement {
         self.gate.settling.settlement()

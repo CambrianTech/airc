@@ -298,3 +298,57 @@ async fn a_board_read_from_rows_equals_the_fold_of_its_log() {
         serde_json::to_value(memory.snapshot()).unwrap()
     );
 }
+
+// what this catches: a listing that plans a temp B-tree sort (every matching card sorted per read)
+// instead of an ordered walk of the listing index, or a merged page out of index order, or counts
+// that cover only the page.
+#[tokio::test]
+async fn a_listing_walks_its_index_per_state_and_counts_every_card() {
+    let sink = sink().await;
+    let (a, b, c) = (
+        WorkCardId::from_u128(0xa1),
+        WorkCardId::from_u128(0xa2),
+        WorkCardId::from_u128(0xa3),
+    );
+    let events = [
+        at(1, &card_created(a)),
+        at(2, &card_created(b)),
+        at(3, &card_created(c)),
+        at(4, &card_state_changed(b)),
+    ];
+    append(&sink, &events.iter().collect::<Vec<_>>()).await;
+    rebuild(&sink, 16).await;
+    let states = [airc_work::CardState::Open, airc_work::CardState::Review];
+    let listing = sink
+        .snapshot(async |txn: &DatabaseTransaction| {
+            crate::list_cards(txn, room(), &states, 2)
+                .await
+                .map_err(|error| Box::new(error) as DerivationError)
+        })
+        .await
+        .unwrap();
+    let crate::CardListing::Live { cards, counts } = listing else {
+        panic!("a rebuilt room lists live");
+    };
+    assert_eq!(cards.len(), 2);
+    let total: u64 = counts.iter().map(|(_, n)| n).sum();
+    assert_eq!(total, 3);
+    for state in states {
+        let plan = sink
+            .fixture_query_plan(sea_orm::QueryTrait::build(
+                &crate::state_seek(room(), state, 2),
+                sea_orm::DbBackend::Sqlite,
+            ))
+            .await
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("idx_work_cards_listing")),
+            "{plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|step| step.contains("TEMP B-TREE")),
+            "{plan:?}"
+        );
+    }
+}
