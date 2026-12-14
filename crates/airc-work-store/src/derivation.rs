@@ -89,7 +89,8 @@ pub struct RoomCursor {
 }
 
 impl RoomCursor {
-    const RESTART: Self = Self {
+    /// Rows that hold nothing and rebuild from the start of the room's log.
+    pub const RESTART: Self = Self {
         through: None,
         state: RowsState::Rebuilding,
     };
