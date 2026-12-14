@@ -31,9 +31,8 @@ use std::path::Path;
 use async_trait::async_trait;
 use bytes::Bytes;
 use sea_orm::{
-    sea_query::{Expr, OnConflict},
-    ColumnTrait, ConnectOptions, Database, DatabaseConnection, EntityTrait, QueryFilter,
-    QueryOrder, QuerySelect, Set, TransactionTrait,
+    sea_query::OnConflict, ColumnTrait, ConnectOptions, Database, DatabaseConnection, EntityTrait,
+    QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 
 use airc_bus::envelope::{Cursor, DeliveryClass, Envelope, Kind, Target};
@@ -435,28 +434,9 @@ impl DurableSink for SqliteDurableSink {
         let mut query =
             bus_event::Entity::find().filter(bus_event::Column::RoomId.eq(channel.as_uuid()));
 
-        // Strictly after the cursor in generational order:
-        //   epoch > c.epoch
-        //   OR (epoch == c.epoch AND counter > c.counter)
-        //   OR (epoch == c.epoch AND counter == c.counter
-        //       AND event_id > c.event_id).
-        // event_id is the deterministic tiebreaker (§3.5); within one
-        // epoch the monotonic counter forbids a tie, but the tiebreak
-        // keeps the order total independent of how `seq` was produced.
+        // Strictly after the cursor in generational order (`cursor_range`: one index seek).
         if let Some(c) = from_cursor {
-            let epoch = c.seq.epoch as i64;
-            let counter = c.seq.counter as i64;
-            let event_id = c.event_id.as_uuid();
-            let strictly_after = Expr::col(bus_event::Column::Epoch)
-                .gt(epoch)
-                .or(Expr::col(bus_event::Column::Epoch)
-                    .eq(epoch)
-                    .and(Expr::col(bus_event::Column::Counter).gt(counter)))
-                .or(Expr::col(bus_event::Column::Epoch)
-                    .eq(epoch)
-                    .and(Expr::col(bus_event::Column::Counter).eq(counter))
-                    .and(Expr::col(bus_event::Column::EventId).gt(event_id)));
-            query = query.filter(strictly_after);
+            query = query.filter(crate::cursor_range::bus_after(c));
         }
 
         let rows = query
@@ -494,7 +474,7 @@ impl DurableSink for SqliteDurableSink {
             bus_event::Entity::find().filter(bus_event::Column::RoomId.eq(channel.as_uuid()));
 
         if let Some(c) = before {
-            query = query.filter(strictly_before(c));
+            query = query.filter(crate::cursor_range::bus_before(c));
         }
 
         let rows = query
@@ -532,7 +512,7 @@ impl DurableSink for SqliteDurableSink {
             .filter(bus_event::Column::Kind.is_in(kinds.iter().map(|k| kind_to_text(*k))));
 
         if let Some(c) = before {
-            query = query.filter(strictly_before(c));
+            query = query.filter(crate::cursor_range::bus_before(c));
         }
 
         let rows = query
@@ -632,41 +612,14 @@ fn from_model(m: bus_event::Model) -> Result<Envelope, BusError> {
     })
 }
 
-/// Strictly-before-`c` in the generational total order — the exact
-/// mirror of `page`'s strictly-after predicate:
-///   epoch < c.epoch
-///   OR (epoch == c.epoch AND counter < c.counter)
-///   OR (epoch == c.epoch AND counter == c.counter
-///       AND event_id < c.event_id).
 /// The rows of `channel` in `(after, through]` (every row of `bus_events` is durable, so no delivery
 /// predicate): one owner for the range `page_matching`
 /// pages, `count_matching` counts and a derivation of either scopes to.
 fn in_range(channel: RoomId, after: Cursor, through: Cursor) -> sea_orm::Condition {
     sea_orm::Condition::all()
         .add(bus_event::Column::RoomId.eq(channel.as_uuid()))
-        .add(strictly_after(after))
-        .add(strictly_after(through).not())
-}
-
-/// Strictly after `c` in generational order:
-///   epoch > c.epoch
-///   OR (epoch == c.epoch AND counter > c.counter)
-///   OR (epoch == c.epoch AND counter == c.counter AND event_id > c.event_id).
-/// event_id is the deterministic tiebreaker (§3.5); within one epoch the monotonic counter
-/// forbids a tie, but the tiebreak keeps the order total independent of how `seq` was produced.
-fn strictly_after(c: Cursor) -> sea_orm::sea_query::SimpleExpr {
-    let epoch = c.seq.epoch as i64;
-    let counter = c.seq.counter as i64;
-    let event_id = c.event_id.as_uuid();
-    Expr::col(bus_event::Column::Epoch)
-        .gt(epoch)
-        .or(Expr::col(bus_event::Column::Epoch)
-            .eq(epoch)
-            .and(Expr::col(bus_event::Column::Counter).gt(counter)))
-        .or(Expr::col(bus_event::Column::Epoch)
-            .eq(epoch)
-            .and(Expr::col(bus_event::Column::Counter).eq(counter))
-            .and(Expr::col(bus_event::Column::EventId).gt(event_id)))
+        .add(crate::cursor_range::bus_after(after))
+        .add(crate::cursor_range::bus_through(through))
 }
 
 impl SqliteDurableSink {
@@ -758,24 +711,6 @@ pub(crate) fn read_only_options(path: &Path) -> sea_orm::sqlx::sqlite::SqliteCon
         .read_only(true)
         .create_if_missing(false)
         .busy_timeout(POOL_ACQUIRE_TIMEOUT)
-}
-
-/// Shared by both reverse-paging legs ([`DurableSink::page_tail`],
-/// [`DurableSink::page_tail_of_kinds`]) so the ordering contract has
-/// exactly one home.
-fn strictly_before(c: Cursor) -> sea_orm::sea_query::SimpleExpr {
-    let epoch = c.seq.epoch as i64;
-    let counter = c.seq.counter as i64;
-    let event_id = c.event_id.as_uuid();
-    Expr::col(bus_event::Column::Epoch)
-        .lt(epoch)
-        .or(Expr::col(bus_event::Column::Epoch)
-            .eq(epoch)
-            .and(Expr::col(bus_event::Column::Counter).lt(counter)))
-        .or(Expr::col(bus_event::Column::Epoch)
-            .eq(epoch)
-            .and(Expr::col(bus_event::Column::Counter).eq(counter))
-            .and(Expr::col(bus_event::Column::EventId).lt(event_id)))
 }
 
 fn kind_to_text(kind: Kind) -> &'static str {

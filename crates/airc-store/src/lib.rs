@@ -41,6 +41,7 @@ pub mod beacon;
 pub mod bus_epoch_store;
 pub mod bus_sink;
 pub(crate) mod consumer_registry;
+mod cursor_range;
 pub mod custody;
 mod derive;
 pub mod entities;
