@@ -308,17 +308,23 @@ Measured on the M5 2026-12-13: each resident's board was a 1-2.6 MB JSON snapsho
   `airc-work`'s (read the card's row, apply the one event with the existing arbitration and close guards,
   write the row; an event whose fold touches several records writes each in that transaction); there is
   no second fold and no client-side cache.
-- **Reads are selections.** `work list` is `WHERE room_id = ? AND state IN (...) ORDER BY priority,
-  activity_at_ms DESC, card_id LIMIT ?` plus a `count(*)` per group, on `work_cards_listing_idx`. Only the
-  returned rows' `record` is decoded; the card id is the deterministic tie-break.
-- **A lease renewal is not activity.** A heartbeat updates `lease_expires_at_ms` only, never
-  `activity_at_ms`, and is refused unless it names the card's current `claim_generation`.
+- **Reads are selections.** One state is one ordered walk of `work_cards_listing_idx`:
+  `WHERE room_id = ? AND state = ? [AND priority = ? AND activity_at_ms < ?] ORDER BY priority,
+  activity_at_ms DESC, card_id LIMIT ?`. A listing over several states is one such bounded seek per
+  state, merged by the same key in Rust (at most `states x limit` rows), never `state IN (...)`, which
+  plans a temp B-tree sort over every matching card. Counts per group are `count(*)` on the same index.
+  Only the returned rows' `record` is decoded; the card id is the deterministic tie-break.
+- **A lease renewal is not activity.** A heartbeat updates the lease, never `activity_at_ms`, and is
+  refused unless it names the card's current `claim_generation`. The columns and the CBOR `record` change
+  in the same statement, so the record never disagrees with its columns.
+- **Order is the log's.** An event that arrives behind the watermark (a peer's late delivery) is folded
+  by replaying the room from that event's position, never applied out of order; a test covers it.
 - **Parity before deletion.** A rebuild replays the room's log into the table (the log stays the
   authority). For every room the rows equal `WorkBoardProjection`'s fold before the per-scope snapshots
   (`work-board-cache/`) and their replay path are deleted. Lanes, workspaces, pull requests and reviews
   follow as their own keyed tables, one slice each; the snapshot is deleted with the last one.
-- **Superseded heartbeats leave the log** once the lease row holds their only effect (a retention class,
-  its own slice after parity).
+- **Superseded heartbeats leave the log** only when a rebuild from the remaining log still recovers the
+  latest lease and claim generation (a retention class, its own slice after parity).
 
 ## Rust Traits And ORM Boundary
 
