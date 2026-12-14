@@ -59,6 +59,10 @@ impl EventRouter {
                 retry_delay = retry_delay.saturating_mul(2).min(WRITE_RETRY_MAX);
             }
 
+            // One committer drains the queue in order: a count names a prefix of it.
+            inner
+                .committed
+                .send_modify(|committed| *committed += batch.len() as u64);
             // Confirmed persisted -> unpin each in its shard's ring.
             let n = inner.shards.len();
             for item in &batch {
@@ -83,6 +87,19 @@ impl EventRouter {
                 );
             }
         }
+    }
+
+    /// Returns once every durable envelope published before this call is in the sink: the
+    /// read-your-writes barrier for a read of what the sink derives (the work board's rows). Woken
+    /// by the write-behind's commits, never polled.
+    pub async fn written(&self) -> crate::Result<()> {
+        let target = self.inner.enqueued.load(Ordering::SeqCst);
+        let mut committed = self.inner.committed.subscribe();
+        committed
+            .wait_for(|committed| *committed >= target)
+            .await
+            .map(|_| ())
+            .map_err(|_| crate::BusError::WriteBehindStopped)
     }
 
     // Diagnostic snapshot only: acquire one shard at a time, never across an

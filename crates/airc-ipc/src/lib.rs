@@ -40,19 +40,20 @@ mod windows_pipe_security;
 /// connecting to a stale daemon that speaks the previous protocol.
 // v6: authenticated addressed attach/challenge/proof and opaque addressed
 // frames. A v5 daemon cannot serve this contract; use a distinct endpoint.
-pub const IPC_PROTOCOL_VERSION: u16 = 6;
+pub const IPC_PROTOCOL_VERSION: u16 = 7;
 
 pub use client::{ClientError, DaemonClient};
 pub use request::{
     AddPeerRequest, AddressedRequest, AttachAddressedRequest, AttachParts, AttachRequest,
     AttachStart, ChannelAttach, InboxRequest, IpcCursor, IpcDelivery, IpcKind, IpcTarget,
     PeerIdentityCardRequest, PresenceRequest, PublishRequest, RemovePeerRequest, Request,
-    RoomTipRequest, SendRequest,
+    RoomTipRequest, SendRequest, WorkBoardRequest,
 };
 pub use response::{
     DeliveryStatsResponse, InboxResponse, IpcIdentityCard, IpcPeerDeliveryStats, IpcRoomInfo,
     IpcRouteEndpoint, PeerIdentityCardResponse, PeersResponse, PresenceResponse, PublishResponse,
     Response, RoomTipResponse, RoomsResponse, RouteEndpointsResponse, StatusResponse,
+    WorkBoardResponse,
 };
 pub use sdk_conversions::{COUNTER_BITS, COUNTER_MASK};
 // IpcListener / IpcStream stay under `transport` because only the

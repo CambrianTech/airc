@@ -364,6 +364,7 @@ dependencies = [
  "airc-protocol",
  "ciborium",
  "serde",
+ "serde_bytes",
  "serde_json",
  "tempfile",
  "tokio",

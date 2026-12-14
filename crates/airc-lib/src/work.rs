@@ -22,6 +22,7 @@ use airc_work::{
 const WORK_MUTATION_PAGE_SIZE: usize = 512;
 
 mod board_read;
+pub use board_read::WorkBoardSource;
 mod submission;
 pub use submission::*;
 

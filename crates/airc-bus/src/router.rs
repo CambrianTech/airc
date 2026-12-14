@@ -323,6 +323,10 @@ struct RouterInner {
     sink: Arc<dyn DurableSink>,
     diagnostics: Arc<dyn DiagnosticSink>,
     write_behind_tx: mpsc::Sender<WriteBehindItem>,
+    /// Durable envelopes enqueued to the write-behind, and those it has committed, in queue order:
+    /// the barrier [`EventRouter::written`] waits on.
+    enqueued: AtomicU64,
+    committed: tokio::sync::watch::Sender<u64>,
     /// Recently published event ids (card 4132f48c) — the in-memory leg of
     /// [`EventRouter::publish_if_new`]'s idempotency check. Every publish
     /// records its id here so a transport echo of a locally published
@@ -422,6 +426,8 @@ impl EventRouter {
             sink,
             diagnostics,
             write_behind_tx,
+            enqueued: AtomicU64::new(0),
+            committed: tokio::sync::watch::Sender::new(0),
             recent_ids: Mutex::new(RecentEventIds::with_capacity(RECENT_PUBLISH_IDS_CAPACITY)),
             forward_tx: Mutex::new(None),
             forward_drop_count: AtomicU64::new(0),
@@ -714,6 +720,8 @@ impl EventRouter {
 
         // Fill the reserved slot only after live fan-out, off the shard lock.
         if let Some(permit) = durable_permit {
+            // Counted before it is queued, so a barrier read after this publish returns covers it.
+            self.inner.enqueued.fetch_add(1, Ordering::SeqCst);
             permit.send(WriteBehindItem {
                 env: Arc::clone(&env),
             });

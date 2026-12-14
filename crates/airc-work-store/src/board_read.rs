@@ -90,6 +90,19 @@ pub async fn read_board_rows<C: ConnectionTrait>(
     })?))
 }
 
+/// `room`'s board from the sink's rows, in one read snapshot on its reader pool.
+pub async fn read_board(
+    sink: &airc_store::SqliteDurableSink,
+    room: RoomId,
+) -> Result<BoardRead, airc_bus::BusError> {
+    sink.snapshot(async |txn: &sea_orm::DatabaseTransaction| {
+        read_board_rows(txn, room)
+            .await
+            .map_err(|error| Box::new(error) as airc_store::DerivationError)
+    })
+    .await
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum BoardFromRowsError {
     #[error("work board rows: {0}")]

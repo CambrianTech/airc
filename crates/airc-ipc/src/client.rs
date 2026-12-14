@@ -20,12 +20,12 @@ use crate::transport::IpcStream;
 
 use crate::request::{
     AddPeerRequest, AttachRequest, InboxRequest, PeerIdentityCardRequest, PresenceRequest,
-    PublishRequest, RemovePeerRequest, Request, RoomTipRequest, SendRequest,
+    PublishRequest, RemovePeerRequest, Request, RoomTipRequest, SendRequest, WorkBoardRequest,
 };
 use crate::response::{
     DeliveryStatsResponse, InboxResponse, PeerIdentityCardResponse, PeersResponse,
     PresenceResponse, PublishResponse, Response, RoomTipResponse, RoomsResponse,
-    RouteEndpointsResponse, StatusResponse,
+    RouteEndpointsResponse, StatusResponse, WorkBoardResponse,
 };
 
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
@@ -251,6 +251,16 @@ impl DaemonClient {
     ) -> Result<PresenceResponse, ClientError> {
         match self.call(Request::Presence(request)).await? {
             Response::Presence(response) => Ok(response),
+            other => Err(ClientError::UnexpectedResponse(Box::new(other))),
+        }
+    }
+
+    pub async fn work_board(
+        &self,
+        request: WorkBoardRequest,
+    ) -> Result<WorkBoardResponse, ClientError> {
+        match self.call(Request::WorkBoard(request)).await? {
+            Response::WorkBoard(response) => Ok(response),
             other => Err(ClientError::UnexpectedResponse(Box::new(other))),
         }
     }

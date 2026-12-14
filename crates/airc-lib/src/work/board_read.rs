@@ -3,6 +3,15 @@
 
 use super::*;
 
+/// Where a work board read came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkBoardSource {
+    /// The daemon's rows, selected.
+    Rows,
+    /// The room's log, replayed: the rows were rebuilding, or no daemon is attached.
+    Log,
+}
+
 impl Airc {
     /// The current room's complete work board — the interactive board
     /// view. Continuum #154: this used to be a recent-window projection
@@ -92,19 +101,46 @@ impl Airc {
         room: &crate::Room,
         page_size: usize,
     ) -> Result<WorkBoardProjection, AircError> {
-        self.project_room_with_cache(
-            room,
-            page_size,
-            |transcripts| {
-                airc_work_store::project_transcripts(transcripts).map_err(AircError::from)
-            },
-            |projection, transcripts| {
-                airc_work_store::apply_transcripts(projection, transcripts)
-                    .map(|_newest| ())
-                    .map_err(AircError::from)
-            },
-        )
-        .await
+        Ok(self.read_room_work_board(room, page_size).await?.0)
+    }
+
+    /// `room`'s complete work board and where it came from. #1731: an attached scope reads the
+    /// daemon's rows, selected, never replayed; while they are rebuilding (and for a scope with no
+    /// daemon) the room's log is the board's only source, so it is replayed.
+    pub async fn read_room_work_board(
+        &self,
+        room: &crate::Room,
+        page_size: usize,
+    ) -> Result<(WorkBoardProjection, WorkBoardSource), AircError> {
+        if let Some(daemon) = self.daemon_client() {
+            let request = airc_ipc::request::WorkBoardRequest {
+                channel: room.channel,
+            };
+            match daemon.work_board(request).await?.board {
+                airc_ipc::response::WorkBoardRows::Live(rows) => {
+                    return Ok((
+                        airc_work_store::board_from_rows(&rows)?,
+                        WorkBoardSource::Rows,
+                    ));
+                }
+                airc_ipc::response::WorkBoardRows::Rebuilding => {}
+            }
+        }
+        let board = self
+            .project_room_with_cache(
+                room,
+                page_size,
+                |transcripts| {
+                    airc_work_store::project_transcripts(transcripts).map_err(AircError::from)
+                },
+                |projection, transcripts| {
+                    airc_work_store::apply_transcripts(projection, transcripts)
+                        .map(|_newest| ())
+                        .map_err(AircError::from)
+                },
+            )
+            .await?;
+        Ok((board, WorkBoardSource::Log))
     }
 
     /// ONE resume rule for every cached projection of a room's transcript

@@ -16,6 +16,9 @@ pub enum AircError {
     #[error("work store: {0}")]
     WorkStore(#[from] airc_work_store::WorkStoreError),
 
+    #[error("work board rows: {0}")]
+    WorkBoardRows(#[from] airc_work_store::BoardFromRowsError),
+
     #[error("work projection: {0}")]
     WorkProjection(#[from] airc_work::ProjectionError),
 
@@ -279,6 +282,7 @@ impl AircError {
             AircError::Identity(_)
             | AircError::Store(_)
             | AircError::WorkStore(_)
+            | AircError::WorkBoardRows(_)
             | AircError::WorkProjection(_)
             | AircError::WorkCodec(_)
             | AircError::WorkSubmission(_)

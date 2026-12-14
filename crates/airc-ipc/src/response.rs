@@ -39,6 +39,8 @@ pub enum Response {
     /// store's index. No envelope bytes ride along: the probe returns
     /// the cursor value only, never a copy of an event body.
     RoomTip(RoomTipResponse),
+    /// A room's work board from the daemon's rows.
+    WorkBoard(WorkBoardResponse),
     /// Response to `PeerIdentityCard` — the peer's durable identity-index
     /// row (opaque `Identity` JSON + LWW `version`), or `None` when the peer
     /// has never published a card. The identity analog of `RoomTip`: the
@@ -309,6 +311,23 @@ pub struct InboxResponse {
     pub has_more: bool,
 }
 
+/// A room's work board from the daemon's rows (#1731). A struct, because `Response` is internally
+/// tagged and serde cannot carry an enum newtype under an internal tag.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkBoardResponse {
+    pub board: WorkBoardRows,
+}
+
+/// What a room's rows can answer.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum WorkBoardRows {
+    /// The rows hold the room's log through their cursor: the board in `airc-work-store`'s rows
+    /// form, its stored bytes undecoded (`board_from_rows` decodes it once).
+    Live(#[serde(with = "serde_bytes")] Vec<u8>),
+    /// The rows are being rebuilt: the room's log is its board's only source until they are live.
+    Rebuilding,
+}
+
 /// Result of a `RoomTip` probe (card a1562dbc): the durable tip of one
 /// channel. Mirrors `InboxResponse.newest`'s wire shape (`tip` absent
 /// when the room has no durable history) so the two cursors are
@@ -438,6 +457,31 @@ pub struct PublishResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // what this catches: a work board answer the frame codec cannot carry (an enum newtype under
+    // `Response`'s internal tag failed to decode: "invalid type: Option value, expected unit"), or
+    // rows that travel as a CBOR array of integers instead of one byte string.
+    #[test]
+    fn work_board_answers_round_trip_through_the_frame_codec() {
+        for board in [
+            WorkBoardRows::Live(vec![0xa1, 0, 0xff]),
+            WorkBoardRows::Rebuilding,
+        ] {
+            let original = Response::WorkBoard(WorkBoardResponse { board });
+            let payload = crate::codec::encode_frame_payload(&original).unwrap();
+            let decoded: Response = ciborium::from_reader(payload.as_slice()).unwrap();
+            assert_eq!(decoded, original);
+        }
+        let live = Response::WorkBoard(WorkBoardResponse {
+            board: WorkBoardRows::Live(vec![7; 64]),
+        });
+        let payload = crate::codec::encode_frame_payload(&live).unwrap();
+        assert!(
+            payload.len() < 64 + 48,
+            "64 bytes travel as one byte string: {}",
+            payload.len()
+        );
+    }
 
     #[test]
     fn pong_serializes_compactly() {

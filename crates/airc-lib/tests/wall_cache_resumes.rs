@@ -4,7 +4,8 @@
 //!
 //! What this catches: a wall read that stops snapshotting (the cache file never
 //! appears), a resume that drops or duplicates posts across the snapshot seam, or
-//! a corrupt snapshot served instead of rebuilt.
+//! a corrupt snapshot served instead of rebuilt, or a snapshot whose cursor is past the log's tip
+//! served stale.
 
 mod common;
 
@@ -75,5 +76,22 @@ async fn the_wall_snapshots_and_resumes_across_its_cursor_without_gap_or_dup() {
     assert!(
         std::fs::read(&snapshot).expect("bytes").starts_with(b"{\""),
         "rebuilt snapshot persisted"
+    );
+
+    // A snapshot whose cursor the log no longer agrees with (a wiped or rewound store leaves its
+    // cursor past the tip) is rebuilt from the log and healed, never served stale.
+    let mut cache: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&snapshot).expect("bytes")).expect("decode");
+    cache["cursor"]["lamport"] = serde_json::Value::from(u64::MAX);
+    std::fs::write(&snapshot, serde_json::to_vec(&cache).expect("encode")).expect("rewind");
+    assert_eq!(
+        bodies(&alice, &room).await,
+        vec!["A".to_string(), "B".to_string(), "C".to_string()]
+    );
+    let healed: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&snapshot).expect("bytes")).expect("decode");
+    assert_ne!(
+        healed["cursor"]["lamport"],
+        serde_json::Value::from(u64::MAX)
     );
 }

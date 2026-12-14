@@ -147,6 +147,9 @@ pub enum Request {
     /// daemon — the identity analog of `RoomTip` for the transcript. Returns
     /// `Response::PeerIdentityCard`.
     PeerIdentityCard(PeerIdentityCardRequest),
+    /// A room's work board as the daemon's rows hold it: selected, never replayed (#1731).
+    /// Returns `Response::WorkBoard`.
+    WorkBoard(WorkBoardRequest),
     /// **airc#1341.** Current PRESENCE on a channel: the router's live
     /// `EphemeralLatest` entries (one per `coalesce_key`), answered from the
     /// in-memory ephemeral cache — never by paging durable history. Presence is
@@ -245,6 +248,12 @@ pub struct InboxRequest {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RoomTipRequest {
     /// The channel (room) whose durable tip is being probed.
+    pub channel: airc_core::RoomId,
+}
+
+/// Parameters for `WorkBoard`: the room whose board is read.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkBoardRequest {
     pub channel: airc_core::RoomId,
 }
 
