@@ -4,8 +4,13 @@
 name: airc-nat-lab
 networks:
   wan:   { internal: true, ipam: { config: [ { subnet: 10.99.0.0/24 } ] } }
-  lan_a: { internal: true, ipam: { config: [ { subnet: 10.1.0.0/24 } ] } }
-  lan_b: { internal: true, ipam: { config: [ { subnet: 10.2.0.0/24 } ] } }
+  lan_a: { ipam: { config: [ { subnet: 10.1.0.0/24 } ] } }
+  lan_b: { ipam: { config: [ { subnet: 10.2.0.0/24 } ] } }
+volumes:
+  # The rendezvous: both homes see this folder, as both see the account's gists. It carries only the
+  # connection setup (beacons, signed offers/answers); delivery must cross the punched path.
+  rendezvous: {}
+  airc_build: { external: true, name: airc-lab-target }
 services:
   stun:
     image: coturn/coturn:4.6
@@ -37,3 +42,25 @@ services:
     networks: { lan_b: { ipv4_address: 10.2.0.20 } }
     depends_on: [router_b, stun]
     profiles: [probe]
+  node_a:
+    build: { context: ., dockerfile: node.Dockerfile }
+    cap_add: [NET_ADMIN]
+    environment:
+      ROUTER: 10.1.0.2
+      AIRC_RENDEZVOUS_DIR: /rendezvous
+      AIRC_STUN_SERVERS: stun:10.99.0.10:3478
+    volumes: [ "rendezvous:/rendezvous", "airc_build:/opt/airc:ro" ]
+    networks: { lan_a: { ipv4_address: 10.1.0.10 } }
+    depends_on: [router_a, stun]
+    profiles: [peers]
+  node_b:
+    build: { context: ., dockerfile: node.Dockerfile }
+    cap_add: [NET_ADMIN]
+    environment:
+      ROUTER: 10.2.0.2
+      AIRC_RENDEZVOUS_DIR: /rendezvous
+      AIRC_STUN_SERVERS: stun:10.99.0.10:3478
+    volumes: [ "rendezvous:/rendezvous", "airc_build:/opt/airc:ro" ]
+    networks: { lan_b: { ipv4_address: 10.2.0.10 } }
+    depends_on: [router_b, stun]
+    profiles: [peers]
