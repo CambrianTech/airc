@@ -737,7 +737,7 @@ async fn unacknowledged_output_replays() {
     assert_eq!(second.live_events()[0].lamport, 2);
 }
 #[tokio::test]
-async fn aliases_share_ownership_a_concurrent_prepare_waits_and_new_scope_refuses() {
+async fn aliases_share_ownership_a_concurrent_prepare_waits_and_new_scope_reseeds() {
     let (dir, airc, room) = fixture().await;
     append(&airc, room, 1).await;
     let turn = airc.prepare_agent_delivery("same", 8, 8).await.unwrap();
@@ -784,7 +784,8 @@ async fn aliases_share_ownership_a_concurrent_prepare_waits_and_new_scope_refuse
     subscriptions::save(airc.coordinator_store_for_test(), &set)
         .await
         .unwrap();
-    assert!(airc.prepare_agent_delivery("same", 8, 8).await.is_err());
+    // a room joined is a new scope: the session reseeds, never refused on every hook (2026-12-14)
+    assert!(airc.prepare_agent_delivery("same", 8, 8).await.is_ok());
 }
 #[cfg(unix)]
 #[tokio::test]

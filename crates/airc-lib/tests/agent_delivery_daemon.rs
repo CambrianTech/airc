@@ -59,36 +59,56 @@ async fn daemon_history_is_counted_once_and_settles_when_searched() {
     panic!("history never settled");
 }
 
-// what this catches (2026-12-14 22:13-22:24Z): a session whose cursor authority changed (a hook
-// that reached the daemon, then one that did not) was refused on every hook until its source
-// matched again; it continues from the agent's read marker instead, either way, and back.
+// what this catches (2026-12-14 22:13-22:24Z): a session whose cursor authority changed (a new
+// repository's first hook ran embedded, the next through its daemon) was refused on every hook.
+// It reseeds in the new domain instead, and what arrives after each switch is delivered live;
+// what was read before it is not live again (no cursor of one domain is compared with another's).
 #[tokio::test]
-async fn switching_cursor_authority_continues_from_the_read_marker() {
+async fn switching_cursor_authority_reseeds_and_delivers_what_follows() {
     let machine = common::Machine::boot().await;
     machine.pin_identity("delivery-domain").await;
     let daemon = machine.attach("delivery-domain-runtime").await;
     daemon.join("delivery-domain-room").await.unwrap();
-    drop(
-        daemon
-            .prepare_agent_delivery("same-consumer", 8, 2)
-            .await
-            .unwrap(),
-    );
     let embedded = airc_lib::Airc::open_with_wire_root_for_test(daemon.home(), daemon.wire_root())
         .await
         .unwrap();
     drop(
-        embedded
-            .prepare_agent_delivery("same-consumer", 8, 2)
-            .await
-            .unwrap(),
-    );
-    drop(
         daemon
             .prepare_agent_delivery("same-consumer", 8, 2)
             .await
             .unwrap(),
     );
+    let read = daemon.say("read-before-the-switch").await.unwrap();
+    let page = daemon
+        .prepare_agent_delivery("same-consumer", 8, 2)
+        .await
+        .unwrap();
+    assert!(page.live_events().iter().any(|e| e.event_id == read));
+    let live = page.live_events().len();
+    page.acknowledge(live, true).await.unwrap();
+    for (side, label) in [
+        (&embedded, "after-switch-to-embedded"),
+        (&daemon, "after-switch-back"),
+    ] {
+        drop(
+            side.prepare_agent_delivery("same-consumer", 8, 2)
+                .await
+                .unwrap(),
+        );
+        let fresh = side.say(label).await.unwrap();
+        let page = side
+            .prepare_agent_delivery("same-consumer", 8, 2)
+            .await
+            .unwrap();
+        let ids: Vec<_> = page.live_events().iter().map(|e| e.event_id).collect();
+        assert!(ids.contains(&fresh), "{label} is delivered live");
+        assert!(
+            !ids.contains(&read),
+            "{label}: what was read before is not live again"
+        );
+        let live = ids.len();
+        page.acknowledge(live, true).await.unwrap();
+    }
 }
 
 // Measurement, not a gate: one hook-shaped turn (prepare, history summary,

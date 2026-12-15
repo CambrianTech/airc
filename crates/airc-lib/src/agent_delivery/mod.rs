@@ -495,13 +495,11 @@ impl Airc {
                 }
             }
         }
-        // A session whose rooms or cursor authority changed (a room joined or left; the daemon
-        // restarted, or a hook ran while it was unreachable) holds positions from another cursor
-        // domain. It continues from this agent's read marker, as a new session does, and is
-        // never refused: refusing failed every hook of that session until its source happened to
-        // match again (a Claude Code tab in another project, 2026-12-14 22:13-22:24Z, every
-        // prompt, tool and stop hook). The read marker is the agent's, so nothing it read is
-        // owed twice and nothing it has not read is skipped.
+        // A session whose rooms or cursor authority changed (a room joined or left; a new
+        // repository's first hook ran before its daemon answered) starts over as a new session
+        // does, and is never refused: refusing failed every hook of that session until its source
+        // happened to match again (a Claude Code tab in a new repository, 2026-12-14 22:13-22:24Z,
+        // every prompt, tool and stop hook).
         let kept = match self.inner.store.get_scoped_state(SCOPE, &consumer).await? {
             Some(row) => {
                 let state: State = serde_json::from_str(&row.value_json).map_err(fail)?;
@@ -511,10 +509,16 @@ impl Airc {
                 {
                     return Err(fail("unsupported delivery state; history retained"));
                 }
-                (state.rooms == channels && state.source == source).then_some(state)
+                Some(state)
             }
             None => None,
         };
+        // Its cursors and the read marker may be another domain's (a daemon router's Lamport
+        // values are not the embedded transcript's), so a switched session never compares them
+        // with this domain's tip: it starts as an agent with no marker does, one newest-first page
+        // (what was addressed to it first) and then live from this domain's present.
+        let switched = kept.as_ref().is_some_and(|state| state.source != source);
+        let kept = kept.filter(|state| state.rooms == channels && state.source == source);
         let mut state = if let Some(state) = kept {
             let mut state = state;
             // A session seeded at the start of time (before read markers) owes nothing
@@ -550,7 +554,12 @@ impl Airc {
             // months old, and starting there is the June backlog again.
             // An agent that never read gets one newest-first page of history (a DM sent
             // before its first read must reach it), then live from the present.
-            let (summarized, one_page) = match read_marker(self).await? {
+            let marker = if switched {
+                None
+            } else {
+                read_marker(self).await?
+            };
+            let (summarized, one_page) = match marker {
                 Some(marker) => (marker, false),
                 None => (zero(), true),
             };
