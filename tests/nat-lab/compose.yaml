@@ -20,13 +20,13 @@ services:
     build: { context: ., dockerfile: router.Dockerfile }
     cap_add: [NET_ADMIN]
     sysctls: { net.ipv4.ip_forward: 1 }
-    environment: { NAT_MODE: "${NAT_MODE_A:-cone}" }
+    environment: { NAT_MODE: "${NAT_MODE_A:-cone}", STUN_IP: 10.99.0.10 }
     networks: { wan: { ipv4_address: 10.99.0.2 }, lan_a: { ipv4_address: 10.1.0.2 } }
   router_b:
     build: { context: ., dockerfile: router.Dockerfile }
     cap_add: [NET_ADMIN]
     sysctls: { net.ipv4.ip_forward: 1 }
-    environment: { NAT_MODE: "${NAT_MODE_B:-cone}" }
+    environment: { NAT_MODE: "${NAT_MODE_B:-cone}", STUN_IP: 10.99.0.10 }
     networks: { wan: { ipv4_address: 10.99.0.3 }, lan_b: { ipv4_address: 10.2.0.2 } }
   probe_a:
     build: { context: ., dockerfile: probe.Dockerfile }

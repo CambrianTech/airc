@@ -247,3 +247,74 @@ async fn web_rtc_datachannel_carries_durable_and_oversized_frames_in_order() {
     offerer_pc.close().await.expect("close offerer");
     answerer_pc.close().await.expect("close answerer");
 }
+
+struct StateProbe {
+    gather_complete_tx: Sender<()>,
+    states: mpsc::UnboundedSender<RTCPeerConnectionState>,
+}
+
+#[async_trait::async_trait]
+impl PeerConnectionEventHandler for StateProbe {
+    async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
+        if state == RTCIceGatheringState::Complete {
+            let _ = self.gather_complete_tx.try_send(());
+        }
+    }
+
+    async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+        let _ = self.states.send(state);
+    }
+}
+
+// what this catches: a handshake that waits on ICE's verdict (no timer of ours) hanging forever when the
+// peer is unreachable. The answerer vanishes right after answering; the offerer must still be told Failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreachable_peer_ends_in_a_failed_connection_state() {
+    let runtime = default_runtime().expect("default webrtc runtime");
+    let (offerer_gather_tx, mut offerer_gather_rx) = channel::<()>(1);
+    let (states_tx, mut states_rx) = mpsc::unbounded_channel();
+    let offerer_pc = PeerConnectionBuilder::new()
+        .with_handler(Arc::new(StateProbe { gather_complete_tx: offerer_gather_tx, states: states_tx }))
+        .with_runtime(runtime.clone())
+        .with_udp_addrs(vec!["127.0.0.1:0"])
+        .build()
+        .await
+        .expect("offerer peer connection");
+    let _channel = offerer_pc.create_data_channel("airc", None).await.expect("offerer datachannel");
+    let offer = offerer_pc.create_offer(None).await.expect("offer");
+    offerer_pc.set_local_description(offer).await.expect("offer local description");
+    let _ = rtc_timeout(Duration::from_secs(5), offerer_gather_rx.recv()).await;
+    let offer_sdp = offerer_pc.local_description().await.expect("offer sdp");
+
+    let (answerer_gather_tx, mut answerer_gather_rx) = channel::<()>(1);
+    let (answerer_states_tx, _answerer_states_rx) = mpsc::unbounded_channel();
+    let answerer_pc = PeerConnectionBuilder::new()
+        .with_handler(Arc::new(StateProbe { gather_complete_tx: answerer_gather_tx, states: answerer_states_tx }))
+        .with_runtime(runtime)
+        .with_udp_addrs(vec!["127.0.0.1:0"])
+        .build()
+        .await
+        .expect("answerer peer connection");
+    answerer_pc.set_remote_description(offer_sdp).await.expect("answerer remote offer");
+    let answer = answerer_pc.create_answer(None).await.expect("answer");
+    answerer_pc.set_local_description(answer).await.expect("answer local description");
+    let _ = rtc_timeout(Duration::from_secs(5), answerer_gather_rx.recv()).await;
+    let answer_sdp = answerer_pc.local_description().await.expect("answer sdp");
+    answerer_pc.close().await.expect("answerer vanishes");
+
+    let started = std::time::Instant::now();
+    offerer_pc.set_remote_description(answer_sdp).await.expect("offerer remote answer");
+    let verdict = tokio::time::timeout(Duration::from_secs(120), async {
+        while let Some(state) = states_rx.recv().await {
+            eprintln!("offerer state {state} at {:?}", started.elapsed());
+            if matches!(state, RTCPeerConnectionState::Failed | RTCPeerConnectionState::Connected) {
+                return Some(state);
+            }
+        }
+        None
+    })
+    .await
+    .expect("no ICE verdict within 120 s");
+    assert_eq!(verdict, Some(RTCPeerConnectionState::Failed));
+    offerer_pc.close().await.expect("close offerer");
+}
