@@ -79,7 +79,7 @@ pub async fn run_publish(
             .await;
         let daemon_answered = status.is_ok();
         let daemon_uptime_secs = status.as_ref().ok().map(|s| s.uptime_seconds);
-        let live_peers = status.ok().map(|s| s.live_peers);
+        let live_peers = status.ok().and_then(|s| s.live_peers);
         obj.insert("enrolled_peers".into(), enrolled_peers.into());
         obj.insert("daemon_answered".into(), daemon_answered.into());
         // A RECONNECT IS NOT AN OUTAGE — @7711fe60's refinement, from the first real

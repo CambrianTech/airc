@@ -295,7 +295,7 @@ fn ipc_owner_fixture() {
                             build_commit: Some(sha.clone()),
                             build_branch: Some("canary".into()),
                             executable: None,
-                            live_peers: airc_ipc::LivePeers::default(),
+                            live_peers: Some(airc_ipc::LivePeers::default()),
                             connections: None,
                             channel_count: None,
                             ring_entries_total: None,

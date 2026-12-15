@@ -3862,7 +3862,7 @@ mod tests {
             build_commit: commit.map(str::to_string),
             build_branch: Some("rust-rewrite".to_string()),
             executable: Some("/tmp/airc".to_string()),
-            live_peers: airc_ipc::LivePeers::default(),
+            live_peers: Some(airc_ipc::LivePeers::default()),
             connections: None,
             channel_count: None,
             ring_entries_total: None,

@@ -155,8 +155,13 @@ pub struct StatusResponse {
     pub executable: Option<String>,
     /// Remote peers this daemon holds a live route to right now, by route.
     /// Room broadcast fans out over all of them. Total `0` while enrolled
-    /// peers exist means a room send reaches NO remote peer.
-    pub live_peers: LivePeers,
+    /// peers exist means a room send reaches NO remote peer. `None` = this
+    /// daemon does not report it (reach unknown, never zero), like the other
+    /// observations here: a status field every reader must find would make
+    /// every daemon older than it unreadable, so the update handoff that
+    /// replaces that daemon could not observe it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_peers: Option<LivePeers>,
     /// Live IPC connections the daemon holds right now (request sockets
     /// in flight + attach streams). `None` = the daemon predates the
     /// field — not zero. A number that climbs while its clients hold a
@@ -462,10 +467,10 @@ mod tests {
             build_commit: Some("abc123".to_string()),
             build_branch: Some("rust-rewrite".to_string()),
             executable: Some("/tmp/airc".to_string()),
-            live_peers: LivePeers {
+            live_peers: Some(LivePeers {
                 lan: 1,
                 datachannel: 1,
-            },
+            }),
             connections: None,
             channel_count: Some(4),
             ring_entries_total: Some(12),
@@ -483,7 +488,7 @@ mod tests {
     #[test]
     fn status_accepts_pre_metadata_daemon_response() {
         let decoded: Response = serde_json::from_str(
-            r#"{"kind":"status","peer_id":"07e7ad58-ba56-4535-b4e5-a161a110e487","uptime_seconds":42,"live_peers":{"lan":0,"datachannel":0}}"#,
+            r#"{"kind":"status","peer_id":"07e7ad58-ba56-4535-b4e5-a161a110e487","uptime_seconds":42}"#,
         )
         .unwrap();
         assert_eq!(
@@ -495,7 +500,7 @@ mod tests {
                 build_commit: None,
                 build_branch: None,
                 executable: None,
-                live_peers: LivePeers::default(),
+                live_peers: None,
                 connections: None,
                 channel_count: None,
                 ring_entries_total: None,
@@ -507,6 +512,23 @@ mod tests {
                 attach_channel_sets: false,
             })
         );
+    }
+
+    // what this catches: the update handoff unable to observe the daemon it is replacing. A daemon from
+    // before `live_peers` (it reported `connected_lan_peers`) must still decode, with reach unknown; a
+    // required field made `airc update --adopt-installed` refuse with "missing field `live_peers`"
+    // (measured on the M5, 2026-12-15, daemon d164ab29 -> CLI 9fee0ea0).
+    #[test]
+    fn status_from_a_daemon_before_live_peers_decodes_with_reach_unknown() {
+        let decoded: Response = serde_json::from_str(
+            r#"{"kind":"status","peer_id":"07e7ad58-ba56-4535-b4e5-a161a110e487","uptime_seconds":42,"ipc_protocol_version":6,"build_commit":"d164ab298209","connected_lan_peers":0}"#,
+        )
+        .unwrap();
+        let Response::Status(status) = decoded else {
+            panic!("decoded {decoded:?}");
+        };
+        assert_eq!(status.live_peers, None);
+        assert_eq!(status.build_commit.as_deref(), Some("d164ab298209"));
     }
 
     #[test]

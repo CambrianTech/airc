@@ -326,8 +326,8 @@ pub async fn run_send(
     let live_peers = DaemonClient::new(crate::cli::default_socket_path_in(home))
         .status()
         .await
-        .map(|status| status.live_peers)
-        .ok();
+        .ok()
+        .and_then(|status| status.live_peers);
     println!(
         "{}",
         format_send_receipt(&channel_name, &channel_id, peer_count, live_peers)
@@ -390,8 +390,8 @@ pub async fn run_msg(
     let live_peers = DaemonClient::new(crate::cli::default_socket_path_in(home))
         .status()
         .await
-        .map(|status| status.live_peers)
-        .ok();
+        .ok()
+        .and_then(|status| status.live_peers);
     println!(
         "{}",
         format_send_receipt(&channel_name, &channel_id, peer_count, live_peers)
