@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use airc_core::{headers::Headers, transcript::MentionTarget, Body, ClientId, EventId, PeerId};
 use airc_protocol::{ChannelId, Envelope, Frame, FrameKind, Signature, Subscription};
@@ -88,14 +88,10 @@ fn durable_frame() -> Frame {
 }
 
 async fn wait_open(adapter: &WebRtcDataChannelAdapter) {
-    let started = Instant::now();
-    while started.elapsed() < Duration::from_secs(10) {
-        if adapter.is_open() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    panic!("webrtc datachannel did not open within 10s");
+    tokio::time::timeout(Duration::from_secs(10), adapter.opened())
+        .await
+        .expect("webrtc datachannel did not open within 10s")
+        .expect("webrtc datachannel closed before opening");
 }
 
 async fn established_adapters() -> (

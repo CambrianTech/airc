@@ -1,10 +1,10 @@
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::stream::Stream;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, watch, Mutex};
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
 
 use airc_protocol::{Frame, FrameKind, Subscription};
@@ -29,9 +29,17 @@ struct SubscriberHandle {
     tx: mpsc::Sender<Result<Frame, WebRtcDataChannelError>>,
 }
 
+/// Where the channel is in its life, published by its own events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChannelState {
+    Connecting,
+    Open,
+    Closed,
+}
+
 struct Inner {
     channel: Arc<dyn DataChannel>,
-    is_open: AtomicBool,
+    state: watch::Sender<ChannelState>,
     subscribers: Mutex<Vec<SubscriberHandle>>,
     next_sub_id: AtomicU64,
     /// Held for a whole frame's pieces.
@@ -48,7 +56,7 @@ impl WebRtcDataChannelAdapter {
         let adapter = Self {
             inner: Arc::new(Inner {
                 channel,
-                is_open: AtomicBool::new(false),
+                state: watch::Sender::new(ChannelState::Connecting),
                 subscribers: Mutex::new(Vec::new()),
                 next_sub_id: AtomicU64::new(0),
                 writing: Mutex::new(()),
@@ -59,7 +67,21 @@ impl WebRtcDataChannelAdapter {
     }
 
     pub fn is_open(&self) -> bool {
-        self.inner.is_open.load(Ordering::Acquire)
+        *self.inner.state.borrow() == ChannelState::Open
+    }
+
+    /// Resolves when the channel opens (`Ok`) or closes before opening (`Err(NotOpen)`), on the
+    /// channel's own events: no deadline, no sampling.
+    pub async fn opened(&self) -> Result<(), WebRtcDataChannelError> {
+        let mut state = self.inner.state.subscribe();
+        let reached = match state.wait_for(|state| *state != ChannelState::Connecting).await {
+            Ok(state) => *state,
+            Err(_) => ChannelState::Closed,
+        };
+        match reached {
+            ChannelState::Open => Ok(()),
+            ChannelState::Connecting | ChannelState::Closed => Err(WebRtcDataChannelError::NotOpen),
+        }
     }
 
     fn spawn_poll_loop(&self) {
@@ -69,7 +91,7 @@ impl WebRtcDataChannelAdapter {
             while let Some(event) = inner.channel.poll().await {
                 match event {
                     DataChannelEvent::OnOpen => {
-                        inner.is_open.store(true, Ordering::Release);
+                        inner.state.send_replace(ChannelState::Open);
                     }
                     DataChannelEvent::OnMessage(message) => {
                         // The channel is ordered and reliable: its messages are one byte stream of
@@ -83,14 +105,14 @@ impl WebRtcDataChannelAdapter {
                                     // A stream that no longer frames cannot be resynchronized: close it,
                                     // so its holder prunes it and the pair re-offers.
                                     dispatch_error(&inner, error).await;
-                                    inner.is_open.store(false, Ordering::Release);
+                                    inner.state.send_replace(ChannelState::Closed);
                                     return;
                                 }
                             }
                         }
                     }
                     DataChannelEvent::OnClose => {
-                        inner.is_open.store(false, Ordering::Release);
+                        inner.state.send_replace(ChannelState::Closed);
                         return;
                     }
                     DataChannelEvent::OnError => {
@@ -105,7 +127,7 @@ impl WebRtcDataChannelAdapter {
                     | DataChannelEvent::OnBufferedAmountHigh => {}
                 }
             }
-            inner.is_open.store(false, Ordering::Release);
+            inner.state.send_replace(ChannelState::Closed);
         });
     }
 }

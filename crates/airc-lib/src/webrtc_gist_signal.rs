@@ -58,13 +58,29 @@ pub const GIST_ANSWER_DEADLINE: Duration = Duration::from_millis(
     DEFAULT_CADENCE.as_millis() as u64 + 2 * HANDSHAKE_RENDEZVOUS_CADENCE.as_millis() as u64,
 );
 
+/// How long an answer posted to the registry takes to reach the offerer: published at once (the
+/// signal wake), read by the pending offerer within one pending tick, plus one tick of
+/// publish-to-visible lag.
+pub const GIST_ANSWER_DELIVERY: Duration =
+    Duration::from_millis(2 * HANDSHAKE_RENDEZVOUS_CADENCE.as_millis() as u64);
+
+/// ICE's own failure bound once checking starts (rtc-ice `DEFAULT_FAILED_TIMEOUT`, RFC 8445 sec. 16).
+const ICE_FAILED_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// The answerer of a registry-carried offer starts its connectivity checks the moment it answers;
+/// the offerer starts only when the answer reaches it. So the answerer's ICE stays in checking for
+/// the answer's delivery on top of ICE's own bound: it is still there to answer the offerer's checks
+/// through the hole its own checks opened in its NAT, instead of failing before they arrive.
+pub const ANSWERER_ICE_FAILED_TIMEOUT: Duration = Duration::from_millis(
+    GIST_ANSWER_DELIVERY.as_millis() as u64 + ICE_FAILED_TIMEOUT.as_millis() as u64,
+);
+
 /// A posted signal outlives its handshake by the connect leg, then is dropped
 /// from the beacon (so a failed handshake cannot hold the fast cadence open
 /// forever) and refused on import. The same bound limits clock skew: a signal
 /// dated further from now than its own lifetime could not be used anyway.
 pub const GIST_SIGNAL_TTL: Duration = Duration::from_millis(
-    GIST_ANSWER_DEADLINE.as_millis() as u64
-        + crate::webrtc::HANDSHAKE_CONNECT_TIMEOUT.as_millis() as u64,
+    GIST_ANSWER_DEADLINE.as_millis() as u64 + ANSWERER_ICE_FAILED_TIMEOUT.as_millis() as u64,
 );
 
 /// Signals already handed to the responder or offerer, remembered so the same
