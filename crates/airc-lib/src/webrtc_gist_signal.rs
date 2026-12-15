@@ -440,7 +440,8 @@ impl Airc {
             .unwrap_or(false)
     }
 
-    /// Stamp this node's pending signals on its own beacon in `document`.
+    /// Stamp this node's pending signals on its own beacon in `document`, and relay the
+    /// rendezvous declaration of every peer whose own beacon this node has read.
     pub(crate) async fn stamp_gist_signals(
         &self,
         document: &mut AccountRegistryDocument,
@@ -472,6 +473,18 @@ impl Airc {
                     beacon.presence.heartbeat_at_ms = beacon.presence.heartbeat_at_ms.max(now_ms);
                 }
                 beacon.signals = signals.clone();
+                beacon.webrtc_rendezvous = WebRtcRendezvous::ANSWERING;
+            } else if self
+                .inner
+                .gist_signals
+                .answers_registry_offers(beacon.peer_id())
+            {
+                // A copy of another peer's beacon, rebuilt from this node's presence snapshot,
+                // carries no declaration. It ties with the peer's own beacon at the same
+                // heartbeat (the coordinator advances it once a minute) and the reader keeps
+                // whichever copy it meets, so a copy that dropped the declaration made every
+                // reader forget that the peer answers, and nobody offered it a channel. Relay
+                // what this node last learned from the peer's own beacon.
                 beacon.webrtc_rendezvous = WebRtcRendezvous::ANSWERING;
             }
         }
