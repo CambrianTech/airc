@@ -264,23 +264,21 @@ impl Airc {
                 return;
             }
         };
-        let adapter = match self.lan_adapter().await {
-            Ok(adapter) => adapter,
-            Err(error) => {
-                self.emit_diag(
-                    DiagnosticEvent::warn(
-                        DiagnosticComponent::Subscriber,
-                        DiagnosticCode::DeliveryAckSendFailed,
-                        "no LAN adapter available to return delivery ack",
-                    )
-                    .with_field("for_event", for_event)
-                    .with_field("origin", origin)
-                    .with_field("error", error),
-                );
-                return;
-            }
+        // Back over the route the frame came by: the LAN session, or the punched datachannel to a peer in
+        // another city (crate::peer_route).
+        let Some(route) = self.peer_route(origin).await else {
+            self.emit_diag(
+                DiagnosticEvent::warn(
+                    DiagnosticComponent::Subscriber,
+                    DiagnosticCode::DeliveryAckSendFailed,
+                    "no open route to return delivery ack",
+                )
+                .with_field("for_event", for_event)
+                .with_field("origin", origin),
+            );
+            return;
         };
-        if let Err(error) = adapter.send_to(origin, frame).await {
+        if let Err(error) = route.send(origin, frame).await {
             self.emit_diag(
                 DiagnosticEvent::warn(
                     DiagnosticComponent::Subscriber,

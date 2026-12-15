@@ -12,7 +12,14 @@ use airc_protocol::{Frame, FrameKind, Subscription};
 use crate::transport::{FrameStream, Transport};
 use crate::webrtc_datachannel::error::WebRtcDataChannelError;
 
-const MAX_DATACHANNEL_FRAME_BYTES: usize = 16 * 1024;
+/// One SCTP message: 16 KiB is the size every WebRTC implementation carries without negotiating a larger
+/// `max-message-size`, so a frame is cut into pieces of at most this and reassembled on arrival.
+const DATACHANNEL_MESSAGE_BYTES: usize = 16 * 1024;
+/// A whole frame's ceiling: the relay's (`relay/adapter.rs` MAX_FRAME_BYTES), so a route change never changes
+/// which frames can cross.
+const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+/// The length prefix each frame carries on the stream.
+const LENGTH_PREFIX_BYTES: usize = 4;
 const SUBSCRIBER_CHANNEL_DEPTH: usize = 64;
 
 struct SubscriberHandle {
@@ -27,6 +34,8 @@ struct Inner {
     is_open: AtomicBool,
     subscribers: Mutex<Vec<SubscriberHandle>>,
     next_sub_id: AtomicU64,
+    /// Held for a whole frame's pieces.
+    writing: Mutex<()>,
 }
 
 #[derive(Clone)]
@@ -42,6 +51,7 @@ impl WebRtcDataChannelAdapter {
                 is_open: AtomicBool::new(false),
                 subscribers: Mutex::new(Vec::new()),
                 next_sub_id: AtomicU64::new(0),
+                writing: Mutex::new(()),
             }),
         };
         adapter.spawn_poll_loop();
@@ -55,17 +65,27 @@ impl WebRtcDataChannelAdapter {
     fn spawn_poll_loop(&self) {
         let inner = Arc::clone(&self.inner);
         tokio::spawn(async move {
+            let mut pending: Vec<u8> = Vec::new();
             while let Some(event) = inner.channel.poll().await {
                 match event {
                     DataChannelEvent::OnOpen => {
                         inner.is_open.store(true, Ordering::Release);
                     }
                     DataChannelEvent::OnMessage(message) => {
-                        let frame = serde_json::from_slice::<Frame>(&message.data);
-                        match frame {
-                            Ok(frame) => dispatch_frame(&inner, frame).await,
-                            Err(error) => {
-                                dispatch_error(&inner, WebRtcDataChannelError::Json(error)).await;
+                        // The channel is ordered and reliable: its messages are one byte stream of
+                        // length-prefixed frames, each cut into pieces by `send`.
+                        pending.extend_from_slice(&message.data);
+                        loop {
+                            match take_frame(&mut pending) {
+                                Ok(Some(frame)) => dispatch_frame(&inner, frame).await,
+                                Ok(None) => break,
+                                Err(error) => {
+                                    // A stream that no longer frames cannot be resynchronized: close it,
+                                    // so its holder prunes it and the pair re-offers.
+                                    dispatch_error(&inner, error).await;
+                                    inner.is_open.store(false, Ordering::Release);
+                                    return;
+                                }
                             }
                         }
                     }
@@ -101,8 +121,40 @@ async fn dispatch_frame(inner: &Arc<Inner>, frame: Frame) {
     };
 
     for tx in subscribers {
-        let _ = tx.try_send(Ok(frame.clone()));
+        match frame.kind {
+            // Lossy: drop on full per the Transport trait.
+            FrameKind::Event => {
+                let _ = tx.try_send(Ok(frame.clone()));
+            }
+            // Durable: backpressure (await capacity), as the relay does.
+            FrameKind::Message
+            | FrameKind::Control
+            | FrameKind::Command
+            | FrameKind::CommandResult
+            | FrameKind::Addressed => {
+                let _ = tx.send(Ok(frame.clone())).await;
+            }
+        }
     }
+}
+
+/// The next whole frame at the front of `pending`, removing its bytes; `None` until all of it has arrived.
+fn take_frame(pending: &mut Vec<u8>) -> Result<Option<Frame>, WebRtcDataChannelError> {
+    let Some(prefix) = pending.get(..LENGTH_PREFIX_BYTES) else {
+        return Ok(None);
+    };
+    let mut len = [0u8; LENGTH_PREFIX_BYTES];
+    len.copy_from_slice(prefix);
+    let len = u32::from_be_bytes(len) as usize;
+    if len > MAX_FRAME_BYTES {
+        return Err(WebRtcDataChannelError::FrameTooLarge { actual: len, limit: MAX_FRAME_BYTES });
+    }
+    let Some(body) = pending.get(LENGTH_PREFIX_BYTES..LENGTH_PREFIX_BYTES + len) else {
+        return Ok(None);
+    };
+    let frame = serde_json::from_slice::<Frame>(body)?;
+    pending.drain(..LENGTH_PREFIX_BYTES + len);
+    Ok(Some(frame))
 }
 
 async fn dispatch_error(inner: &Arc<Inner>, error: WebRtcDataChannelError) {
@@ -132,9 +184,6 @@ async fn dispatch_error(inner: &Arc<Inner>, error: WebRtcDataChannelError) {
                     limit: *limit,
                 }
             }
-            WebRtcDataChannelError::UnsupportedDurableKind(kind) => {
-                WebRtcDataChannelError::UnsupportedDurableKind(*kind)
-            }
         }));
     }
 }
@@ -144,24 +193,25 @@ impl Transport for WebRtcDataChannelAdapter {
     type Error = WebRtcDataChannelError;
 
     async fn send(&self, frame: Frame) -> Result<(), Self::Error> {
-        if !matches!(frame.kind, FrameKind::Event) {
-            return Err(WebRtcDataChannelError::UnsupportedDurableKind(frame.kind));
-        }
         if !self.is_open() {
             return Err(WebRtcDataChannelError::NotOpen);
         }
-        let payload = serde_json::to_string(&frame)?;
-        if payload.len() > MAX_DATACHANNEL_FRAME_BYTES {
-            return Err(WebRtcDataChannelError::FrameTooLarge {
-                actual: payload.len(),
-                limit: MAX_DATACHANNEL_FRAME_BYTES,
-            });
+        let body = serde_json::to_vec(&frame)?;
+        if body.len() > MAX_FRAME_BYTES {
+            return Err(WebRtcDataChannelError::FrameTooLarge { actual: body.len(), limit: MAX_FRAME_BYTES });
         }
-        self.inner
-            .channel
-            .send_text(&payload)
-            .await
-            .map_err(|error| WebRtcDataChannelError::WebRtc(error.to_string()))?;
+        let mut stream = Vec::with_capacity(LENGTH_PREFIX_BYTES + body.len());
+        stream.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        stream.extend_from_slice(&body);
+        // One sender at a time: pieces of two frames must never interleave on the stream.
+        let _writing = self.inner.writing.lock().await;
+        for piece in stream.chunks(DATACHANNEL_MESSAGE_BYTES) {
+            self.inner
+                .channel
+                .send(bytes::BytesMut::from(piece))
+                .await
+                .map_err(|error| WebRtcDataChannelError::WebRtc(error.to_string()))?;
+        }
         Ok(())
     }
 

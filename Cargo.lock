@@ -480,6 +480,7 @@ dependencies = [
  "airc-diagnostics",
  "airc-protocol",
  "async-trait",
+ "bytes",
  "ed25519-dalek",
  "fs2",
  "futures",

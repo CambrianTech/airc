@@ -80,7 +80,6 @@ use airc_protocol::{
     DELIVERY_ACK_REQUEST, HEADER_AIRC_DELIVERY_ACK,
 };
 use airc_transport::transport::Transport;
-use airc_transport::LanTcpAdapter;
 use tokio::sync::mpsc;
 
 use crate::route::delivery_ledger::DeliveryLedger;
@@ -561,9 +560,13 @@ async fn connected_peers(inner: &ForwarderInner) -> Vec<PeerId> {
     let mut seen = std::collections::HashSet::new();
     let mut peers = Vec::new();
     for link in &links {
-        let adapter = link.inner.lan_tcp.lock().await.clone();
-        let Some(adapter) = adapter else { continue };
-        for peer in adapter.connected_peers().await {
+        let lan = link.inner.lan_tcp.lock().await.clone();
+        let lan_peers = match lan {
+            Some(adapter) => adapter.connected_peers().await,
+            None => Vec::new(),
+        };
+        // A peer in another city is reached over its punched datachannel (crate::peer_route).
+        for peer in lan_peers.into_iter().chain(link.datachannel_peers().await) {
             if peer != link.peer_id() && seen.insert(peer) {
                 peers.push(peer);
             }
@@ -575,13 +578,11 @@ async fn connected_peers(inner: &ForwarderInner) -> Vec<PeerId> {
 /// Find a link whose adapter currently holds a connection to `peer`.
 /// Re-resolved per attempt: the connection may drop and re-establish
 /// on the other handle between retries.
-async fn resolve_link(inner: &ForwarderInner, peer: PeerId) -> Option<(Airc, LanTcpAdapter)> {
+async fn resolve_link(inner: &ForwarderInner, peer: PeerId) -> Option<(Airc, crate::peer_route::PeerRoute)> {
     let links = inner.links.read().await.clone();
     for link in links {
-        let adapter = link.inner.lan_tcp.lock().await.clone();
-        let Some(adapter) = adapter else { continue };
-        if adapter.connected_peers().await.contains(&peer) {
-            return Some((link, adapter));
+        if let Some(route) = link.peer_route(peer).await {
+            return Some((link, route));
         }
     }
     None
@@ -616,8 +617,8 @@ async fn forward_one(inner: &ForwarderInner, peer: PeerId, env: Arc<Envelope>) {
         }
         // Reuse the live route — NEVER dial per frame. No connection =
         // a retryable condition (route refresh may restore it).
-        let Some((link, adapter)) = resolve_link(inner, peer).await else {
-            last_failure = "no live LAN connection to peer".to_string();
+        let Some((link, route)) = resolve_link(inner, peer).await else {
+            last_failure = "no open route to peer (LAN or datachannel)".to_string();
             continue;
         };
         let frame = match build_forward_frame(&link, &env, true) {
@@ -642,8 +643,8 @@ async fn forward_one(inner: &ForwarderInner, peer: PeerId, env: Arc<Envelope>) {
         };
         // Subscribe BEFORE the send so a fast ack cannot be missed.
         let mut ack_rx = link.inner.ack_tx.subscribe();
-        if let Err(error) = adapter.send_to(peer, frame).await {
-            last_failure = format!("send_to: {error}");
+        if let Err(error) = route.send(peer, frame).await {
+            last_failure = format!("{} send: {error}", route.kind());
             continue;
         }
         inner.forwarded.fetch_add(1, Ordering::SeqCst);

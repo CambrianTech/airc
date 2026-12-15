@@ -67,6 +67,7 @@ mod peers;
 pub mod publish;
 pub mod registry;
 pub mod registry_refresh;
+mod peer_route;
 mod relay;
 pub mod rendezvous;
 pub mod room;

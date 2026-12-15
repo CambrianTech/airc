@@ -13,7 +13,7 @@ use webrtc::peer_connection::{
 use webrtc::runtime::{channel, default_runtime, timeout as rtc_timeout, Sender};
 
 use crate::transport::Transport;
-use crate::webrtc_datachannel::{WebRtcDataChannelAdapter, WebRtcDataChannelError};
+use crate::webrtc_datachannel::WebRtcDataChannelAdapter;
 
 struct OffererHandler {
     gather_complete_tx: Sender<()>,
@@ -222,16 +222,31 @@ async fn web_rtc_datachannel_adapter_carries_airc_event_frames() {
     answerer_pc.close().await.expect("close answerer");
 }
 
+// what this catches: the punched channel carrying delivery. A durable frame (room messages, delivery acks)
+// and a frame larger than one SCTP message both cross intact and in order, cut into pieces and reassembled;
+// before this the adapter refused every durable kind, so a cross-network channel opened and carried nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn web_rtc_datachannel_rejects_durable_frames() {
-    let (offerer_adapter, _answerer_adapter, offerer_pc, answerer_pc) =
-        established_adapters().await;
+async fn web_rtc_datachannel_carries_durable_and_oversized_frames_in_order() {
+    let (offerer_adapter, answerer_adapter, offerer_pc, answerer_pc) = established_adapters().await;
+    let mut answerer_stream = answerer_adapter
+        .subscribe(Subscription::default())
+        .await
+        .expect("subscribe answerer");
 
-    let error = offerer_adapter.send(durable_frame()).await.unwrap_err();
-    assert!(matches!(
-        error,
-        WebRtcDataChannelError::UnsupportedDurableKind(FrameKind::Message)
-    ));
+    let durable = durable_frame();
+    let large = event_frame(2, &"x".repeat(100 * 1024));
+    let after = event_frame(3, "after the large one");
+    for frame in [&durable, &large, &after] {
+        offerer_adapter.send(frame.clone()).await.expect("send frame");
+    }
+    for expected in [&durable, &large, &after] {
+        let received = tokio::time::timeout(Duration::from_secs(5), answerer_stream.next())
+            .await
+            .expect("receive timeout")
+            .expect("stream item")
+            .expect("frame result");
+        assert_eq!(&received, expected);
+    }
 
     offerer_pc.close().await.expect("close offerer");
     answerer_pc.close().await.expect("close answerer");
