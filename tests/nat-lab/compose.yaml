@@ -64,3 +64,15 @@ services:
     networks: { lan_b: { ipv4_address: 10.2.0.10 } }
     depends_on: [router_b, stun]
     profiles: [peers]
+  # A node on the WAN itself, no NAT in front of it (a cloud VM): the meeting point for a pair whose punch
+  # fails. It joins the same account and elects itself relay because it can reach nobody on its own.
+  node_pub:
+    build: { context: ., dockerfile: node.Dockerfile }
+    cap_add: [NET_ADMIN]
+    environment:
+      AIRC_RENDEZVOUS_DIR: /rendezvous
+      AIRC_STUN_SERVERS: stun:10.99.0.10:3478
+    volumes: [ "rendezvous:/rendezvous", "airc_build:/opt/airc:ro" ]
+    networks: { wan: { ipv4_address: 10.99.0.20 } }
+    depends_on: [stun]
+    profiles: [public]
