@@ -254,10 +254,17 @@ async fn print_delivery_turn(
             e.kind != TranscriptKind::SubscriptionAdvanced
                 && crate::event_render::render_feed_line(e).is_some()
         };
-        // The feed renders no liveness beat, so the count routes them out by header.
-        let count_filter = airc_core::HeaderFilter::Not(Box::new(airc_core::HeaderFilter::Has {
-            key: airc_lib::agent_heartbeat::HEADER_HEARTBEAT_KIND.to_string(),
-        }));
+        // The feed renders no liveness beat and no WebRTC setup, so the count routes them out
+        // by header.
+        let absent = |key: &str| {
+            airc_core::HeaderFilter::Not(Box::new(airc_core::HeaderFilter::Has {
+                key: key.to_string(),
+            }))
+        };
+        let count_filter = airc_core::HeaderFilter::All(vec![
+            absent(airc_lib::agent_heartbeat::HEADER_HEARTBEAT_KIND),
+            absent(airc_lib::webrtc_signaling::HEADER_WEBRTC_SIGNALING_KIND),
+        ]);
         // The feed's own self rule, the one print_event applies to live lines.
         turn.history_summary(count_filter, Some(self_filter), keep, &me, window)
             .await?
