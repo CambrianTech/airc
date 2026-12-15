@@ -200,6 +200,55 @@ impl SignedSignal {
 /// airc predates registry signals declares nothing (the default), and dialers offer only to peers
 /// that declared they answer: an offer to a peer that cannot read it waits its whole answer
 /// deadline and holds the registry loop at its fast cadence for nothing.
+/// The rendezvous fields only a peer itself writes (its signed signals and its declaration), taken
+/// at merge time from the freshest copy of its beacon that carries them.
+///
+/// Every node republishes copies of the other peers' beacons in its own registry document. A copy
+/// has the peer's heartbeat and a newer document time, so it wins the merge, yet it carries none of
+/// these fields: an older build drops fields it does not know, and a current one rebuilds the copy
+/// from its presence snapshot. The winning copy then erased the peer's offer, answer and declaration
+/// from every reader's view, and nobody offered it a channel (rendezvous test, 1 run in 4; the M5's
+/// declaration never reached the IntelMac, 2026-12-15). Signals are signed by their sender and
+/// checked at import, so any carrier of them is as good as the peer's own document.
+#[derive(Default)]
+pub(crate) struct RendezvousCarriers {
+    by_peer: HashMap<PeerId, RendezvousCarrier>,
+}
+
+/// One peer's rendezvous fields and the merge key (heartbeat, document time) of their carrier.
+type RendezvousCarrier = ((u64, u64), Vec<SignedSignal>, WebRtcRendezvous);
+
+impl RendezvousCarriers {
+    /// Note `beacon`'s rendezvous fields under its merge `key` (heartbeat, document time).
+    pub(crate) fn observe(&mut self, beacon: &AccountPeerBeacon, key: (u64, u64)) {
+        if beacon.signals.is_empty() && beacon.webrtc_rendezvous == WebRtcRendezvous::default() {
+            return;
+        }
+        match self.by_peer.get(&beacon.peer_id()) {
+            Some((held, _, _)) if *held >= key => {}
+            Some(_) | None => {
+                self.by_peer.insert(
+                    beacon.peer_id(),
+                    (key, beacon.signals.clone(), beacon.webrtc_rendezvous),
+                );
+            }
+        }
+    }
+
+    /// Give each merged beacon that lost its rendezvous fields those of its freshest carrier.
+    pub(crate) fn backfill(mut self, peers: &mut [AccountPeerBeacon]) {
+        for peer in peers {
+            if !peer.signals.is_empty() || peer.webrtc_rendezvous != WebRtcRendezvous::default() {
+                continue;
+            }
+            if let Some((_, signals, rendezvous)) = self.by_peer.remove(&peer.peer_id()) {
+                peer.signals = signals;
+                peer.webrtc_rendezvous = rendezvous;
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebRtcRendezvous {
     /// This node reads registry-carried offers and answers them.
@@ -265,8 +314,9 @@ pub(crate) struct GistSignalState {
     /// The current session's signals posted to each peer (one handshake per pair at a time): its
     /// description first, then the candidates trickled after it.
     outbox: Mutex<HashMap<PeerId, Vec<SignedSignal>>>,
-    /// Peers whose latest beacon declared they answer registry-carried offers.
-    answerers: Mutex<HashSet<PeerId>>,
+    /// Peers that declared they answer registry-carried offers, with the heartbeat of the beacon
+    /// that said so.
+    answerers: Mutex<HashMap<PeerId, u64>>,
     inbound: broadcast::Sender<SignedSignal>,
     seen: Mutex<SeenRing>,
     /// Woken when the outbox changes, so the registry loop publishes at once.
@@ -307,7 +357,7 @@ impl Default for GistSignalState {
     fn default() -> Self {
         Self {
             outbox: Mutex::new(HashMap::new()),
-            answerers: Mutex::new(HashSet::new()),
+            answerers: Mutex::new(HashMap::new()),
             inbound: broadcast::channel(INBOUND_CAPACITY).0,
             seen: Mutex::new(SeenRing::default()),
             wake: Arc::new(Notify::new()),
@@ -342,20 +392,34 @@ impl GistSignalState {
         self.wake.notify_one();
     }
 
-    /// Record what `peer`'s latest beacon declared (the latest beacon wins, so a peer that stops
-    /// declaring stops being offered).
-    fn record_rendezvous(&self, peer: PeerId, declared: WebRtcRendezvous) {
+    /// Record what a beacon of `peer` at `heartbeat_ms` declared. Only a strictly newer beacon
+    /// withdraws a declaration: copies of the peer's beacon that other nodes republish carry its
+    /// heartbeat but not the declaration (an older build drops the field, a current one rebuilds
+    /// the copy from its presence snapshot), and a reader that met one flipped the peer to "does not
+    /// answer", so nobody offered it a channel (rendezvous test, 1 run in 4). A peer that really
+    /// stops answering says so on its next heartbeat.
+    fn record_rendezvous(&self, peer: PeerId, declared: WebRtcRendezvous, heartbeat_ms: u64) {
         let mut answerers = locked(&self.answerers);
-        if declared.answers_registry_offers {
-            answerers.insert(peer);
-        } else {
-            answerers.remove(&peer);
+        match (
+            declared.answers_registry_offers,
+            answerers.get(&peer).copied(),
+        ) {
+            (true, held) => {
+                answerers.insert(
+                    peer,
+                    held.map_or(heartbeat_ms, |held| held.max(heartbeat_ms)),
+                );
+            }
+            (false, Some(held)) if heartbeat_ms > held => {
+                answerers.remove(&peer);
+            }
+            (false, Some(_) | None) => {}
         }
     }
 
     /// Whether `peer` declared that it answers registry-carried offers.
     pub(crate) fn answers_registry_offers(&self, peer: PeerId) -> bool {
-        locked(&self.answerers).contains(&peer)
+        locked(&self.answerers).contains_key(&peer)
     }
 
     /// Signals to carry in this node's beacon. Drops the entry of every peer whose
@@ -440,8 +504,7 @@ impl Airc {
             .unwrap_or(false)
     }
 
-    /// Stamp this node's pending signals on its own beacon in `document`, and relay the
-    /// rendezvous declaration of every peer whose own beacon this node has read.
+    /// Stamp this node's pending signals on its own beacon in `document`.
     pub(crate) async fn stamp_gist_signals(
         &self,
         document: &mut AccountRegistryDocument,
@@ -474,18 +537,6 @@ impl Airc {
                 }
                 beacon.signals = signals.clone();
                 beacon.webrtc_rendezvous = WebRtcRendezvous::ANSWERING;
-            } else if self
-                .inner
-                .gist_signals
-                .answers_registry_offers(beacon.peer_id())
-            {
-                // A copy of another peer's beacon, rebuilt from this node's presence snapshot,
-                // carries no declaration. It ties with the peer's own beacon at the same
-                // heartbeat (the coordinator advances it once a minute) and the reader keeps
-                // whichever copy it meets, so a copy that dropped the declaration made every
-                // reader forget that the peer answers, and nobody offered it a channel. Relay
-                // what this node last learned from the peer's own beacon.
-                beacon.webrtc_rendezvous = WebRtcRendezvous::ANSWERING;
             }
         }
         Ok(())
@@ -497,9 +548,11 @@ impl Airc {
     pub(crate) fn import_gist_signals(&self, beacon: &AccountPeerBeacon, now_ms: u64) {
         let self_id = self.inner.identity.peer_id;
         if beacon.peer_id() != self_id {
-            self.inner
-                .gist_signals
-                .record_rendezvous(beacon.peer_id(), beacon.webrtc_rendezvous);
+            self.inner.gist_signals.record_rendezvous(
+                beacon.peer_id(),
+                beacon.webrtc_rendezvous,
+                beacon.presence.heartbeat_at_ms,
+            );
         }
         for signal in beacon.signals.iter().filter(|signal| signal.to == self_id) {
             match self.accept_gist_signal(beacon.peer_id(), signal, now_ms) {
@@ -774,9 +827,24 @@ mod tests {
         let state = GistSignalState::default();
         let peer = PeerId::new();
         assert!(!state.answers_registry_offers(peer));
-        state.record_rendezvous(peer, WebRtcRendezvous::ANSWERING);
+        state.record_rendezvous(peer, WebRtcRendezvous::ANSWERING, 100);
         assert!(state.answers_registry_offers(peer));
-        state.record_rendezvous(peer, WebRtcRendezvous::default());
+        state.record_rendezvous(peer, WebRtcRendezvous::default(), 101);
+        assert!(!state.answers_registry_offers(peer));
+    }
+
+    /// what this catches: the 1-in-4 rendezvous hang. Another node's republished copy of a peer's
+    /// beacon (same heartbeat, declaration dropped) flipped the peer to "does not answer", so the
+    /// lower node never offered. Only a strictly newer beacon may withdraw the declaration.
+    #[test]
+    fn a_copy_at_the_same_heartbeat_cannot_withdraw_a_declaration() {
+        let state = GistSignalState::default();
+        let peer = PeerId::new();
+        state.record_rendezvous(peer, WebRtcRendezvous::ANSWERING, 100);
+        state.record_rendezvous(peer, WebRtcRendezvous::default(), 100);
+        state.record_rendezvous(peer, WebRtcRendezvous::default(), 99);
+        assert!(state.answers_registry_offers(peer));
+        state.record_rendezvous(peer, WebRtcRendezvous::default(), 101);
         assert!(!state.answers_registry_offers(peer));
     }
 }

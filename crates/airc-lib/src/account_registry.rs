@@ -91,6 +91,7 @@ pub fn merge_registry_documents(
     type EndpointKey = (u64, u64, Vec<RouteEndpoint>, u64, Option<airc_core::PeerId>);
     let mut endpoint_carriers: HashMap<airc_core::PeerId, EndpointKey> = HashMap::new();
     let mut matched_any = false;
+    let mut rendezvous = crate::webrtc_gist_signal::RendezvousCarriers::default();
 
     for document in documents {
         if document.mesh_identity != *mesh_identity || document.validate().is_err() {
@@ -109,6 +110,7 @@ pub fn merge_registry_documents(
                 continue;
             }
             let key = (beacon.presence.heartbeat_at_ms, document.generated_at_ms);
+            rendezvous.observe(&beacon, key);
             if !beacon.endpoints.is_empty() {
                 match endpoint_carriers.get(&beacon.peer_id()) {
                     Some((heartbeat, doc_ms, _, _, _)) if (*heartbeat, *doc_ms) >= key => {}
@@ -146,6 +148,7 @@ pub fn merge_registry_documents(
         .into_values()
         .map(|(_, _, beacon)| beacon)
         .collect();
+    rendezvous.backfill(&mut peers);
     // Endpoint retention (card 4b6a0ffa / #33): an endpoint-less winner
     // (e.g. a fresher manual-sync doc) must not erase a peer's known
     // dialable endpoints from the merged view. Self-healing join: the
