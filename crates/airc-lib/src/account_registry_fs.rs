@@ -242,6 +242,7 @@ mod tests {
     fn beacon(peer_id: PeerId, scope_home: &str, relay: &str) -> AccountPeerBeacon {
         AccountPeerBeacon {
             signals: Vec::new(),
+            webrtc_rendezvous: Default::default(),
             endpoints_advertised_at_ms: None,
             endpoints_peer_id: None,
             presence: crate::coordinator::beacon_now(

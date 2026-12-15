@@ -18,7 +18,9 @@
 //! signing space is disjoint from frame signatures, so a signal can never be
 //! replayed as a frame or the reverse.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -173,14 +175,51 @@ impl SignedSignal {
         Ok(())
     }
 
-    fn dedupe_key(&self) -> (PeerId, Uuid, &'static str) {
+    /// Identity of this signal for the seen ring: sender, session, kind, and for a trickled
+    /// candidate a hash of the candidate itself, so every distinct candidate of a session is
+    /// accepted once while a re-read of the same beacon is not.
+    fn dedupe_key(&self) -> SeenKey {
+        let candidate = match &self.message {
+            SignalingMessage::IceCandidate { candidate, .. } => {
+                let mut hasher = DefaultHasher::new();
+                candidate.hash(&mut hasher);
+                hasher.finish()
+            }
+            SignalingMessage::Offer { .. } | SignalingMessage::Answer { .. } => 0,
+        };
         (
             self.from,
             self.message.session_id(),
             self.message.kind_str(),
+            candidate,
         )
     }
 }
+
+/// What a node declares in its beacon about the registry-carried WebRTC rendezvous. A node whose
+/// airc predates registry signals declares nothing (the default), and dialers offer only to peers
+/// that declared they answer: an offer to a peer that cannot read it waits its whole answer
+/// deadline and holds the registry loop at its fast cadence for nothing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebRtcRendezvous {
+    /// This node reads registry-carried offers and answers them.
+    #[serde(default)]
+    pub answers_registry_offers: bool,
+}
+
+impl WebRtcRendezvous {
+    /// What this build declares: it runs [`crate::Airc::accept_webrtc_offers`] on registry signals.
+    pub const ANSWERING: Self = Self {
+        answers_registry_offers: true,
+    };
+
+    /// Serde skip predicate: an undeclared rendezvous is not written.
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+type SeenKey = (PeerId, Uuid, &'static str, u64);
 
 /// Canonical bytes a signal signs: fixed-width ids, a kind tag, then the message
 /// fields length-prefixed so no field can absorb another's bytes.
@@ -223,8 +262,11 @@ fn challenge_bytes(
 /// Per-handle state of the registry carrier: what this node has posted, what it
 /// has verified from peers, and which dials are running.
 pub(crate) struct GistSignalState {
-    /// Latest signal posted to each peer (one handshake per pair at a time).
-    outbox: Mutex<HashMap<PeerId, SignedSignal>>,
+    /// The current session's signals posted to each peer (one handshake per pair at a time): its
+    /// description first, then the candidates trickled after it.
+    outbox: Mutex<HashMap<PeerId, Vec<SignedSignal>>>,
+    /// Peers whose latest beacon declared they answer registry-carried offers.
+    answerers: Mutex<HashSet<PeerId>>,
     inbound: broadcast::Sender<SignedSignal>,
     seen: Mutex<SeenRing>,
     /// Woken when the outbox changes, so the registry loop publishes at once.
@@ -235,13 +277,13 @@ pub(crate) struct GistSignalState {
 
 #[derive(Default)]
 struct SeenRing {
-    order: VecDeque<(PeerId, Uuid, &'static str)>,
-    members: HashSet<(PeerId, Uuid, &'static str)>,
+    order: VecDeque<SeenKey>,
+    members: HashSet<SeenKey>,
 }
 
 impl SeenRing {
     /// True when `key` is new (and now remembered).
-    fn insert(&mut self, key: (PeerId, Uuid, &'static str)) -> bool {
+    fn insert(&mut self, key: SeenKey) -> bool {
         if !self.members.insert(key) {
             return false;
         }
@@ -265,6 +307,7 @@ impl Default for GistSignalState {
     fn default() -> Self {
         Self {
             outbox: Mutex::new(HashMap::new()),
+            answerers: Mutex::new(HashSet::new()),
             inbound: broadcast::channel(INBOUND_CAPACITY).0,
             seen: Mutex::new(SeenRing::default()),
             wake: Arc::new(Notify::new()),
@@ -274,21 +317,61 @@ impl Default for GistSignalState {
 }
 
 impl GistSignalState {
-    /// Post `signal` for its recipient, replacing that peer's previous one, and
-    /// wake the registry loop.
+    /// Post `signal` for its recipient and wake the registry loop. A description (offer or answer)
+    /// starts a new session for that peer and replaces the previous session's signals; a candidate
+    /// joins its own session's list. A candidate of any other session is stale and not posted.
     fn post(&self, signal: SignedSignal) {
-        locked(&self.outbox).insert(signal.to, signal);
+        {
+            let mut outbox = locked(&self.outbox);
+            let list = outbox.entry(signal.to).or_default();
+            match &signal.message {
+                SignalingMessage::Offer { .. } | SignalingMessage::Answer { .. } => {
+                    list.clear();
+                    list.push(signal);
+                }
+                SignalingMessage::IceCandidate { .. } => {
+                    let current = list.first().map(|held| held.message.session_id());
+                    if current.is_none_or(|session| session == signal.message.session_id())
+                        && !list.contains(&signal)
+                    {
+                        list.push(signal);
+                    }
+                }
+            }
+        }
         self.wake.notify_one();
+    }
+
+    /// Record what `peer`'s latest beacon declared (the latest beacon wins, so a peer that stops
+    /// declaring stops being offered).
+    fn record_rendezvous(&self, peer: PeerId, declared: WebRtcRendezvous) {
+        let mut answerers = locked(&self.answerers);
+        if declared.answers_registry_offers {
+            answerers.insert(peer);
+        } else {
+            answerers.remove(&peer);
+        }
+    }
+
+    /// Whether `peer` declared that it answers registry-carried offers.
+    pub(crate) fn answers_registry_offers(&self, peer: PeerId) -> bool {
+        locked(&self.answerers).contains(&peer)
     }
 
     /// Signals to carry in this node's beacon. Drops the entry of every peer whose
     /// channel is open and every entry past its lifetime.
     fn take_beacon_signals(&self, open: &HashSet<PeerId>, now_ms: u64) -> Vec<SignedSignal> {
         let mut outbox = locked(&self.outbox);
-        outbox.retain(|peer, signal| !open.contains(peer) && signal.check_lifetime(now_ms).is_ok());
-        let mut signals: Vec<SignedSignal> = outbox.values().cloned().collect();
-        signals.sort_by_key(|signal| signal.to.to_string());
-        signals
+        outbox.retain(|peer, list| {
+            list.retain(|signal| signal.check_lifetime(now_ms).is_ok());
+            !open.contains(peer) && !list.is_empty()
+        });
+        let mut peers: Vec<&PeerId> = outbox.keys().collect();
+        peers.sort_by_key(|peer| peer.to_string());
+        peers
+            .into_iter()
+            .flat_map(|peer| outbox[peer].iter().cloned())
+            .collect()
     }
 
     /// Whether a handshake is waiting on the registry: some posted signal is
@@ -297,6 +380,7 @@ impl GistSignalState {
     fn has_pending(&self, now_ms: u64) -> bool {
         locked(&self.outbox)
             .values()
+            .flatten()
             .any(|signal| signal.check_lifetime(now_ms).is_ok())
     }
 
@@ -388,6 +472,7 @@ impl Airc {
                     beacon.presence.heartbeat_at_ms = beacon.presence.heartbeat_at_ms.max(now_ms);
                 }
                 beacon.signals = signals.clone();
+                beacon.webrtc_rendezvous = WebRtcRendezvous::ANSWERING;
             }
         }
         Ok(())
@@ -398,6 +483,11 @@ impl Airc {
     /// reported and skipped; it never reaches a handshake.
     pub(crate) fn import_gist_signals(&self, beacon: &AccountPeerBeacon, now_ms: u64) {
         let self_id = self.inner.identity.peer_id;
+        if beacon.peer_id() != self_id {
+            self.inner
+                .gist_signals
+                .record_rendezvous(beacon.peer_id(), beacon.webrtc_rendezvous);
+        }
         for signal in beacon.signals.iter().filter(|signal| signal.to == self_id) {
             match self.accept_gist_signal(beacon.peer_id(), signal, now_ms) {
                 Ok(true) => {}
@@ -577,6 +667,7 @@ mod tests {
             endpoints_advertised_at_ms: None,
             endpoints_peer_id: None,
             signals: Vec::new(),
+            webrtc_rendezvous: Default::default(),
         };
         let json = serde_json::to_string(&beacon).expect("encode");
         assert!(!json.contains("signals"), "{json}");
@@ -594,5 +685,78 @@ mod tests {
         let json = serde_json::to_string(&beacon).expect("encode");
         let decoded: AccountPeerBeacon = serde_json::from_str(&json).expect("decode");
         assert_eq!(decoded.signals, beacon.signals);
+    }
+
+    fn candidate(session: Uuid, text: &str) -> SignalingMessage {
+        SignalingMessage::IceCandidate {
+            session_id: session,
+            candidate: text.to_string(),
+            sdp_mid: Some("0".to_string()),
+            sdp_mline_index: Some(0),
+        }
+    }
+
+    /// what this catches: a trickled candidate replacing its own offer in the outbox (the peer
+    /// would get a candidate without a description), or a new session's offer leaving the last
+    /// session's candidates behind to be applied to the wrong connection.
+    #[test]
+    fn the_outbox_keeps_a_sessions_description_and_candidates_and_a_new_session_replaces_them() {
+        let p = pair();
+        let state = GistSignalState::default();
+        let sign = |message| SignedSignal::sign(&p.keypair, 0, p.from, p.to, message, 1_000);
+        let first = sign(offer("a"));
+        let c1 = sign(candidate(session(), "candidate:1"));
+        let c2 = sign(candidate(session(), "candidate:2"));
+        state.post(first.clone());
+        state.post(c1.clone());
+        state.post(c2.clone());
+        state.post(c1.clone());
+        state.post(sign(candidate(Uuid::from_u128(99), "candidate:stale")));
+        let none_open = HashSet::new();
+        assert_eq!(
+            state.take_beacon_signals(&none_open, 1_000),
+            vec![first, c1, c2]
+        );
+        let next = sign(SignalingMessage::Offer {
+            session_id: Uuid::from_u128(8),
+            sdp: "b".to_string(),
+        });
+        state.post(next.clone());
+        assert_eq!(state.take_beacon_signals(&none_open, 1_000), vec![next]);
+        assert!(state
+            .take_beacon_signals(&none_open, 1_000 + GIST_SIGNAL_TTL.as_millis() as u64 + 1)
+            .is_empty());
+    }
+
+    /// what this catches: a dedupe key blind to the candidate, which would deliver the first
+    /// candidate of a session and drop every later one, or a key that re-delivers the same
+    /// candidate on every registry refresh.
+    #[test]
+    fn two_different_candidates_pass_dedupe_and_the_same_one_twice_does_not() {
+        let p = pair();
+        let state = GistSignalState::default();
+        let sign = |text| {
+            SignedSignal::sign(&p.keypair, 0, p.from, p.to, candidate(session(), text), 1_000)
+        };
+        assert!(state.first_sight(&sign("candidate:1")));
+        assert!(state.first_sight(&sign("candidate:2")));
+        assert!(!state.first_sight(&sign("candidate:1")));
+    }
+
+    /// what this catches: a beacon from an airc that predates the declaration decoding as willing
+    /// to answer (the dial would offer to it and hold the fast cadence for 150 s), or the
+    /// declaration not surviving a round trip.
+    #[test]
+    fn a_beacon_without_the_declaration_decodes_as_not_declared() {
+        let json = serde_json::json!({}).to_string();
+        let old: WebRtcRendezvous = serde_json::from_str(&json).expect("empty decodes");
+        assert!(!old.answers_registry_offers && old.is_default());
+        let state = GistSignalState::default();
+        let peer = PeerId::new();
+        assert!(!state.answers_registry_offers(peer));
+        state.record_rendezvous(peer, WebRtcRendezvous::ANSWERING);
+        assert!(state.answers_registry_offers(peer));
+        state.record_rendezvous(peer, WebRtcRendezvous::default());
+        assert!(!state.answers_registry_offers(peer));
     }
 }

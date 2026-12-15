@@ -85,6 +85,7 @@ mod time;
 mod transport;
 mod udp;
 mod webrtc;
+mod webrtc_trickle;
 pub mod webrtc_gist_signal;
 pub mod webrtc_media;
 pub mod webrtc_signaling;

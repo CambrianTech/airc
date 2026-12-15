@@ -52,6 +52,12 @@ impl Airc {
             if self.inner.identity.peer_id.as_uuid() > peer.as_uuid() {
                 continue;
             }
+            // Only a peer that declared it answers registry-carried offers can be offered one: an
+            // older airc never reads it, and the unanswered offer holds the registry loop at its
+            // fast cadence for the whole answer deadline.
+            if !self.inner.gist_signals.answers_registry_offers(peer) {
+                continue;
+            }
             if self.has_webrtc_channel(peer).await || self.lan_session_live(peer).await {
                 continue;
             }

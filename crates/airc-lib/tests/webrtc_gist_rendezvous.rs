@@ -247,3 +247,57 @@ async fn handshake_completes_through_the_registry_alone_and_a_frame_crosses() {
     .expect("no handshake stays pending after the channel opens");
     pump.abort();
 }
+
+/// what this catches: offering to an enrolled, fresh peer whose beacon does not declare that it
+/// answers registry offers (an older airc): the offer cannot be answered, waits its whole deadline
+/// and holds the registry loop at its fast cadence. Bob here strips the declaration from his
+/// published beacon, as an older node's would lack it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn route_discovery_does_not_offer_to_a_peer_that_did_not_declare_it_answers() {
+    ensure_crypto_provider();
+    let dir = TempDir::new().unwrap();
+    let alice = standalone(&dir, "alice").await;
+    let bob = standalone(&dir, "bob").await;
+    let (alice_id, bob_id) = (alice.peer_id(), bob.peer_id());
+    let (lower, higher) = if alice_id.as_uuid() < bob_id.as_uuid() {
+        (alice, bob)
+    } else {
+        (bob, alice)
+    };
+    let shared = SharedRegistry::default();
+    let lower_store = WriterStore { shared: shared.clone(), writer: "lower" };
+    let higher_store = WriterStore { shared: shared.clone(), writer: "higher" };
+    higher.accept_webrtc_offers().await.expect("responder");
+    let higher_id = higher.peer_id();
+    let lower_id = lower.peer_id();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let _ = lower.publish_account_registry(&lower_store).await;
+            let _ = higher.publish_account_registry(&higher_store).await;
+            // The higher node's beacon as an older airc would publish it.
+            if let Some(document) = shared.documents.lock().unwrap().get_mut("higher") {
+                for beacon in &mut document.peers {
+                    beacon.webrtc_rendezvous = Default::default();
+                }
+            }
+            let _ = lower.refresh_account_registry(&lower_store).await;
+            let _ = higher.refresh_account_registry(&higher_store).await;
+            if lower.peers().await.map(|p| p.len()).unwrap_or(0) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the lower node enrols the higher one");
+    for _ in 0..10 {
+        let _ = lower.refresh_route_discovery().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        !lower.webrtc_handshake_pending(),
+        "an offer was posted to a peer that never declared it answers"
+    );
+    assert!(!lower.has_webrtc_channel(higher_id).await);
+    assert!(!higher.has_webrtc_channel(lower_id).await);
+}
