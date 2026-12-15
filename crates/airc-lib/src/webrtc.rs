@@ -55,11 +55,11 @@ use webrtc::runtime::{channel as rtc_channel, default_runtime, Sender as RtcSend
 use crate::webrtc_trickle::{add_remote_candidate, RemoteSignals, Trickle};
 
 use crate::error::AircError;
+use crate::webrtc_gist_signal::{SignedSignal, ANSWERER_ICE_FAILED_TIMEOUT, GIST_ANSWER_DEADLINE};
 use crate::webrtc_media::{
     OpenedWebRtcConnection, OutgoingAudioTrack, OutgoingVideoTrack, PreparedOutgoingTracks,
     WebRtcConnectionBuilder,
 };
-use crate::webrtc_gist_signal::{SignedSignal, ANSWERER_ICE_FAILED_TIMEOUT, GIST_ANSWER_DEADLINE};
 use crate::webrtc_signaling::{
     SignalingMessage, HEADER_WEBRTC_SIGNALING_KIND, HEADER_WEBRTC_SIGNALING_SESSION_ID,
 };
@@ -93,9 +93,9 @@ pub(crate) async fn ice_outcome(
 ) -> Result<(), AircError> {
     match outcome_rx.recv().await {
         Some(IceOutcome::Connected) => Ok(()),
-        Some(IceOutcome::Failed) | None => {
-            Err(AircError::Transport(format!("webrtc ICE failed ({side}): no candidate pair connected")))
-        }
+        Some(IceOutcome::Failed) | None => Err(AircError::Transport(format!(
+            "webrtc ICE failed ({side}): no candidate pair connected"
+        ))),
     }
 }
 
@@ -226,13 +226,14 @@ impl Airc {
             add_remote_candidate(&pc, init).await;
         }
 
-        trickle.until_outcome(&pc, &mut connected_rx, "offerer").await?;
+        trickle
+            .until_outcome(&pc, &mut connected_rx, "offerer")
+            .await?;
 
         let adapter = WebRtcDataChannelAdapter::new(channel);
-        adapter
-            .opened()
-            .await
-            .map_err(|error| AircError::Transport(format!("webrtc datachannel (offerer): {error}")))?;
+        adapter.opened().await.map_err(|error| {
+            AircError::Transport(format!("webrtc datachannel (offerer): {error}"))
+        })?;
         self.register_webrtc_adapter(peer_id, adapter, pc).await?;
         self.ensure_webrtc_subscriber(peer_id).await?;
         Ok(opened)
@@ -411,7 +412,9 @@ impl Airc {
         )
         .await?;
 
-        trickle.until_outcome(&pc, &mut connected_rx, "answerer").await?;
+        trickle
+            .until_outcome(&pc, &mut connected_rx, "answerer")
+            .await?;
 
         // The offerer's channel is announced by its own event; a connection that fails first ends the wait.
         let channel = tokio::select! {
@@ -425,10 +428,9 @@ impl Airc {
         };
 
         let adapter = WebRtcDataChannelAdapter::new(channel);
-        adapter
-            .opened()
-            .await
-            .map_err(|error| AircError::Transport(format!("webrtc datachannel (answerer): {error}")))?;
+        adapter.opened().await.map_err(|error| {
+            AircError::Transport(format!("webrtc datachannel (answerer): {error}"))
+        })?;
         self.register_webrtc_adapter(initiator, adapter, pc).await?;
         self.ensure_webrtc_subscriber(initiator).await?;
         Ok(())

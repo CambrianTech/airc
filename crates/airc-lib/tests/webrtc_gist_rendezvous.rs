@@ -265,8 +265,14 @@ async fn route_discovery_does_not_offer_to_a_peer_that_did_not_declare_it_answer
         (bob, alice)
     };
     let shared = SharedRegistry::default();
-    let lower_store = WriterStore { shared: shared.clone(), writer: "lower" };
-    let higher_store = WriterStore { shared: shared.clone(), writer: "higher" };
+    let lower_store = WriterStore {
+        shared: shared.clone(),
+        writer: "lower",
+    };
+    let higher_store = WriterStore {
+        shared: shared.clone(),
+        writer: "higher",
+    };
     higher.accept_webrtc_offers().await.expect("responder");
     let higher_id = higher.peer_id();
     let lower_id = lower.peer_id();

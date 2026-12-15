@@ -349,7 +349,10 @@ pub struct AccountPeerBeacon {
     pub signals: Vec<crate::webrtc_gist_signal::SignedSignal>,
     /// Whether this peer answers registry-carried WebRTC offers
     /// (`webrtc_gist_signal::WebRtcRendezvous`). Omitted when not declared.
-    #[serde(default, skip_serializing_if = "crate::webrtc_gist_signal::WebRtcRendezvous::is_default")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::webrtc_gist_signal::WebRtcRendezvous::is_default"
+    )]
     pub webrtc_rendezvous: crate::webrtc_gist_signal::WebRtcRendezvous,
 }
 

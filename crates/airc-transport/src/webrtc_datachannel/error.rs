@@ -26,9 +26,7 @@ impl std::error::Error for WebRtcDataChannelError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Json(error) => Some(error),
-            Self::WebRtc(_)
-            | Self::NotOpen
-            | Self::FrameTooLarge { .. } => None,
+            Self::WebRtc(_) | Self::NotOpen | Self::FrameTooLarge { .. } => None,
         }
     }
 }

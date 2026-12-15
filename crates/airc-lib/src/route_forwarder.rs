@@ -578,7 +578,10 @@ async fn connected_peers(inner: &ForwarderInner) -> Vec<PeerId> {
 /// Find a link whose adapter currently holds a connection to `peer`.
 /// Re-resolved per attempt: the connection may drop and re-establish
 /// on the other handle between retries.
-async fn resolve_link(inner: &ForwarderInner, peer: PeerId) -> Option<(Airc, crate::peer_route::PeerRoute)> {
+async fn resolve_link(
+    inner: &ForwarderInner,
+    peer: PeerId,
+) -> Option<(Airc, crate::peer_route::PeerRoute)> {
     let links = inner.links.read().await.clone();
     for link in links {
         if let Some(route) = link.peer_route(peer).await {

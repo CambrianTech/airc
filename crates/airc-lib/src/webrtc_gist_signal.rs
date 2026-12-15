@@ -736,7 +736,14 @@ mod tests {
         let p = pair();
         let state = GistSignalState::default();
         let sign = |text| {
-            SignedSignal::sign(&p.keypair, 0, p.from, p.to, candidate(session(), text), 1_000)
+            SignedSignal::sign(
+                &p.keypair,
+                0,
+                p.from,
+                p.to,
+                candidate(session(), text),
+                1_000,
+            )
         };
         assert!(state.first_sight(&sign("candidate:1")));
         assert!(state.first_sight(&sign("candidate:2")));

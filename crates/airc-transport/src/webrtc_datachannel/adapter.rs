@@ -74,7 +74,10 @@ impl WebRtcDataChannelAdapter {
     /// channel's own events: no deadline, no sampling.
     pub async fn opened(&self) -> Result<(), WebRtcDataChannelError> {
         let mut state = self.inner.state.subscribe();
-        let reached = match state.wait_for(|state| *state != ChannelState::Connecting).await {
+        let reached = match state
+            .wait_for(|state| *state != ChannelState::Connecting)
+            .await
+        {
             Ok(state) => *state,
             Err(_) => ChannelState::Closed,
         };
@@ -169,7 +172,10 @@ fn take_frame(pending: &mut Vec<u8>) -> Result<Option<Frame>, WebRtcDataChannelE
     len.copy_from_slice(prefix);
     let len = u32::from_be_bytes(len) as usize;
     if len > MAX_FRAME_BYTES {
-        return Err(WebRtcDataChannelError::FrameTooLarge { actual: len, limit: MAX_FRAME_BYTES });
+        return Err(WebRtcDataChannelError::FrameTooLarge {
+            actual: len,
+            limit: MAX_FRAME_BYTES,
+        });
     }
     let Some(body) = pending.get(LENGTH_PREFIX_BYTES..LENGTH_PREFIX_BYTES + len) else {
         return Ok(None);
@@ -220,7 +226,10 @@ impl Transport for WebRtcDataChannelAdapter {
         }
         let body = serde_json::to_vec(&frame)?;
         if body.len() > MAX_FRAME_BYTES {
-            return Err(WebRtcDataChannelError::FrameTooLarge { actual: body.len(), limit: MAX_FRAME_BYTES });
+            return Err(WebRtcDataChannelError::FrameTooLarge {
+                actual: body.len(),
+                limit: MAX_FRAME_BYTES,
+            });
         }
         let mut stream = Vec::with_capacity(LENGTH_PREFIX_BYTES + body.len());
         stream.extend_from_slice(&(body.len() as u32).to_be_bytes());

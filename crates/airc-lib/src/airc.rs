@@ -1703,7 +1703,7 @@ impl Airc {
             udp_subscriber: Mutex::new(None),
             ice_config: std::sync::RwLock::new(crate::IceConfig::from_env()),
             webrtc_channels: Mutex::new(HashMap::new()),
-                gist_signals: Default::default(),
+            gist_signals: Default::default(),
             webrtc_subscribers: Mutex::new(HashMap::new()),
             webrtc_peer_connections: Mutex::new(HashMap::new()),
             webrtc_incoming_track_handler: Mutex::new(None),
