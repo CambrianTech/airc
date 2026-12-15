@@ -356,7 +356,13 @@ of 340". The ladder for a peer, in order:
      the peer's signature, so the gist cannot substitute a channel;
    - offers and answers are setup facts: the beacon drops them once the channel is open, and a closed
      channel re-offers.
-3. **Relay**, only for a pair whose punch fails, and only to a relay endpoint reachable from both networks.
+3. **A meeting point**, for a pair whose punch fails (one side behind a symmetric NAT: the laptop on its
+   travel network, 2026-12-15, got public ports 19441 and 3824 for one socket from two STUN servers). A node
+   with no NAT in front of it (a cloud VM with UDP open) is an ordinary account daemon: each side's
+   datachannel to it needs no punch from the VM's end, so even the symmetric side connects, and the daemon
+   forwards room events between its peers. No relay protocol and no TURN server: `tests/nat-lab/run.sh
+   relay` (home B symmetric, a node on the WAN) delivered A's message to B through that node in 145 s, the
+   public node holding datachannels to both and the direct A-B attempt failing ICE.
 
 The forwarder sends durable room events over every open route to a peer (LAN, datachannel, relay), and a
 closed adapter is removed when it closes, never kept and sent to. The send receipt names the route each peer
