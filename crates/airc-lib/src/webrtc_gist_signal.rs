@@ -213,8 +213,8 @@ pub(crate) struct GistSignalState {
     seen: Mutex<SeenRing>,
     /// Woken when the outbox changes, so the registry loop publishes at once.
     wake: Arc<Notify>,
-    /// Peers with an `open_webrtc_to` task running (at most one each).
-    dialing: Mutex<HashSet<PeerId>>,
+    /// Peers with a handshake task running, dialing or answering (at most one each).
+    handshaking: Mutex<HashSet<PeerId>>,
 }
 
 #[derive(Default)]
@@ -252,7 +252,7 @@ impl Default for GistSignalState {
             inbound: broadcast::channel(INBOUND_CAPACITY).0,
             seen: Mutex::new(SeenRing::default()),
             wake: Arc::new(Notify::new()),
-            dialing: Mutex::new(HashSet::new()),
+            handshaking: Mutex::new(HashSet::new()),
         }
     }
 }
@@ -289,13 +289,18 @@ impl GistSignalState {
         locked(&self.seen).insert(signal.dedupe_key())
     }
 
-    /// Claim the single dial slot for `peer`; false when one is already running.
-    pub(crate) fn begin_dial(&self, peer: PeerId) -> bool {
-        locked(&self.dialing).insert(peer)
+    /// Claim the single handshake slot for `peer`; false when one is already running.
+    pub(crate) fn begin_handshake(&self, peer: PeerId) -> bool {
+        locked(&self.handshaking).insert(peer)
     }
 
-    pub(crate) fn end_dial(&self, peer: PeerId) {
-        locked(&self.dialing).remove(&peer);
+    pub(crate) fn end_handshake(&self, peer: PeerId) {
+        locked(&self.handshaking).remove(&peer);
+    }
+
+    /// Ask the registry loop to publish now.
+    pub(crate) fn wake_publish(&self) {
+        self.wake.notify_one();
     }
 }
 
@@ -340,6 +345,7 @@ impl Airc {
         &self,
         document: &mut AccountRegistryDocument,
     ) -> Result<(), AircError> {
+        self.prune_closed_webrtc_channels().await;
         let open: HashSet<PeerId> = self
             .inner
             .webrtc_channels
@@ -353,8 +359,18 @@ impl Airc {
             .gist_signals
             .take_beacon_signals(&open, crate::time::now_ms()?);
         let self_id = self.inner.identity.peer_id;
+        let now_ms = crate::time::now_ms()?;
         for beacon in &mut document.peers {
             if beacon.peer_id() == self_id {
+                // The reader keeps the FRESHEST beacon per peer, ties going to the
+                // newer document, and other nodes republish a stale copy of this
+                // beacon at the same heartbeat (the coordinator advances it once a
+                // minute). A beacon carrying a setup message must therefore be
+                // strictly fresher than any copy: its publisher is alive, it is
+                // publishing right now.
+                if !signals.is_empty() {
+                    beacon.presence.heartbeat_at_ms = beacon.presence.heartbeat_at_ms.max(now_ms);
+                }
                 beacon.signals = signals.clone();
             }
         }

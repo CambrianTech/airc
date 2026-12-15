@@ -1,0 +1,39 @@
+# Two homes in two cities: each peer sits on its own LAN behind its own NAT router; the routers and a
+# STUN server share a WAN. No route exists between the LANs, so a peer reaches the other only through
+# both NATs. Rendezvous (the gist's role) is a shared directory; delivery must be the punched channel.
+name: airc-nat-lab
+networks:
+  wan:   { internal: true, ipam: { config: [ { subnet: 10.99.0.0/24 } ] } }
+  lan_a: { internal: true, ipam: { config: [ { subnet: 10.1.0.0/24 } ] } }
+  lan_b: { internal: true, ipam: { config: [ { subnet: 10.2.0.0/24 } ] } }
+services:
+  stun:
+    image: coturn/coturn:4.6
+    command: ["-n", "--stun-only", "--listening-ip=10.99.0.10", "--listening-port=3478", "--no-tls", "--no-dtls", "--log-file=stdout"]
+    networks: { wan: { ipv4_address: 10.99.0.10 } }
+  router_a:
+    build: { context: ., dockerfile: router.Dockerfile }
+    cap_add: [NET_ADMIN]
+    sysctls: { net.ipv4.ip_forward: 1 }
+    environment: { NAT_MODE: "${NAT_MODE_A:-cone}" }
+    networks: { wan: { ipv4_address: 10.99.0.2 }, lan_a: { ipv4_address: 10.1.0.2 } }
+  router_b:
+    build: { context: ., dockerfile: router.Dockerfile }
+    cap_add: [NET_ADMIN]
+    sysctls: { net.ipv4.ip_forward: 1 }
+    environment: { NAT_MODE: "${NAT_MODE_B:-cone}" }
+    networks: { wan: { ipv4_address: 10.99.0.3 }, lan_b: { ipv4_address: 10.2.0.2 } }
+  probe_a:
+    build: { context: ., dockerfile: probe.Dockerfile }
+    cap_add: [NET_ADMIN]
+    entrypoint: ["sh", "-c", "ip route replace default via 10.1.0.2 && turnutils_stunclient -p 3478 10.99.0.10"]
+    networks: { lan_a: { ipv4_address: 10.1.0.20 } }
+    depends_on: [router_a, stun]
+    profiles: [probe]
+  probe_b:
+    build: { context: ., dockerfile: probe.Dockerfile }
+    cap_add: [NET_ADMIN]
+    entrypoint: ["sh", "-c", "ip route replace default via 10.2.0.2 && turnutils_stunclient -p 3478 10.99.0.10"]
+    networks: { lan_b: { ipv4_address: 10.2.0.20 } }
+    depends_on: [router_b, stun]
+    profiles: [probe]

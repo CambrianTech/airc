@@ -1721,6 +1721,14 @@ pub async fn run_daemon(
     // the accept loop blocks; it exits on the same shutdown notifier.
     let route_refresh_task = spawn_route_refresh(state.clone(), daemon_airc.clone());
 
+    // Cross-network rendezvous: answer WebRTC offers from peers no mesh route
+    // reaches. Their setup messages arrive through the account registry
+    // (verified at import) as well as the mesh, and the answer goes back the same
+    // way; the DataChannel they open then carries the peer's durable events.
+    if let Err(error) = daemon_airc.accept_webrtc_offers().await {
+        eprintln!("airc daemon: WebRTC responder not started ({error}) — cross-network peers cannot offer a channel to this node");
+    }
+
     // #240 event-driven heal (peer-DROPPED mirror of the registry-import
     // nudge): when a live LAN session terminates, nudge the route-refresh loop
     // to attempt reconnection AT ONCE — quarantine-gated, so a genuinely-offline
