@@ -494,6 +494,10 @@ async fn forward_one_to_relay(inner: &ForwarderInner, env: Arc<Envelope>) {
     for link in &links {
         let relay = link.inner.relay.lock().await.clone();
         let Some(relay) = relay else { continue };
+        // A closed link is redialed by route refresh; sending into it only fails.
+        if !relay.is_connected().await {
+            continue;
+        }
         let frame = match build_forward_frame(link, &env, false) {
             Ok(Some(frame)) => frame,
             Ok(None) => return, // machine-local kind — no wire FrameKind
@@ -539,8 +543,11 @@ async fn forward_one_to_relay(inner: &ForwarderInner, env: Arc<Envelope>) {
 async fn any_relay_connected(inner: &ForwarderInner) -> bool {
     let links = inner.links.read().await.clone();
     for link in &links {
-        if link.inner.relay.lock().await.is_some() {
-            return true;
+        let relay = link.inner.relay.lock().await.clone();
+        if let Some(relay) = relay {
+            if relay.is_connected().await {
+                return true;
+            }
         }
     }
     false
