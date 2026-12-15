@@ -74,6 +74,7 @@ pub mod room;
 pub mod route;
 pub mod route_forwarder;
 pub mod router_bridge;
+mod router_port;
 pub mod runtime_dir;
 pub mod socket_path;
 pub mod store_admission;
