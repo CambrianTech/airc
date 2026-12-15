@@ -29,8 +29,14 @@ impl PeerRoute {
     /// Send `frame` (already signed by its builder) to `peer` over this route.
     pub(crate) async fn send(&self, peer: PeerId, frame: Frame) -> Result<(), AircError> {
         match self {
-            Self::Lan(adapter) => adapter.send_to(peer, frame).await.map_err(|error| AircError::Transport(error.to_string())),
-            Self::DataChannel(adapter) => adapter.send(frame).await.map_err(|error| AircError::Transport(error.to_string())),
+            Self::Lan(adapter) => adapter
+                .send_to(peer, frame)
+                .await
+                .map_err(|error| AircError::Transport(error.to_string())),
+            Self::DataChannel(adapter) => adapter
+                .send(frame)
+                .await
+                .map_err(|error| AircError::Transport(error.to_string())),
         }
     }
 }
@@ -46,11 +52,13 @@ impl Airc {
             }
         }
         let channel = self.inner.webrtc_channels.lock().await.get(&peer).cloned();
-        channel.filter(WebRtcDataChannelAdapter::is_open).map(PeerRoute::DataChannel)
+        channel
+            .filter(WebRtcDataChannelAdapter::is_open)
+            .map(PeerRoute::DataChannel)
     }
 
     /// Every peer this handle holds an open datachannel to.
-    pub(crate) async fn datachannel_peers(&self) -> Vec<PeerId> {
+    pub async fn datachannel_peers(&self) -> Vec<PeerId> {
         self.inner
             .webrtc_channels
             .lock()

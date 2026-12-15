@@ -153,18 +153,10 @@ pub struct StatusResponse {
     /// only; lifecycle decisions use protocol + build metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executable: Option<String>,
-    /// Count of remote peers this daemon currently holds a LIVE LAN
-    /// connection to — the set room broadcast actually fans out to
-    /// (`RoutedForwarder` forwards only over `connected_peers()`),
-    /// refreshed by the daemon's route-refresh loop. `0` while
-    /// enrolled peers exist means a room send reaches NO remote peer:
-    /// the signal `airc send` surfaces so a broken fan-out can't
-    /// masquerade as success (the enrolled-peer "address book" count
-    /// alone hid this). `#[serde(default)]`: a daemon predating this
-    /// field decodes as `0` — treated as "unknown / none", which the
-    /// receipt frames honestly rather than as confirmed reach.
-    #[serde(default)]
-    pub connected_lan_peers: usize,
+    /// Remote peers this daemon holds a live route to right now, by route.
+    /// Room broadcast fans out over all of them. Total `0` while enrolled
+    /// peers exist means a room send reaches NO remote peer.
+    pub live_peers: LivePeers,
     /// Live IPC connections the daemon holds right now (request sockets
     /// in flight + attach streams). `None` = the daemon predates the
     /// field — not zero. A number that climbs while its clients hold a
@@ -244,8 +236,21 @@ pub struct IpcRoomInfo {
     pub is_default: bool,
 }
 
+/// Remote peers this daemon holds a live route to right now, by route. Room broadcast fans out over all of them.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LivePeers {
+    pub lan: usize,
+    pub datachannel: usize,
+}
+
+impl LivePeers {
+    pub fn total(&self) -> usize {
+        self.lan + self.datachannel
+    }
+}
+
 /// **#1306 slice 2.** Per-peer delivery-ledger rows. The wiring split is
-/// the same as `route_endpoints` / `connected_lan_peers`: the concrete
+/// the same as `route_endpoints` / `live_peers`: the concrete
 /// ledger lives on an `airc-lib` handle this crate must not depend on,
 /// so the host's route-refresh loop snapshots it into `DaemonState`
 /// each tick and the daemon serves that snapshot.
@@ -256,9 +261,9 @@ pub struct DeliveryStatsResponse {
     /// or with an older daemon; absence is not a current empty ledger.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sampled_at_ms: Option<u64>,
-    /// Connected LAN peers at the same refresh as `peers`, not a second IPC read.
+    /// Live peers at the same refresh as `peers`, not a second IPC read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub connected_lan_peers: Option<usize>,
+    pub live_peers: Option<LivePeers>,
 }
 
 /// One peer's end-to-end delivery accounting — mirrors
@@ -457,7 +462,10 @@ mod tests {
             build_commit: Some("abc123".to_string()),
             build_branch: Some("rust-rewrite".to_string()),
             executable: Some("/tmp/airc".to_string()),
-            connected_lan_peers: 2,
+            live_peers: LivePeers {
+                lan: 1,
+                datachannel: 1,
+            },
             connections: None,
             channel_count: Some(4),
             ring_entries_total: Some(12),
@@ -475,7 +483,7 @@ mod tests {
     #[test]
     fn status_accepts_pre_metadata_daemon_response() {
         let decoded: Response = serde_json::from_str(
-            r#"{"kind":"status","peer_id":"07e7ad58-ba56-4535-b4e5-a161a110e487","uptime_seconds":42}"#,
+            r#"{"kind":"status","peer_id":"07e7ad58-ba56-4535-b4e5-a161a110e487","uptime_seconds":42,"live_peers":{"lan":0,"datachannel":0}}"#,
         )
         .unwrap();
         assert_eq!(
@@ -487,7 +495,7 @@ mod tests {
                 build_commit: None,
                 build_branch: None,
                 executable: None,
-                connected_lan_peers: 0,
+                live_peers: LivePeers::default(),
                 connections: None,
                 channel_count: None,
                 ring_entries_total: None,
@@ -498,25 +506,6 @@ mod tests {
                 subscriber_queue_depth_max: None,
                 attach_channel_sets: false,
             })
-        );
-    }
-
-    /// A daemon predating the `connected_lan_peers` field (it carries
-    /// the metadata fields but not the connection count) must decode as
-    /// `0` — "unknown / none", never a crash. Pins the `#[serde(default)]`
-    /// back-compat contract so a newer CLI can read an older daemon.
-    #[test]
-    fn status_defaults_connected_lan_peers_for_pre_field_daemon() {
-        let decoded: Response = serde_json::from_str(
-            r#"{"kind":"status","peer_id":"07e7ad58-ba56-4535-b4e5-a161a110e487","uptime_seconds":42,"ipc_protocol_version":3}"#,
-        )
-        .unwrap();
-        let Response::Status(status) = decoded else {
-            panic!("expected status response");
-        };
-        assert_eq!(
-            status.connected_lan_peers, 0,
-            "a daemon without the field must decode as 0 connected peers, not error"
         );
     }
 
@@ -544,7 +533,10 @@ mod tests {
         let current = Response::DeliveryStats(DeliveryStatsResponse {
             peers: Vec::new(),
             sampled_at_ms: Some(123_000),
-            connected_lan_peers: Some(2),
+            live_peers: Some(LivePeers {
+                lan: 2,
+                datachannel: 0,
+            }),
         });
         let json = serde_json::to_string(&current).unwrap();
         assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), current);

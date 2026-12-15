@@ -51,8 +51,9 @@ pub use request::{
 };
 pub use response::{
     DeliveryStatsResponse, InboxResponse, IpcIdentityCard, IpcPeerDeliveryStats, IpcRoomInfo,
-    IpcRouteEndpoint, PeerIdentityCardResponse, PeersResponse, PresenceResponse, PublishResponse,
-    Response, RoomTipResponse, RoomsResponse, RouteEndpointsResponse, StatusResponse,
+    IpcRouteEndpoint, LivePeers, PeerIdentityCardResponse, PeersResponse, PresenceResponse,
+    PublishResponse, Response, RoomTipResponse, RoomsResponse, RouteEndpointsResponse,
+    StatusResponse,
 };
 pub use sdk_conversions::{COUNTER_BITS, COUNTER_MASK};
 // IpcListener / IpcStream stay under `transport` because only the

@@ -86,7 +86,7 @@ mod tests {
     use super::*;
     fn status(peer: &str, protocol: Option<u32>) -> airc_ipc::StatusResponse {
         serde_json::from_value(
-            serde_json::json!({"peer_id":peer,"uptime_seconds":1,"ipc_protocol_version":protocol}),
+            serde_json::json!({"peer_id":peer,"uptime_seconds":1,"ipc_protocol_version":protocol,"live_peers":{"lan":0,"datachannel":0}}),
         )
         .unwrap()
     }

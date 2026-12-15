@@ -2117,7 +2117,7 @@ pub async fn run_daemon(
 /// them. Inbound sink + forwarder link are installed once in
 /// `run_daemon` before this spawns.
 fn spawn_route_refresh(state: Arc<DaemonState>, airc: Airc) -> tokio::task::JoinHandle<()> {
-    let connected = state.connected_lan_peers.clone();
+    let live_peers = state.live_peers.clone();
     let delivery_stats = state.delivery_stats.clone();
     let endpoint_resync = state.endpoint_resync.clone();
     let failed_routes = tokio::sync::Mutex::new(Vec::new());
@@ -2133,7 +2133,7 @@ fn spawn_route_refresh(state: Arc<DaemonState>, airc: Airc) -> tokio::task::Join
             |allow_advertising| {
                 refresh_routes_once(
                     &airc,
-                    &connected,
+                    &live_peers,
                     &delivery_stats,
                     &endpoint_resync,
                     &failed_routes,
@@ -2191,7 +2191,7 @@ fn observe_failed_routes(
 /// path (self-heal doctrine, card 625abe6d).
 async fn refresh_routes_once(
     airc: &Airc,
-    connected_lan_peers: &std::sync::atomic::AtomicUsize,
+    live_peers: &tokio::sync::watch::Sender<airc_ipc::LivePeers>,
     delivery_stats: &tokio::sync::RwLock<airc_ipc::DeliveryStatsResponse>,
     endpoint_resync: &tokio::sync::Notify,
     failed_routes: &tokio::sync::Mutex<Vec<(airc_lib::PeerId, airc_lib::RouteEndpoint)>>,
@@ -2272,10 +2272,11 @@ async fn refresh_routes_once(
             // ONLY writer (the daemon crate can't reach the airc-lib
             // handle that owns the connections), refreshed every tick so
             // `airc send` can warn loudly when a broadcast reaches no one.
-            connected_lan_peers.store(
-                snapshot.connected_lan_peers.len(),
-                std::sync::atomic::Ordering::Relaxed,
-            );
+            let live = airc_ipc::LivePeers {
+                lan: snapshot.connected_lan_peers.len(),
+                datachannel: snapshot.datachannel_peers.len(),
+            };
+            live_peers.send_replace(live);
 
             // #1306 slice 2: publish the delivery-ledger snapshot for
             // `Request::DeliveryStats` — the delivery-truth read behind
@@ -2303,7 +2304,7 @@ async fn refresh_routes_once(
                         .duration_since(std::time::UNIX_EPOCH)
                         .ok()
                         .map(|elapsed| elapsed.as_millis() as u64),
-                    connected_lan_peers: Some(snapshot.connected_lan_peers.len()),
+                    live_peers: Some(live),
                 };
             }
 
@@ -3396,6 +3397,7 @@ mod tests {
             health: vec![],
             endpoints: vec![],
             connected_lan_peers: vec![],
+            datachannel_peers: vec![],
             peer_dial_failures: vec![airc_lib::PeerDialFailure {
                 peer_id: peer,
                 endpoint: endpoint.clone(),
@@ -3860,7 +3862,7 @@ mod tests {
             build_commit: commit.map(str::to_string),
             build_branch: Some("rust-rewrite".to_string()),
             executable: Some("/tmp/airc".to_string()),
-            connected_lan_peers: 0,
+            live_peers: airc_ipc::LivePeers::default(),
             connections: None,
             channel_count: None,
             ring_entries_total: None,

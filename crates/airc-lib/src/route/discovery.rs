@@ -181,6 +181,8 @@ pub struct RouteDiscoverySnapshot {
     pub health: Vec<TransportHealthSample>,
     pub endpoints: Vec<RouteEndpoint>,
     pub connected_lan_peers: Vec<PeerId>,
+    /// Peers reached over an open hole-punched WebRTC datachannel.
+    pub datachannel_peers: Vec<PeerId>,
     /// Card 625abe6d slice 1: outbound dial attempts to stored peer
     /// endpoints that failed this refresh. Empty when every stored
     /// endpoint either connected or was already connected. A dial WAS
@@ -324,6 +326,7 @@ impl Airc {
             health: self.transport_health()?,
             endpoints,
             connected_lan_peers,
+            datachannel_peers: self.datachannel_peers().await,
             peer_dial_failures,
             peer_dial_skips,
             ghost_peers_skipped,
@@ -486,13 +489,15 @@ impl Airc {
             // A fresh enrolled peer with no LAN session is a WebRTC candidate
             // whatever its stored endpoints say (it may have none: a node behind
             // a NAT advertises no dialable endpoint at all).
-            let candidate = webrtc_candidates
-                .entry(peer.peer_id)
-                .or_insert(super::webrtc_dial::WebRtcCandidate {
+            let candidate = webrtc_candidates.entry(peer.peer_id).or_insert(
+                super::webrtc_dial::WebRtcCandidate {
                     peer_id: peer.peer_id,
                     advert_stamp_ms: 0,
-                });
-            candidate.advert_stamp_ms = candidate.advert_stamp_ms.max(peer.endpoints_advertised_at_ms);
+                },
+            );
+            candidate.advert_stamp_ms = candidate
+                .advert_stamp_ms
+                .max(peer.endpoints_advertised_at_ms);
             let Some(json) = peer.endpoints_json.as_deref() else {
                 continue;
             };
@@ -1059,6 +1064,7 @@ impl Airc {
             health: self.transport_health()?,
             endpoints: self.route_endpoints()?,
             connected_lan_peers: self.connected_lan_peers().await,
+            datachannel_peers: self.datachannel_peers().await,
             peer_dial_failures: Vec::new(),
             peer_dial_skips: Vec::new(),
             ghost_peers_skipped: 0,
@@ -1224,7 +1230,11 @@ impl Airc {
 
     /// Card 7e3c9a1f: clear any quarantine on `(peer_id, addr)` after a
     /// live connect.
-    pub(super) fn dial_quarantine_record_success(&self, peer_id: PeerId, addr: std::net::SocketAddr) {
+    pub(super) fn dial_quarantine_record_success(
+        &self,
+        peer_id: PeerId,
+        addr: std::net::SocketAddr,
+    ) {
         let mut guard = self
             .inner
             .dial_quarantine
@@ -1429,6 +1439,7 @@ mod tests {
             health,
             endpoints: Vec::new(),
             connected_lan_peers,
+            datachannel_peers: Vec::new(),
             peer_dial_failures: Vec::new(),
             peer_dial_skips: Vec::new(),
             ghost_peers_skipped: 0,
