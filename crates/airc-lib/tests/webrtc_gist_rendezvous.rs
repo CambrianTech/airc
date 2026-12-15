@@ -140,12 +140,29 @@ async fn route_discovery_offers_a_channel_from_the_lower_peer_id_only() {
     alice.accept_webrtc_offers().await.expect("alice responder");
     bob.accept_webrtc_offers().await.expect("bob responder");
 
+    // Every dial failure either side records, so a timeout says why the channel never opened
+    // (CI #1734 Ubuntu timed out with no cause in the log; it opens in ~1.5 s on macOS and Linux).
+    let failures = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let refresh = {
-        let nodes = [alice.clone(), bob.clone()];
+        let nodes = [(alice.clone(), "alice"), (bob.clone(), "bob")];
+        let failures = failures.clone();
         tokio::spawn(async move {
             loop {
-                for airc in &nodes {
-                    let _ = airc.refresh_route_discovery().await;
+                for (airc, name) in &nodes {
+                    match airc.refresh_route_discovery().await {
+                        Ok(snapshot) => {
+                            for failure in snapshot.peer_dial_failures {
+                                failures
+                                    .lock()
+                                    .unwrap()
+                                    .push(format!("{name}: {failure:?}"));
+                            }
+                        }
+                        Err(error) => failures
+                            .lock()
+                            .unwrap()
+                            .push(format!("{name}: discovery error {error}")),
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
@@ -158,7 +175,12 @@ async fn route_discovery_offers_a_channel_from_the_lower_peer_id_only() {
         }
     })
     .await
-    .expect("discovery alone opens the channel on both sides");
+    .unwrap_or_else(|_| {
+        panic!(
+            "discovery alone did not open the channel on both sides within 60 s; dial failures: {:?}",
+            failures.lock().unwrap()
+        )
+    });
     refresh.abort();
     pump.abort();
 }

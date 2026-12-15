@@ -50,7 +50,7 @@ use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceCandidateInit,
     RTCPeerConnectionIceEvent, RTCPeerConnectionState, RTCSdpType, RTCSessionDescription,
 };
-use webrtc::runtime::{channel as rtc_channel, default_runtime, Sender as RtcSender};
+use webrtc::runtime::{channel as rtc_channel, Sender as RtcSender};
 
 use crate::webrtc_trickle::{add_remote_candidate, RemoteSignals, Trickle};
 
@@ -150,8 +150,7 @@ impl Airc {
         let opened = prepared_tracks.opened();
 
         let session_id = Uuid::new_v4();
-        let runtime = default_runtime()
-            .ok_or_else(|| AircError::Transport("webrtc default runtime unavailable".into()))?;
+        let runtime = airc_transport::webrtc_datachannel::airc_webrtc_runtime();
         let (candidate_tx, candidate_rx) = mpsc::unbounded_channel::<RTCIceCandidateInit>();
         let (connected_tx, mut connected_rx) = rtc_channel::<IceOutcome>(1);
         let ice = self.ice_config();
@@ -349,8 +348,7 @@ impl Airc {
             }
         }
 
-        let runtime = default_runtime()
-            .ok_or_else(|| AircError::Transport("webrtc default runtime unavailable".into()))?;
+        let runtime = airc_transport::webrtc_datachannel::airc_webrtc_runtime();
         let (candidate_tx, candidate_rx) = mpsc::unbounded_channel::<RTCIceCandidateInit>();
         let (connected_tx, mut connected_rx) = rtc_channel::<IceOutcome>(1);
         let (channel_tx, mut channel_rx) = mpsc::channel::<Arc<dyn DataChannel>>(1);

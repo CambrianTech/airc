@@ -10,7 +10,7 @@ use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState,
     RTCPeerConnectionState,
 };
-use webrtc::runtime::{channel, default_runtime, timeout as rtc_timeout, Sender};
+use webrtc::runtime::{channel, timeout as rtc_timeout, Sender};
 
 use crate::transport::Transport;
 use crate::webrtc_datachannel::WebRtcDataChannelAdapter;
@@ -100,7 +100,7 @@ async fn established_adapters() -> (
     Arc<dyn webrtc::peer_connection::PeerConnection>,
     Arc<dyn webrtc::peer_connection::PeerConnection>,
 ) {
-    let runtime = default_runtime().expect("default webrtc runtime");
+    let runtime = super::airc_webrtc_runtime();
 
     let (offerer_gather_tx, mut offerer_gather_rx) = channel::<()>(1);
     let (offerer_connected_tx, mut offerer_connected_rx) = channel::<()>(1);
@@ -273,7 +273,7 @@ impl PeerConnectionEventHandler for StateProbe {
 // peer is unreachable. The answerer vanishes right after answering; the offerer must still be told Failed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unreachable_peer_ends_in_a_failed_connection_state() {
-    let runtime = default_runtime().expect("default webrtc runtime");
+    let runtime = super::airc_webrtc_runtime();
     let (offerer_gather_tx, mut offerer_gather_rx) = channel::<()>(1);
     let (states_tx, mut states_rx) = mpsc::unbounded_channel();
     let offerer_pc = PeerConnectionBuilder::new()
