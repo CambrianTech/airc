@@ -70,8 +70,8 @@ pub struct DaemonState {
     /// endpoints instead of an endpoint-less beacon. Empty = this
     /// daemon is not dialable (no listener bound).
     pub route_endpoints: RwLock<Vec<IpcRouteEndpoint>>,
-    /// Count of remote peers the daemon's routing handle currently holds
-    /// a live LAN connection to — the set room broadcast actually fans
+    /// Remote peers (by route: LAN, datachannel) the daemon's routing handle
+    /// currently holds a live connection to — the set room broadcast actually fans
     /// out to. Reported via `Status` so a client can tell whether a room
     /// send can reach anyone (vs. the enrolled-peer "address book" count,
     /// which says nothing about live reach). The concrete connection
@@ -80,7 +80,7 @@ pub struct DaemonState {
     /// closure), so the host's route-refresh loop writes this shared
     /// counter each tick — exactly the wiring split used for
     /// `route_endpoints`. `0` until the first refresh completes.
-    pub connected_lan_peers: Arc<AtomicUsize>,
+    pub live_peers: Arc<tokio::sync::watch::Sender<airc_ipc::LivePeers>>,
     /// Live IPC connections the daemon holds right now: request sockets
     /// in flight plus attach streams. ONE counter, owned here — the
     /// temp-home idle watchdog reads it and `Status` reports it, so an
@@ -90,7 +90,7 @@ pub struct DaemonState {
     pub connections: AtomicUsize,
     /// #1306 slice 2: per-peer delivery-ledger snapshot, served via
     /// `Request::DeliveryStats`. Same wiring split as
-    /// `connected_lan_peers`: the concrete ledger lives on an
+    /// `live_peers`: the concrete ledger lives on an
     /// `airc-lib` handle this crate must not depend on, so the host's
     /// route-refresh loop writes rows, timestamp and connected count together
     /// each tick. No timestamp until the first completed refresh.
@@ -101,7 +101,7 @@ pub struct DaemonState {
     /// the advertised endpoint actually changed, notifies this so the
     /// registry loop republishes the corrected gist card immediately
     /// instead of waiting up to a full cadence. No change ⇒ no notify ⇒ no
-    /// extra gist write (no spam). Shared like `connected_lan_peers`: the
+    /// extra gist write (no spam). Shared like `live_peers`: the
     /// airc-lib-owning host loops hold the `Airc` handle, this crate does
     /// not depend on airc-lib.
     pub endpoint_resync: Arc<Notify>,
@@ -180,7 +180,7 @@ impl DaemonState {
             shutdown: Arc::new(Notify::new()),
             runtime,
             route_endpoints: RwLock::new(Vec::new()),
-            connected_lan_peers: Arc::new(AtomicUsize::new(0)),
+            live_peers: Arc::new(tokio::sync::watch::channel(airc_ipc::LivePeers::default()).0),
             connections: AtomicUsize::new(0),
             delivery_stats: Arc::new(RwLock::new(DeliveryStatsResponse::default())),
             endpoint_resync: Arc::new(Notify::new()),

@@ -15,21 +15,19 @@
 //!   filters for incoming `Offer` messages, and answers them with
 //!   the same handshake flow in reverse.
 //!
-//! Uses the **gather-complete** approach (not trickle ICE): each side
-//! waits for ICE candidate gathering to finish before sending its
-//! local description, so the offer/answer SDPs already include all
-//! candidates. This is exactly the pattern
-//! `webrtc_datachannel/tests.rs::established_adapters` uses. Trickle
-//! ICE, STUN/TURN configuration, reconnect-on-drop, and renegotiation
-//! are explicit non-goals here.
+//! Uses **trickle ICE** ([`crate::webrtc_trickle`]): each side sends its description as soon as
+//! it is set and forwards every local candidate as it is gathered, never waiting for gathering to
+//! complete (one unreachable STUN server keeps it from ever completing). STUN/TURN configuration,
+//! reconnect-on-drop, and renegotiation are explicit non-goals here.
 //!
 //! NAT traversal: PCs gather on the handle's [`crate::IceConfig`] —
 //! real-interface bind + STUN by default (`AIRC_STUN_SERVERS` /
 //! `AIRC_WEBRTC_BIND` override), so ICE hole-punches across NATs and
 //! most peer pairs connect DIRECTLY. Tests pin
-//! [`crate::IceConfig::loopback_only`] to stay hermetic. Trickle ICE,
-//! TURN, reconnect-on-drop, and renegotiation remain non-goals.
+//! [`crate::IceConfig::loopback_only`] to stay hermetic. TURN,
+//! reconnect-on-drop, and renegotiation remain non-goals.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,18 +40,22 @@ use airc_protocol::FrameKind;
 use airc_transport::webrtc_datachannel::WebRtcDataChannelAdapter;
 use futures::StreamExt;
 use rtc::peer_connection::configuration::media_engine::MediaEngine;
-use tokio::sync::mpsc;
+use rtc::peer_connection::configuration::setting_engine::SettingEngine;
+use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
 use webrtc::data_channel::DataChannel;
 use webrtc::media_stream::track_local::TrackLocal;
 use webrtc::media_stream::track_remote::TrackRemote;
 use webrtc::peer_connection::{
-    PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState,
-    RTCPeerConnectionState, RTCSdpType, RTCSessionDescription,
+    PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceCandidateInit,
+    RTCPeerConnectionIceEvent, RTCPeerConnectionState, RTCSdpType, RTCSessionDescription,
 };
-use webrtc::runtime::{channel as rtc_channel, default_runtime, Sender as RtcSender};
+use webrtc::runtime::{channel as rtc_channel, Sender as RtcSender};
+
+use crate::webrtc_trickle::{add_remote_candidate, RemoteSignals, Trickle};
 
 use crate::error::AircError;
+use crate::webrtc_gist_signal::{SignedSignal, ANSWERER_ICE_FAILED_TIMEOUT, GIST_ANSWER_DEADLINE};
 use crate::webrtc_media::{
     OpenedWebRtcConnection, OutgoingAudioTrack, OutgoingVideoTrack, PreparedOutgoingTracks,
     WebRtcConnectionBuilder,
@@ -63,8 +65,43 @@ use crate::webrtc_signaling::{
 };
 use crate::Airc;
 
-const HANDSHAKE_GATHER_TIMEOUT: Duration = Duration::from_secs(5);
-const HANDSHAKE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long an offerer waits for an answer carried by a live LAN session (the mesh): a frame round trip.
+pub(crate) const MESH_ANSWER_DEADLINE: Duration = Duration::from_secs(15);
+
+/// What ICE concluded, from the connection's own state events. A handshake ends on this, never on a
+/// timer of ours: ICE's own consent and failure timers (RFC 8445 sec. 16) decide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IceOutcome {
+    Connected,
+    Failed,
+}
+
+impl IceOutcome {
+    fn of(state: RTCPeerConnectionState) -> Option<Self> {
+        match state {
+            RTCPeerConnectionState::Connected => Some(Self::Connected),
+            RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed => Some(Self::Failed),
+            // Not a verdict yet: a disconnected pair may recover, and ICE reports Failed if not.
+            RTCPeerConnectionState::Unspecified
+            | RTCPeerConnectionState::New
+            | RTCPeerConnectionState::Connecting
+            | RTCPeerConnectionState::Disconnected => None,
+        }
+    }
+}
+
+/// Wait for ICE's verdict on this handshake.
+pub(crate) async fn ice_outcome(
+    outcome_rx: &mut webrtc::runtime::Receiver<IceOutcome>,
+    side: &str,
+) -> Result<(), AircError> {
+    match outcome_rx.recv().await {
+        Some(IceOutcome::Connected) => Ok(()),
+        Some(IceOutcome::Failed) | None => Err(AircError::Transport(format!(
+            "webrtc ICE failed ({side}): no candidate pair connected"
+        ))),
+    }
+}
 
 impl Airc {
     /// Initiate a WebRTC DataChannel to `peer_id`. Drives the full
@@ -93,6 +130,7 @@ impl Airc {
         video_tracks: Vec<OutgoingVideoTrack>,
     ) -> Result<OpenedWebRtcConnection, AircError> {
         let requested_media = !audio_tracks.is_empty() || !video_tracks.is_empty();
+        self.prune_closed_webrtc_channels().await;
         {
             let guard = self.inner.webrtc_channels.lock().await;
             if guard.contains_key(&peer_id) {
@@ -112,10 +150,9 @@ impl Airc {
         let opened = prepared_tracks.opened();
 
         let session_id = Uuid::new_v4();
-        let runtime = default_runtime()
-            .ok_or_else(|| AircError::Transport("webrtc default runtime unavailable".into()))?;
-        let (gather_tx, mut gather_rx) = rtc_channel::<()>(1);
-        let (connected_tx, mut connected_rx) = rtc_channel::<()>(1);
+        let runtime = airc_transport::webrtc_datachannel::airc_webrtc_runtime();
+        let (candidate_tx, candidate_rx) = mpsc::unbounded_channel::<RTCIceCandidateInit>();
+        let (connected_tx, mut connected_rx) = rtc_channel::<IceOutcome>(1);
         let ice = self.ice_config();
         let pc: Arc<dyn PeerConnection> = Arc::new(
             PeerConnectionBuilder::new()
@@ -124,7 +161,7 @@ impl Airc {
                 .with_handler(Arc::new(OffererHandler {
                     airc: self.clone(),
                     remote_peer: peer_id,
-                    gather_tx,
+                    candidate_tx,
                     connected_tx,
                 }))
                 .with_runtime(runtime)
@@ -154,16 +191,6 @@ impl Airc {
             AircError::Transport(format!("webrtc set_local_description(offer): {error}"))
         })?;
 
-        // Wait for ICE gathering to complete so the local description
-        // includes all candidates (no trickle ICE in this skeleton).
-        if webrtc::runtime::timeout(HANDSHAKE_GATHER_TIMEOUT, gather_rx.recv())
-            .await
-            .is_err()
-        {
-            return Err(AircError::Transport(
-                "webrtc ICE gather timeout (offerer)".to_string(),
-            ));
-        }
         let local_desc = pc
             .local_description()
             .await
@@ -171,7 +198,16 @@ impl Airc {
 
         // Subscribe BEFORE sending the offer so we don't miss the
         // answer if it lands fast.
-        let mut stream = self.subscribe().await?;
+        let stream = self.subscribe().await?;
+        let gist_rx = self.subscribe_gist_signals();
+        let answer_deadline = self.signaling_deadline(peer_id).await;
+        let mut trickle = Trickle::new(
+            self.clone(),
+            peer_id,
+            session_id,
+            candidate_rx,
+            RemoteSignals::carriers(peer_id, stream, gist_rx),
+        );
         self.send_signaling(
             peer_id,
             SignalingMessage::Offer {
@@ -181,26 +217,26 @@ impl Airc {
         )
         .await?;
 
-        // Wait for the answer matching this session_id.
-        let answer_sdp = await_signaling_answer(&mut stream, session_id, peer_id).await?;
+        // Wait for the answer matching this session_id, trickling our candidates meanwhile.
+        let (answer_sdp, early_candidates) = trickle.await_answer(answer_deadline).await?;
         let mut answer = RTCSessionDescription::default();
         answer.sdp_type = RTCSdpType::Answer;
         answer.sdp = answer_sdp;
         pc.set_remote_description(answer).await.map_err(|error| {
             AircError::Transport(format!("webrtc set_remote_description(answer): {error}"))
         })?;
-
-        if webrtc::runtime::timeout(HANDSHAKE_CONNECT_TIMEOUT, connected_rx.recv())
-            .await
-            .is_err()
-        {
-            return Err(AircError::Transport(
-                "webrtc connect timeout (offerer)".to_string(),
-            ));
+        for init in early_candidates {
+            add_remote_candidate(&pc, init).await;
         }
 
+        trickle
+            .until_outcome(&pc, &mut connected_rx, "offerer")
+            .await?;
+
         let adapter = WebRtcDataChannelAdapter::new(channel);
-        wait_for_adapter_open(&adapter).await?;
+        adapter.opened().await.map_err(|error| {
+            AircError::Transport(format!("webrtc datachannel (offerer): {error}"))
+        })?;
         self.register_webrtc_adapter(peer_id, adapter, pc).await?;
         self.ensure_webrtc_subscriber(peer_id).await?;
         Ok(opened)
@@ -213,35 +249,84 @@ impl Airc {
     /// dropped or its subscriber stream ends.
     pub async fn accept_webrtc_offers(&self) -> Result<(), AircError> {
         let mut stream = self.subscribe().await?;
+        let mut gist_rx = self.subscribe_gist_signals();
         let airc = self.clone();
         tokio::spawn(async move {
-            while let Some(item) = stream.next().await {
-                let Ok(event) = item else {
-                    continue;
+            // Both carriers feed one responder: the mesh event stream (peers
+            // with a route) and the registry-carried signals (peers without
+            // one). Each is dropped from the select when it ends.
+            let mut mesh_open = true;
+            let mut gist_open = true;
+            // Candidates of a session being answered go to its task, in the order heard here.
+            let mut sessions: HashMap<(PeerId, Uuid), mpsc::UnboundedSender<SignalingMessage>> =
+                HashMap::new();
+            while mesh_open || gist_open {
+                let (from, message) = tokio::select! {
+                    item = stream.next(), if mesh_open => {
+                        let Some(item) = item else {
+                            mesh_open = false;
+                            continue;
+                        };
+                        let Ok(event) = item else { continue };
+                        let Some(message) = parse_signaling_event(&event) else {
+                            continue;
+                        };
+                        // Skip our own broadcast echoes.
+                        if event.peer_id == airc.peer_id() {
+                            continue;
+                        }
+                        (event.peer_id, message)
+                    }
+                    signal = gist_rx.recv(), if gist_open => match signal {
+                        Ok(SignedSignal { from, message, .. }) => (from, message),
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => {
+                            gist_open = false;
+                            continue;
+                        }
+                    },
                 };
-                let Some(message) = parse_signaling_event(&event) else {
-                    continue;
+                let (initiator, session_id, sdp) = match message {
+                    SignalingMessage::Offer { session_id, sdp } => (from, session_id, sdp),
+                    candidate @ SignalingMessage::IceCandidate { .. } => {
+                        let key = (from, candidate.session_id());
+                        let delivered = sessions
+                            .get(&key)
+                            .is_some_and(|tx| tx.send(candidate).is_ok());
+                        if !delivered {
+                            sessions.remove(&key);
+                        }
+                        continue;
+                    }
+                    SignalingMessage::Answer { .. } => continue,
                 };
-                let SignalingMessage::Offer { session_id, sdp } = message else {
-                    continue;
-                };
-                // Skip our own broadcast echoes.
-                if event.peer_id == airc.peer_id() {
+                // One answer per initiator at a time, and never blocking the
+                // next offer: a registry-carried handshake runs for seconds.
+                if !airc.inner.gist_signals.begin_handshake(initiator) {
                     continue;
                 }
-                let initiator = event.peer_id;
-                if let Err(error) = airc.answer_offer(initiator, session_id, sdp).await {
-                    StderrJsonDiagnosticSink.emit(
-                        DiagnosticEvent::warn(
-                            DiagnosticComponent::WebRtc,
-                            DiagnosticCode::WebRtcOfferAnswerFailed,
-                            "WebRTC offer answer failed",
-                        )
-                        .with_field("initiator", initiator)
-                        .with_field("session_id", session_id)
-                        .with_field("error", error),
-                    );
-                }
+                sessions.retain(|_, tx| !tx.is_closed());
+                let (remote_tx, remote_rx) = mpsc::unbounded_channel();
+                sessions.insert((initiator, session_id), remote_tx);
+                let responder = airc.clone();
+                tokio::spawn(async move {
+                    let result = responder
+                        .answer_offer(initiator, session_id, sdp, remote_rx)
+                        .await;
+                    responder.inner.gist_signals.end_handshake(initiator);
+                    if let Err(error) = result {
+                        StderrJsonDiagnosticSink.emit(
+                            DiagnosticEvent::warn(
+                                DiagnosticComponent::WebRtc,
+                                DiagnosticCode::WebRtcOfferAnswerFailed,
+                                "WebRTC offer answer failed",
+                            )
+                            .with_field("initiator", initiator)
+                            .with_field("session_id", session_id)
+                            .with_field("error", error),
+                        );
+                    }
+                });
             }
         });
         Ok(())
@@ -252,7 +337,9 @@ impl Airc {
         initiator: PeerId,
         session_id: Uuid,
         offer_sdp: String,
+        remote_rx: mpsc::UnboundedReceiver<SignalingMessage>,
     ) -> Result<(), AircError> {
+        self.prune_closed_webrtc_channels().await;
         {
             let guard = self.inner.webrtc_channels.lock().await;
             if guard.contains_key(&initiator) {
@@ -261,20 +348,26 @@ impl Airc {
             }
         }
 
-        let runtime = default_runtime()
-            .ok_or_else(|| AircError::Transport("webrtc default runtime unavailable".into()))?;
-        let (gather_tx, mut gather_rx) = rtc_channel::<()>(1);
-        let (connected_tx, mut connected_rx) = rtc_channel::<()>(1);
+        let runtime = airc_transport::webrtc_datachannel::airc_webrtc_runtime();
+        let (candidate_tx, candidate_rx) = mpsc::unbounded_channel::<RTCIceCandidateInit>();
+        let (connected_tx, mut connected_rx) = rtc_channel::<IceOutcome>(1);
         let (channel_tx, mut channel_rx) = mpsc::channel::<Arc<dyn DataChannel>>(1);
         let ice = self.ice_config();
+        let mut setting_engine = SettingEngine::default();
+        if !self.lan_route_live(initiator).await {
+            // The offer came through the registry: stay in checking until the answer has reached the
+            // offerer and its checks arrive (webrtc_gist_signal::ANSWERER_ICE_FAILED_TIMEOUT).
+            setting_engine.set_ice_timeouts(None, Some(ANSWERER_ICE_FAILED_TIMEOUT), None);
+        }
         let pc: Arc<dyn PeerConnection> = Arc::new(
             PeerConnectionBuilder::new()
+                .with_setting_engine(setting_engine)
                 .with_configuration(ice.rtc_configuration())
                 .with_media_engine(default_media_engine()?)
                 .with_handler(Arc::new(AnswererHandler {
                     airc: self.clone(),
                     remote_peer: initiator,
-                    gather_tx,
+                    candidate_tx,
                     connected_tx,
                     channel_tx,
                 }))
@@ -300,14 +393,13 @@ impl Airc {
             AircError::Transport(format!("webrtc set_local_description(answer): {error}"))
         })?;
 
-        if webrtc::runtime::timeout(HANDSHAKE_GATHER_TIMEOUT, gather_rx.recv())
-            .await
-            .is_err()
-        {
-            return Err(AircError::Transport(
-                "webrtc ICE gather timeout (answerer)".to_string(),
-            ));
-        }
+        let mut trickle = Trickle::new(
+            self.clone(),
+            initiator,
+            session_id,
+            candidate_rx,
+            RemoteSignals::Forwarded(remote_rx),
+        );
         let local_desc = pc
             .local_description()
             .await
@@ -322,32 +414,68 @@ impl Airc {
         )
         .await?;
 
-        if webrtc::runtime::timeout(HANDSHAKE_CONNECT_TIMEOUT, connected_rx.recv())
-            .await
-            .is_err()
-        {
-            return Err(AircError::Transport(
-                "webrtc connect timeout (answerer)".to_string(),
-            ));
-        }
+        trickle
+            .until_outcome(&pc, &mut connected_rx, "answerer")
+            .await?;
 
-        let channel = tokio::time::timeout(Duration::from_secs(5), channel_rx.recv())
-            .await
-            .map_err(|_| AircError::Transport("webrtc data_channel callback timeout".into()))?
-            .ok_or_else(|| AircError::Transport("webrtc data_channel channel closed".into()))?;
+        // The offerer's channel is announced by its own event; a connection that fails first ends the wait.
+        let channel = tokio::select! {
+            channel = channel_rx.recv() => channel
+                .ok_or_else(|| AircError::Transport("webrtc data_channel channel closed".into()))?,
+            outcome = connected_rx.recv() => {
+                return Err(AircError::Transport(format!(
+                    "webrtc connection ended before the offerer's channel arrived: {outcome:?}"
+                )));
+            }
+        };
 
         let adapter = WebRtcDataChannelAdapter::new(channel);
-        wait_for_adapter_open(&adapter).await?;
+        adapter.opened().await.map_err(|error| {
+            AircError::Transport(format!("webrtc datachannel (answerer): {error}"))
+        })?;
         self.register_webrtc_adapter(initiator, adapter, pc).await?;
         self.ensure_webrtc_subscriber(initiator).await?;
         Ok(())
     }
 
-    async fn send_signaling(
+    /// Whether a live LAN session already reaches `peer` (a mesh route for
+    /// setup messages exists without the registry).
+    async fn lan_route_live(&self, peer: PeerId) -> bool {
+        let adapter = self.inner.lan_tcp.lock().await.clone();
+        match adapter {
+            Some(adapter) => adapter.is_connected(peer).await,
+            None => false,
+        }
+    }
+
+    /// How long the offerer waits for the answer: the mesh deadline when a LAN
+    /// session carries it, else the registry round trip.
+    async fn signaling_deadline(&self, peer: PeerId) -> Duration {
+        if self.lan_route_live(peer).await {
+            MESH_ANSWER_DEADLINE
+        } else {
+            GIST_ANSWER_DEADLINE
+        }
+    }
+
+    /// Send a setup message to `target` over every carrier that can reach it.
+    ///
+    /// The mesh send always runs (a local daemon route or LAN session carries
+    /// it with no registry cost, and the sender cannot tell from here whether
+    /// any mesh route exists). The registry carrier is added whenever no LAN
+    /// session is live to the target: that is the cross-network case where the
+    /// mesh send reaches nobody. A LAN-connected pair never publishes, so
+    /// same-LAN media calls cost no registry write. The send succeeds when the
+    /// registry accepted the post, or else when the mesh send did.
+    pub(crate) async fn send_signaling(
         &self,
         target: PeerId,
         message: SignalingMessage,
     ) -> Result<(), AircError> {
+        let via_registry = !self.lan_route_live(target).await;
+        if via_registry {
+            self.post_gist_signal(target, message.clone()).await?;
+        }
         let kind = message.kind_str().to_string();
         let session_id = message.session_id().to_string();
         let body = serde_json::to_value(&message)
@@ -355,14 +483,19 @@ impl Airc {
         let mut headers = Headers::new();
         headers.insert(HEADER_WEBRTC_SIGNALING_KIND.into(), kind);
         headers.insert(HEADER_WEBRTC_SIGNALING_SESSION_ID.into(), session_id);
-        self.send_frame_to(
-            FrameKind::Event,
-            airc_core::MentionTarget::Peer(target),
-            Body::Json(body),
-            headers,
-        )
-        .await?;
-        Ok(())
+        let mesh = self
+            .send_frame_to(
+                FrameKind::Event,
+                airc_core::MentionTarget::Peer(target),
+                Body::Json(body),
+                headers,
+            )
+            .await;
+        match mesh {
+            Ok(_) => Ok(()),
+            Err(_) if via_registry => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     pub(crate) async fn webrtc_adapter_for(
@@ -381,8 +514,36 @@ impl Airc {
     /// gate operations on the channel being live without holding the
     /// internal lock.
     pub async fn has_webrtc_channel(&self, peer_id: PeerId) -> bool {
+        self.prune_closed_webrtc_channels().await;
         let guard = self.inner.webrtc_channels.lock().await;
         guard.contains_key(&peer_id)
+    }
+
+    /// Remove every registered channel that has closed, with its peer
+    /// connection and ingest subscriber: a closed adapter is never kept and
+    /// sent to, and the peer is offered a fresh channel at the next dial pass.
+    pub(crate) async fn prune_closed_webrtc_channels(&self) {
+        let closed: Vec<PeerId> = {
+            let mut channels = self.inner.webrtc_channels.lock().await;
+            let closed: Vec<PeerId> = channels
+                .iter()
+                .filter(|(_, adapter)| !adapter.is_open())
+                .map(|(peer, _)| *peer)
+                .collect();
+            let mut connections = self.inner.webrtc_peer_connections.lock().await;
+            for peer in &closed {
+                channels.remove(peer);
+                connections.remove(peer);
+            }
+            closed
+        };
+        if closed.is_empty() {
+            return;
+        }
+        let mut subscribers = self.inner.webrtc_subscribers.lock().await;
+        for peer in &closed {
+            subscribers.remove(peer);
+        }
     }
 
     async fn register_webrtc_adapter(
@@ -395,39 +556,14 @@ impl Airc {
         guard.insert(peer_id, adapter);
         let mut pc_guard = self.inner.webrtc_peer_connections.lock().await;
         pc_guard.insert(peer_id, pc);
+        // The setup messages for this peer are spent: publish now so the
+        // beacon drops them and the registry loop leaves its fast cadence.
+        self.inner.gist_signals.wake_publish();
         Ok(())
     }
 }
 
-async fn await_signaling_answer(
-    stream: &mut crate::stream::EventStream,
-    session_id: Uuid,
-    expected_peer: PeerId,
-) -> Result<String, AircError> {
-    let deadline = std::time::Instant::now() + HANDSHAKE_CONNECT_TIMEOUT;
-    while std::time::Instant::now() < deadline {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        let next = tokio::time::timeout(remaining, stream.next()).await;
-        let Ok(Some(Ok(event))) = next else {
-            continue;
-        };
-        if event.peer_id != expected_peer {
-            continue;
-        }
-        let Some(message) = parse_signaling_event(&event) else {
-            continue;
-        };
-        if message.session_id() != session_id {
-            continue;
-        }
-        if let SignalingMessage::Answer { sdp, .. } = message {
-            return Ok(sdp);
-        }
-    }
-    Err(AircError::Transport("webrtc answer timeout".to_string()))
-}
-
-fn parse_signaling_event(event: &TranscriptEvent) -> Option<SignalingMessage> {
+pub(crate) fn parse_signaling_event(event: &TranscriptEvent) -> Option<SignalingMessage> {
     let _ = event.headers.get(HEADER_WEBRTC_SIGNALING_KIND)?;
     let body = event.body.as_ref()?;
     let value = match body {
@@ -435,19 +571,6 @@ fn parse_signaling_event(event: &TranscriptEvent) -> Option<SignalingMessage> {
         _ => return None,
     };
     serde_json::from_value(value).ok()
-}
-
-async fn wait_for_adapter_open(adapter: &WebRtcDataChannelAdapter) -> Result<(), AircError> {
-    let deadline = std::time::Instant::now() + HANDSHAKE_CONNECT_TIMEOUT;
-    while std::time::Instant::now() < deadline {
-        if adapter.is_open() {
-            return Ok(());
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    Err(AircError::Transport(
-        "webrtc adapter did not open within deadline".to_string(),
-    ))
 }
 
 fn default_media_engine() -> Result<MediaEngine, AircError> {
@@ -458,24 +581,36 @@ fn default_media_engine() -> Result<MediaEngine, AircError> {
     Ok(media_engine)
 }
 
+/// Hand a gathered candidate to its handshake. The receiver is gone only once the handshake has
+/// ended, when a late candidate has nowhere to go.
+fn forward_local_candidate(
+    tx: &mpsc::UnboundedSender<RTCIceCandidateInit>,
+    event: RTCPeerConnectionIceEvent,
+) {
+    match event.candidate.to_json() {
+        Ok(init) => {
+            let _ = tx.send(init);
+        }
+        Err(error) => tracing::warn!(%error, "webrtc local ICE candidate not encodable"),
+    }
+}
+
 struct OffererHandler {
     airc: Airc,
     remote_peer: PeerId,
-    gather_tx: RtcSender<()>,
-    connected_tx: RtcSender<()>,
+    candidate_tx: mpsc::UnboundedSender<RTCIceCandidateInit>,
+    connected_tx: RtcSender<IceOutcome>,
 }
 
 #[async_trait::async_trait]
 impl PeerConnectionEventHandler for OffererHandler {
-    async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
-        if state == RTCIceGatheringState::Complete {
-            let _ = self.gather_tx.try_send(());
-        }
+    async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
+        forward_local_candidate(&self.candidate_tx, event);
     }
 
     async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
-        if state == RTCPeerConnectionState::Connected {
-            let _ = self.connected_tx.try_send(());
+        if let Some(outcome) = IceOutcome::of(state) {
+            let _ = self.connected_tx.try_send(outcome);
         }
     }
 
@@ -489,22 +624,20 @@ impl PeerConnectionEventHandler for OffererHandler {
 struct AnswererHandler {
     airc: Airc,
     remote_peer: PeerId,
-    gather_tx: RtcSender<()>,
-    connected_tx: RtcSender<()>,
+    candidate_tx: mpsc::UnboundedSender<RTCIceCandidateInit>,
+    connected_tx: RtcSender<IceOutcome>,
     channel_tx: mpsc::Sender<Arc<dyn DataChannel>>,
 }
 
 #[async_trait::async_trait]
 impl PeerConnectionEventHandler for AnswererHandler {
-    async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
-        if state == RTCIceGatheringState::Complete {
-            let _ = self.gather_tx.try_send(());
-        }
+    async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
+        forward_local_candidate(&self.candidate_tx, event);
     }
 
     async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
-        if state == RTCPeerConnectionState::Connected {
-            let _ = self.connected_tx.try_send(());
+        if let Some(outcome) = IceOutcome::of(state) {
+            let _ = self.connected_tx.try_send(outcome);
         }
     }
 

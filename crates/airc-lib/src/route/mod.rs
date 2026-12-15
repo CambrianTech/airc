@@ -13,6 +13,7 @@ pub mod invite;
 pub mod policy;
 pub(crate) mod proven_reach;
 pub mod resolver;
+pub(crate) mod webrtc_dial;
 
 pub(crate) mod execution;
 

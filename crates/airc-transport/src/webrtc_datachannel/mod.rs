@@ -7,9 +7,11 @@
 
 mod adapter;
 mod error;
+mod runtime;
 
 pub use adapter::WebRtcDataChannelAdapter;
 pub use error::WebRtcDataChannelError;
+pub use runtime::airc_webrtc_runtime;
 
 #[cfg(test)]
 mod tests;

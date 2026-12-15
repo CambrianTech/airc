@@ -1,0 +1,66 @@
+# Two homes in two cities: each peer sits on its own LAN behind its own NAT router; the routers and a
+# STUN server share a WAN. No route exists between the LANs, so a peer reaches the other only through
+# both NATs. Rendezvous (the gist's role) is a shared directory; delivery must be the punched channel.
+name: airc-nat-lab
+networks:
+  wan:   { internal: true, ipam: { config: [ { subnet: 10.99.0.0/24 } ] } }
+  lan_a: { ipam: { config: [ { subnet: 10.1.0.0/24 } ] } }
+  lan_b: { ipam: { config: [ { subnet: 10.2.0.0/24 } ] } }
+volumes:
+  # The rendezvous: both homes see this folder, as both see the account's gists. It carries only the
+  # connection setup (beacons, signed offers/answers); delivery must cross the punched path.
+  rendezvous: {}
+  airc_build: { external: true, name: airc-lab-target }
+services:
+  stun:
+    image: coturn/coturn:4.6
+    command: ["-n", "--stun-only", "--listening-ip=10.99.0.10", "--listening-port=3478", "--no-tls", "--no-dtls", "--log-file=stdout"]
+    networks: { wan: { ipv4_address: 10.99.0.10 } }
+  router_a:
+    build: { context: ., dockerfile: router.Dockerfile }
+    cap_add: [NET_ADMIN]
+    sysctls: { net.ipv4.ip_forward: 1 }
+    environment: { NAT_MODE: "${NAT_MODE_A:-cone}", STUN_IP: 10.99.0.10 }
+    networks: { wan: { ipv4_address: 10.99.0.2 }, lan_a: { ipv4_address: 10.1.0.2 } }
+  router_b:
+    build: { context: ., dockerfile: router.Dockerfile }
+    cap_add: [NET_ADMIN]
+    sysctls: { net.ipv4.ip_forward: 1 }
+    environment: { NAT_MODE: "${NAT_MODE_B:-cone}", STUN_IP: 10.99.0.10 }
+    networks: { wan: { ipv4_address: 10.99.0.3 }, lan_b: { ipv4_address: 10.2.0.2 } }
+  probe_a:
+    build: { context: ., dockerfile: probe.Dockerfile }
+    cap_add: [NET_ADMIN]
+    entrypoint: ["sh", "-c", "ip route replace default via 10.1.0.2 && turnutils_stunclient -p 3478 10.99.0.10"]
+    networks: { lan_a: { ipv4_address: 10.1.0.20 } }
+    depends_on: [router_a, stun]
+    profiles: [probe]
+  probe_b:
+    build: { context: ., dockerfile: probe.Dockerfile }
+    cap_add: [NET_ADMIN]
+    entrypoint: ["sh", "-c", "ip route replace default via 10.2.0.2 && turnutils_stunclient -p 3478 10.99.0.10"]
+    networks: { lan_b: { ipv4_address: 10.2.0.20 } }
+    depends_on: [router_b, stun]
+    profiles: [probe]
+  node_a:
+    build: { context: ., dockerfile: node.Dockerfile }
+    cap_add: [NET_ADMIN]
+    environment:
+      ROUTER: 10.1.0.2
+      AIRC_RENDEZVOUS_DIR: /rendezvous
+      AIRC_STUN_SERVERS: stun:10.99.0.10:3478
+    volumes: [ "rendezvous:/rendezvous", "airc_build:/opt/airc:ro" ]
+    networks: { lan_a: { ipv4_address: 10.1.0.10 } }
+    depends_on: [router_a, stun]
+    profiles: [peers]
+  node_b:
+    build: { context: ., dockerfile: node.Dockerfile }
+    cap_add: [NET_ADMIN]
+    environment:
+      ROUTER: 10.2.0.2
+      AIRC_RENDEZVOUS_DIR: /rendezvous
+      AIRC_STUN_SERVERS: stun:10.99.0.10:3478
+    volumes: [ "rendezvous:/rendezvous", "airc_build:/opt/airc:ro" ]
+    networks: { lan_b: { ipv4_address: 10.2.0.10 } }
+    depends_on: [router_b, stun]
+    profiles: [peers]

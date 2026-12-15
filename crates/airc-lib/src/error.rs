@@ -55,6 +55,9 @@ pub enum AircError {
     #[error("account registry: {0}")]
     AccountRegistry(#[from] crate::account_registry::AccountRegistryError),
 
+    #[error("webrtc registry signal: {0}")]
+    GistSignal(#[from] crate::webrtc_gist_signal::SignalError),
+
     #[error("system clock before UNIX_EPOCH: {0}")]
     Clock(#[from] std::time::SystemTimeError),
 
@@ -292,6 +295,7 @@ impl AircError {
             | AircError::MeshIdentity(_)
             | AircError::Coordinator(_)
             | AircError::AccountRegistry(_)
+            | AircError::GistSignal(_)
             | AircError::Clock(_)
             | AircError::Serde(_)
             | AircError::PeerSpec(_)

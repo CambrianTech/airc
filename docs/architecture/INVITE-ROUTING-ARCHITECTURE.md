@@ -104,7 +104,7 @@ requiring SSHD:
 | Same machine, multiple agents | local-fs or local IPC | Works for many Codex/Claude/persona processes on one host without GitHub. |
 | Same LAN | TLS-pinned LAN-TCP | Direct, signed, OS-neutral Rust. No Windows SSHD setup. |
 | Same Tailscale tailnet | TLS-pinned TCP over Tailscale address | Same route contract as LAN; Tailscale is reachability, not identity. |
-| Different tailnets / NAT boundary | `airc-relay` store-and-forward, then WebRTC/Reticulum where possible | Relay is the dependable baseline; direct routes can be promoted after discovery. |
+| Different networks / NAT boundary (another city) | WebRTC datachannel, hole-punched with STUN | Signaling rides `PeerRendezvous`: each node's account-registry gist carries its signed offers/answers for the peers it cannot reach directly; the datachannel then carries every frame. Gist never carries delivery. A relay serves only a pair that cannot punch (symmetric NAT on both ends), and only a relay reachable from both networks; a node never elects itself relay on a private (RFC1918) address. No Tailscale dependency. |
 | Browser / live-mode control | UDP or WebRTC datachannel with relay/TURN when needed | AIRC carries signaling and control events, not media frames. |
 | Offline or intermittent mesh | Reticulum or relay-backed queue | Route state is explicit: queued until an admissible route exists. |
 
@@ -338,3 +338,26 @@ depends on it; parallel work is only clean where write scopes are disjoint.
 - No hidden fallback from one route class to another.
 - No media bytes in AIRC envelopes; AIRC carries signaling and metadata.
 - No shell or Python runtime path for routing decisions.
+
+## Cross-network connections: gist rendezvous, hole-punched wire (2026-12-15)
+
+The M5 (192.168.22.x) and the 5090 (192.168.1.x) sit in different cities. With only LAN-TCP dialing, the M5
+delivered nothing off-machine for 24 h: stored LAN endpoints were refused, the daemon elected itself relay on
+its own private address ~2,200 times, every relay send failed `NotConnected`, and the receipt read "reached 0
+of 340". The ladder for a peer, in order:
+
+1. **LAN-TCP** to an endpoint on a network this node is on (same subnet), TLS pinned to identity.
+2. **WebRTC datachannel**, when no LAN endpoint answers:
+   - the initiator (the lower peer id of the pair, so exactly one side offers) gathers ICE with STUN
+     (`nat_ice.rs`) and publishes a `SignedOffer { from, to, sdp, issued_at_ms }` in its registry beacon;
+   - the responder imports it on its next registry refresh, verifies the signature against the enrolled key,
+     answers, and publishes a `SignedAnswer` in its own beacon;
+   - the initiator imports the answer and the pair connects; the DTLS fingerprint in each SDP is covered by
+     the peer's signature, so the gist cannot substitute a channel;
+   - offers and answers are setup facts: the beacon drops them once the channel is open, and a closed
+     channel re-offers.
+3. **Relay**, only for a pair whose punch fails, and only to a relay endpoint reachable from both networks.
+
+The forwarder sends durable room events over every open route to a peer (LAN, datachannel, relay), and a
+closed adapter is removed when it closes, never kept and sent to. The send receipt names the route each peer
+was reached by, or "no route to <peer>", never a count of enrolled ids.
