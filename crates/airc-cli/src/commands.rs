@@ -1725,9 +1725,17 @@ pub async fn run_daemon(
     // reaches. Their setup messages arrive through the account registry
     // (verified at import) as well as the mesh, and the answer goes back the same
     // way; the DataChannel they open then carries the peer's durable events.
-    if let Err(error) = daemon_airc.accept_webrtc_offers().await {
-        eprintln!("airc daemon: WebRTC responder not started ({error}) — cross-network peers cannot offer a channel to this node");
-    }
+    // Started beside serving, never ahead of it: the IPC socket binds only after
+    // this function's setup, so an inline await here delayed the socket past an
+    // auto-starting client's wait (CI #1734: "daemon not reachable" under load).
+    let webrtc_responder_task = {
+        let airc = daemon_airc.clone();
+        tokio::spawn(async move {
+            if let Err(error) = airc.accept_webrtc_offers().await {
+                eprintln!("airc daemon: WebRTC responder not started ({error}) — cross-network peers cannot offer a channel to this node");
+            }
+        })
+    };
 
     // #240 event-driven heal (peer-DROPPED mirror of the registry-import
     // nudge): when a live LAN session terminates, nudge the route-refresh loop
@@ -2082,6 +2090,7 @@ pub async fn run_daemon(
     // path, where Stop never fired (same abort discipline as
     // `HeartbeatTask::stop`).
     route_refresh_task.abort();
+    webrtc_responder_task.abort();
     // #1268: the auto-update loop also exits on the shared shutdown notifier;
     // abort is the same listener-error backstop. (The detached updater it may
     // have spawned is independent and intentionally outlives this process.)
