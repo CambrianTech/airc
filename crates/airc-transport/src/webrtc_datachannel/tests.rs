@@ -321,13 +321,17 @@ async fn an_unreachable_peer_ends_in_a_failed_connection_state() {
         .expect("answer local description");
     let _ = rtc_timeout(Duration::from_secs(5), answerer_gather_rx.recv()).await;
     let answer_sdp = answerer_pc.local_description().await.expect("answer sdp");
-    answerer_pc.close().await.expect("answerer vanishes");
+    bounded("answerer close", answerer_pc.close())
+        .await
+        .expect("answerer vanishes");
 
     let started = std::time::Instant::now();
-    offerer_pc
-        .set_remote_description(answer_sdp)
-        .await
-        .expect("offerer remote answer");
+    bounded(
+        "offerer set_remote_description",
+        offerer_pc.set_remote_description(answer_sdp),
+    )
+    .await
+    .expect("offerer remote answer");
     let verdict = tokio::time::timeout(Duration::from_secs(120), async {
         while let Some(state) = states_rx.recv().await {
             eprintln!("offerer state {state} at {:?}", started.elapsed());
@@ -343,5 +347,21 @@ async fn an_unreachable_peer_ends_in_a_failed_connection_state() {
     .await
     .expect("no ICE verdict within 120 s");
     assert_eq!(verdict, Some(RTCPeerConnectionState::Failed));
-    offerer_pc.close().await.expect("close offerer");
+    bounded("offerer close", offerer_pc.close())
+        .await
+        .expect("close offerer");
+}
+
+/// A test step that must finish: on Windows CI this test once ran 25 min with no output, so each
+/// unbounded await names itself when it hangs instead of the job being cancelled silently.
+async fn bounded<T>(step: &str, future: impl std::future::Future<Output = T>) -> T {
+    eprintln!("step {step}: start");
+    let started = std::time::Instant::now();
+    match tokio::time::timeout(Duration::from_secs(60), future).await {
+        Ok(value) => {
+            eprintln!("step {step}: done in {:?}", started.elapsed());
+            value
+        }
+        Err(_) => panic!("step {step} did not finish within 60 s"),
+    }
 }

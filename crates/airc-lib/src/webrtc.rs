@@ -81,7 +81,11 @@ impl IceOutcome {
         match state {
             RTCPeerConnectionState::Connected => Some(Self::Connected),
             RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed => Some(Self::Failed),
-            _ => None,
+            // Not a verdict yet: a disconnected pair may recover, and ICE reports Failed if not.
+            RTCPeerConnectionState::Unspecified
+            | RTCPeerConnectionState::New
+            | RTCPeerConnectionState::Connecting
+            | RTCPeerConnectionState::Disconnected => None,
         }
     }
 }

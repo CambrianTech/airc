@@ -170,7 +170,9 @@ impl Trickle {
                     ..Default::default()
                 })
             }
-            _ => None,
+            SignalingMessage::IceCandidate { .. }
+            | SignalingMessage::Offer { .. }
+            | SignalingMessage::Answer { .. } => None,
         }
     }
 
@@ -194,7 +196,9 @@ impl Trickle {
                 SignalingMessage::Answer { session_id, sdp } if session_id == self.session_id => {
                     return Ok((sdp, early));
                 }
-                other => early.extend(self.candidate_of(&other)),
+                other @ (SignalingMessage::Answer { .. }
+                | SignalingMessage::Offer { .. }
+                | SignalingMessage::IceCandidate { .. }) => early.extend(self.candidate_of(&other)),
             }
         }
     }
