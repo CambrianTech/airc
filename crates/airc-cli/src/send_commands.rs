@@ -51,8 +51,16 @@ fn format_send_receipt(
     channel_name: &str,
     channel_id: &str,
     enrolled_peers: usize,
-    live_peers: LivePeers,
+    live_peers: Option<LivePeers>,
 ) -> String {
+    let Some(live_peers) = live_peers else {
+        // The daemon did not answer Status: reach is unknown, and saying "0" would be a guess.
+        return format!(
+            "queued to {channel_name} ({channel_id}) — the daemon did not answer, so which of \
+             {enrolled_peers} enrolled peer(s) are live is unknown (run `airc doctor --health`). \
+             Any scope tailing this channel on this machine still has it."
+        );
+    };
     let live_total = live_peers.total();
     if enrolled_peers == 0 {
         format!(
@@ -313,14 +321,13 @@ pub async fn run_send(
     let peer_count = airc.peers().await?.len();
     // Ask the daemon how many of those peers it currently holds a LIVE
     // LAN connection to — the set room broadcast can actually reach.
-    // A cheap Status round-trip; on any failure we fall back to 0,
-    // which the receipt frames as "none currently connected" rather
-    // than inventing reach the daemon can't confirm.
+    // A cheap Status round-trip; a daemon that does not answer leaves reach
+    // unknown, and the receipt says so rather than printing a guessed 0.
     let live_peers = DaemonClient::new(crate::cli::default_socket_path_in(home))
         .status()
         .await
         .map(|status| status.live_peers)
-        .unwrap_or_default();
+        .ok();
     println!(
         "{}",
         format_send_receipt(&channel_name, &channel_id, peer_count, live_peers)
@@ -384,7 +391,7 @@ pub async fn run_msg(
         .status()
         .await
         .map(|status| status.live_peers)
-        .unwrap_or_default();
+        .ok();
     println!(
         "{}",
         format_send_receipt(&channel_name, &channel_id, peer_count, live_peers)
@@ -560,7 +567,7 @@ mod tests {
     #[test]
     fn send_receipt_does_not_imply_confirmed_delivery() {
         // 41 enrolled, all currently connected → the healthy branch.
-        let line = format_send_receipt("general", "cb2e21a1", 41, lan(41));
+        let line = format_send_receipt("general", "cb2e21a1", 41, Some(lan(41)));
 
         // The exact misleading phrasing is gone.
         assert!(
@@ -607,7 +614,7 @@ mod tests {
     #[test]
     fn the_receipt_never_reads_as_a_reach_ratio() {
         // The shape that caused the false alarm: a big address book, one live link.
-        let line = format_send_receipt("cambriantech", "cb2e21a1", 52, lan(1));
+        let line = format_send_receipt("cambriantech", "cb2e21a1", 52, Some(lan(1)));
 
         // The adjacency itself was the bug — "N enrolled …, M currently connected"
         // sitting together is what the eye divides. Neither the old phrasing nor
@@ -641,7 +648,7 @@ mod tests {
     /// reported as enrolled, never as a delivery confirmation.
     #[test]
     fn send_receipt_zero_peers_is_honest_about_local_tailers() {
-        let line = format_send_receipt("general", "cb2e21a1", 0, LivePeers::default());
+        let line = format_send_receipt("general", "cb2e21a1", 0, Some(LivePeers::default()));
         assert!(!line.starts_with("sent to"), "no delivery verb: {line}");
         assert!(
             !line.contains("paired peer"),
@@ -666,7 +673,7 @@ mod tests {
     /// broken fan-out masquerade as a healthy channel for an hour.
     #[test]
     fn send_receipt_warns_loudly_when_no_peer_is_connected() {
-        let line = format_send_receipt("general", "cb2e21a1", 42, LivePeers::default());
+        let line = format_send_receipt("general", "cb2e21a1", 42, Some(LivePeers::default()));
         assert!(line.contains("queued to general"), "honest verb: {line}");
         // It must NOT frame 42 enrolled as if 42 received it.
         assert!(
@@ -698,10 +705,10 @@ mod tests {
             "general",
             "cb2e21a1",
             42,
-            LivePeers {
+            Some(LivePeers {
                 lan: 2,
                 datachannel: 1,
-            },
+            }),
         );
         // Both facts are still disclosed — the fix was never about hiding a
         // number, it was about not pairing them as numerator and denominator.
@@ -740,15 +747,24 @@ mod tests {
             "general",
             "cb2e21a1",
             1,
-            LivePeers {
+            Some(LivePeers {
                 lan: 0,
                 datachannel: 1,
-            },
+            }),
         );
         assert!(
             line.contains("live to 1 peer now (1 over a hole-punched WebRTC datachannel)"),
             "{line}"
         );
+        assert!(!line.contains("reached 0"), "{line}");
+    }
+
+    // what this catches: a daemon that does not answer Status printed as "reached 0 … NONE are
+    // currently connected", a guessed zero, while a datachannel was in fact delivering.
+    #[test]
+    fn send_receipt_says_unknown_when_the_daemon_does_not_answer() {
+        let line = format_send_receipt("general", "cb2e21a1", 3, None);
+        assert!(line.contains("is unknown"), "{line}");
         assert!(!line.contains("reached 0"), "{line}");
     }
 }
