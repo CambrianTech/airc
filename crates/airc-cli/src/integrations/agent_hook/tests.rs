@@ -47,6 +47,26 @@ fn lease_renewals_do_not_bury_peer_messages_and_remain_in_raw_output() {
     .contains("claim_heartbeat failed"));
 }
 
+// what this catches: a mesh-carried WebRTC answer, forwarded by LAN peers, put an ICE password in
+// other agents' hooks about once a minute (Cormac, IntelMac, 2026-12-15). Setup traffic is never
+// correspondence: out of the digest and the feed, still in raw output.
+#[test]
+fn webrtc_setup_never_reaches_a_digest_or_the_feed() {
+    let mut answer = event(Body::Json(
+        json!({"kind":"answer","session_id":"2b9f399f-5fe7-4d18-ac57-e75a1bd0abde","sdp":"a=ice-pwd:secret"}),
+    ));
+    answer.headers.insert(
+        airc_lib::webrtc_signaling::HEADER_WEBRTC_SIGNALING_KIND.into(),
+        "answer".into(),
+    );
+    let events = vec![answer.clone(), event(Body::text("review the current head"))];
+    let digest = render_digest(&events, 2, "codex-hook");
+    assert!(digest.contains("review the current head"));
+    assert!(!digest.contains("ice-pwd"));
+    assert!(crate::event_render::render_feed_line(&answer).is_none());
+    assert!(render_raw(&events).contains("ice-pwd"));
+}
+
 // what this catches: the adapters differ only in their verb; a session's cursor
 // is named by its runtime client, and Codex keeps its existing checkpoint names.
 #[test]

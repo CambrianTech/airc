@@ -105,8 +105,8 @@ impl DeliverySelection {
     }
 
     /// The rest of the selection as a header predicate, for the store to count
-    /// history without reading events: liveness beats and work-queue churn are
-    /// routed out by their headers. (Own sends go through [`Self::own_sends`].)
+    /// history without reading events: liveness beats, work-queue churn and
+    /// WebRTC setup are routed out by their headers. (Own sends go through [`Self::own_sends`].)
     fn count_filter(&self) -> airc_core::HeaderFilter {
         use airc_core::HeaderFilter;
         let absent = |key: &str| {
@@ -117,6 +117,7 @@ impl DeliverySelection {
         HeaderFilter::All(vec![
             absent(airc_lib::agent_heartbeat::HEADER_HEARTBEAT_KIND),
             absent(airc_lib::HEADER_FORGE_WORK_EVENT_KIND),
+            absent(airc_lib::webrtc_signaling::HEADER_WEBRTC_SIGNALING_KIND),
         ])
     }
 }

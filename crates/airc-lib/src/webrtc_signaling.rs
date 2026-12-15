@@ -29,6 +29,14 @@ pub const HEADER_WEBRTC_SIGNALING_KIND: &str = "airc.webrtc.signaling.kind";
 /// Header key carrying the signaling session id (UUID).
 pub const HEADER_WEBRTC_SIGNALING_SESSION_ID: &str = "airc.webrtc.signaling.session_id";
 
+/// Whether an event carries WebRTC setup: a transport's own traffic, never correspondence. Every
+/// agent-facing feed leaves it out by this one predicate (or [`HEADER_WEBRTC_SIGNALING_KIND`] in a
+/// store header filter). A mesh-carried answer forwarded by LAN peers reached other agents' hooks,
+/// ICE password included, about once a minute (Cormac, IntelMac, 2026-12-15 21:00Z).
+pub fn carries_webrtc_signaling(headers: &airc_core::Headers) -> bool {
+    headers.contains_key(HEADER_WEBRTC_SIGNALING_KIND)
+}
+
 /// One signaling message exchanged between two endpoints to negotiate
 /// an RTCPeerConnection + DataChannel.
 ///

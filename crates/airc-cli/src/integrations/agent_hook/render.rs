@@ -20,7 +20,9 @@ pub(super) const DIGEST_BODY_BYTES: usize = 4096;
 
 /// Peer correspondence, as opposed to work-queue churn and liveness beats.
 pub(super) fn is_correspondence(event: &TranscriptEvent) -> bool {
-    !is_work_queue_event(event) && !is_routine_liveness_event(event)
+    !is_work_queue_event(event)
+        && !is_routine_liveness_event(event)
+        && !airc_lib::webrtc_signaling::carries_webrtc_signaling(&event.headers)
 }
 
 /// An event's original time, to the minute in UTC. A line that shows an event
