@@ -1,0 +1,566 @@
+//! Signed WebRTC connection-setup messages carried by the account registry.
+//!
+//! Two nodes behind home NATs in different cities share no mesh route, so the
+//! offer/answer that would open a hole-punched DataChannel has nothing to ride
+//! on (the chicken-and-egg that kept [`crate::webrtc`] LAN-only). The account
+//! registry (a gist, or the shared-folder door) is both nodes' rendezvous
+//! already, so a node posts the setup message in its own beacon and the peer
+//! reads it on its next refresh. The registry carries ONLY setup messages;
+//! delivery rides the DataChannel they open.
+//!
+//! The registry is an untrusted meeting point, so every message is signed by
+//! its sender over `(from, to, message, issued_at_ms)` and verified against the
+//! sender's enrolled key. The DTLS fingerprint lives inside the SDP, so the
+//! signature binds the channel itself: the registry cannot substitute one.
+//!
+//! The signature reuses the identity-assertion primitive
+//! ([`airc_protocol::PeerKeypair::sign_assertion`]), whose domain-separated
+//! signing space is disjoint from frame signatures, so a signal can never be
+//! replayed as a frame or the reverse.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use airc_core::PeerId;
+use airc_protocol::{IdentityAssertion, PeerKeyRegistry, PeerKeypair};
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{broadcast, Notify};
+use uuid::Uuid;
+
+use crate::account_registry::{AccountPeerBeacon, AccountRegistryDocument};
+use crate::error::AircError;
+use crate::registry_refresh::DEFAULT_CADENCE;
+use crate::webrtc_signaling::SignalingMessage;
+use crate::Airc;
+
+/// Domain/context tag of a gist-carried signal. Bump the version to rotate the scheme.
+const SIGNAL_CONTEXT: &str = "airc/webrtc-gist-signal/v1";
+
+/// Registry cadence while a handshake is pending (a signal posted and its
+/// channel not yet open). The normal cadence is 120 s (`DEFAULT_CADENCE`). A
+/// pending tick costs about three gh calls (gist list, the changed peer's
+/// fetch, one publish) against the Registry class's 24 per minute
+/// (`gh::governor::request_limit_for`); 15 s is 12 calls per minute, which
+/// leaves headroom for the other registry users on the machine, and the
+/// governor still refuses a tick that would overdraw.
+pub const HANDSHAKE_RENDEZVOUS_CADENCE: Duration = Duration::from_secs(15);
+
+/// How long the offerer waits for an answer that travels through the registry.
+///
+/// The responder is not pending until it reads the offer, so it picks it up on
+/// its NORMAL cadence (worst case `DEFAULT_CADENCE`); its answer publishes at
+/// once, and the offerer, pending, reads it within one pending tick. One more
+/// pending tick covers the answer's publish-to-visible lag. The 15 s mesh
+/// deadline cannot cover a registry round trip.
+pub const GIST_ANSWER_DEADLINE: Duration = Duration::from_millis(
+    DEFAULT_CADENCE.as_millis() as u64 + 2 * HANDSHAKE_RENDEZVOUS_CADENCE.as_millis() as u64,
+);
+
+/// A posted signal outlives its handshake by the connect leg, then is dropped
+/// from the beacon (so a failed handshake cannot hold the fast cadence open
+/// forever) and refused on import. The same bound limits clock skew: a signal
+/// dated further from now than its own lifetime could not be used anyway.
+pub const GIST_SIGNAL_TTL: Duration = Duration::from_millis(
+    GIST_ANSWER_DEADLINE.as_millis() as u64
+        + crate::webrtc::HANDSHAKE_CONNECT_TIMEOUT.as_millis() as u64,
+);
+
+/// Signals already handed to the responder or offerer, remembered so the same
+/// beacon read on every refresh does not start a second handshake. Sessions
+/// are fresh uuids, so the ring only has to span the signal lifetime across all
+/// peers of one account; 256 is far above any account's peer count times its
+/// signals per TTL.
+const SEEN_CAPACITY: usize = 256;
+
+/// Buffered verified signals awaiting the handshake tasks. Bounded so a stalled
+/// consumer lags (and loses the oldest) instead of growing.
+const INBOUND_CAPACITY: usize = 64;
+
+/// A connection-setup message signed by its sender.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedSignal {
+    pub from: PeerId,
+    pub to: PeerId,
+    pub message: SignalingMessage,
+    pub issued_at_ms: u64,
+    pub key_id: u32,
+    /// 64-byte Ed25519 signature, standard base64.
+    pub signature: String,
+}
+
+/// Why a signal was refused. A signal is never accepted on any of these.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SignalError {
+    #[error("signal signer {0} is not enrolled")]
+    UnknownSigner(PeerId),
+    #[error("signal signature does not verify")]
+    BadSignature,
+    #[error("signal signature is not 64 base64 bytes")]
+    MalformedSignature,
+    #[error("signal claims sender {claimed} but its beacon belongs to {beacon}")]
+    SenderIsNotBeaconOwner { claimed: PeerId, beacon: PeerId },
+    #[error("signal issued {skew_ms} ms from now, outside its {ttl_ms} ms lifetime")]
+    OutsideLifetime { skew_ms: u64, ttl_ms: u64 },
+}
+
+impl SignedSignal {
+    pub fn sign(
+        keypair: &PeerKeypair,
+        key_id: u32,
+        from: PeerId,
+        to: PeerId,
+        message: SignalingMessage,
+        issued_at_ms: u64,
+    ) -> Self {
+        let challenge = challenge_bytes(from, to, &message, issued_at_ms);
+        let assertion = keypair.sign_assertion(from, key_id, SIGNAL_CONTEXT, &challenge);
+        Self {
+            from,
+            to,
+            message,
+            issued_at_ms,
+            key_id,
+            signature: base64::engine::general_purpose::STANDARD.encode(assertion.signature),
+        }
+    }
+
+    /// Verify against the sender's enrolled key. Fails closed.
+    pub fn verify(&self, registry: &PeerKeyRegistry) -> Result<(), SignalError> {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&self.signature)
+            .map_err(|_| SignalError::MalformedSignature)?;
+        let signature: [u8; 64] = bytes
+            .try_into()
+            .map_err(|_| SignalError::MalformedSignature)?;
+        if registry.lookup(self.from, self.key_id).is_none() {
+            return Err(SignalError::UnknownSigner(self.from));
+        }
+        IdentityAssertion {
+            peer_id: self.from,
+            key_id: self.key_id,
+            context: SIGNAL_CONTEXT.to_string(),
+            challenge: challenge_bytes(self.from, self.to, &self.message, self.issued_at_ms),
+            signature,
+        }
+        .verify(registry)
+        .map_err(|_| SignalError::BadSignature)
+    }
+
+    fn check_lifetime(&self, now_ms: u64) -> Result<(), SignalError> {
+        let ttl_ms = GIST_SIGNAL_TTL.as_millis() as u64;
+        let skew_ms = now_ms.abs_diff(self.issued_at_ms);
+        if skew_ms > ttl_ms {
+            return Err(SignalError::OutsideLifetime { skew_ms, ttl_ms });
+        }
+        Ok(())
+    }
+
+    fn dedupe_key(&self) -> (PeerId, Uuid, &'static str) {
+        (
+            self.from,
+            self.message.session_id(),
+            self.message.kind_str(),
+        )
+    }
+}
+
+/// Canonical bytes a signal signs: fixed-width ids, a kind tag, then the message
+/// fields length-prefixed so no field can absorb another's bytes.
+fn challenge_bytes(
+    from: PeerId,
+    to: PeerId,
+    message: &SignalingMessage,
+    issued_at_ms: u64,
+) -> Vec<u8> {
+    fn field(out: &mut Vec<u8>, bytes: &[u8]) {
+        out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+        out.extend_from_slice(bytes);
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(from.as_uuid().as_bytes());
+    out.extend_from_slice(to.as_uuid().as_bytes());
+    out.extend_from_slice(&issued_at_ms.to_be_bytes());
+    field(&mut out, message.kind_str().as_bytes());
+    out.extend_from_slice(message.session_id().as_bytes());
+    match message {
+        SignalingMessage::Offer { sdp, .. } | SignalingMessage::Answer { sdp, .. } => {
+            field(&mut out, sdp.as_bytes());
+        }
+        SignalingMessage::IceCandidate {
+            candidate,
+            sdp_mid,
+            sdp_mline_index,
+            ..
+        } => {
+            field(&mut out, candidate.as_bytes());
+            field(&mut out, sdp_mid.as_deref().unwrap_or_default().as_bytes());
+            out.push(u8::from(sdp_mid.is_some()));
+            out.push(u8::from(sdp_mline_index.is_some()));
+            out.extend_from_slice(&sdp_mline_index.unwrap_or_default().to_be_bytes());
+        }
+    }
+    out
+}
+
+/// Per-handle state of the registry carrier: what this node has posted, what it
+/// has verified from peers, and which dials are running.
+pub(crate) struct GistSignalState {
+    /// Latest signal posted to each peer (one handshake per pair at a time).
+    outbox: Mutex<HashMap<PeerId, SignedSignal>>,
+    inbound: broadcast::Sender<SignedSignal>,
+    seen: Mutex<SeenRing>,
+    /// Woken when the outbox changes, so the registry loop publishes at once.
+    wake: Arc<Notify>,
+    /// Peers with an `open_webrtc_to` task running (at most one each).
+    dialing: Mutex<HashSet<PeerId>>,
+}
+
+#[derive(Default)]
+struct SeenRing {
+    order: VecDeque<(PeerId, Uuid, &'static str)>,
+    members: HashSet<(PeerId, Uuid, &'static str)>,
+}
+
+impl SeenRing {
+    /// True when `key` is new (and now remembered).
+    fn insert(&mut self, key: (PeerId, Uuid, &'static str)) -> bool {
+        if !self.members.insert(key) {
+            return false;
+        }
+        self.order.push_back(key);
+        while self.order.len() > SEEN_CAPACITY {
+            if let Some(old) = self.order.pop_front() {
+                self.members.remove(&old);
+            }
+        }
+        true
+    }
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl Default for GistSignalState {
+    fn default() -> Self {
+        Self {
+            outbox: Mutex::new(HashMap::new()),
+            inbound: broadcast::channel(INBOUND_CAPACITY).0,
+            seen: Mutex::new(SeenRing::default()),
+            wake: Arc::new(Notify::new()),
+            dialing: Mutex::new(HashSet::new()),
+        }
+    }
+}
+
+impl GistSignalState {
+    /// Post `signal` for its recipient, replacing that peer's previous one, and
+    /// wake the registry loop.
+    fn post(&self, signal: SignedSignal) {
+        locked(&self.outbox).insert(signal.to, signal);
+        self.wake.notify_one();
+    }
+
+    /// Signals to carry in this node's beacon. Drops the entry of every peer whose
+    /// channel is open and every entry past its lifetime.
+    fn take_beacon_signals(&self, open: &HashSet<PeerId>, now_ms: u64) -> Vec<SignedSignal> {
+        let mut outbox = locked(&self.outbox);
+        outbox.retain(|peer, signal| !open.contains(peer) && signal.check_lifetime(now_ms).is_ok());
+        let mut signals: Vec<SignedSignal> = outbox.values().cloned().collect();
+        signals.sort_by_key(|signal| signal.to.to_string());
+        signals
+    }
+
+    /// Whether a handshake is waiting on the registry: some posted signal is
+    /// still inside its lifetime. A channel opening clears its entry on the next
+    /// publish, which also ends the fast cadence.
+    fn has_pending(&self, now_ms: u64) -> bool {
+        locked(&self.outbox)
+            .values()
+            .any(|signal| signal.check_lifetime(now_ms).is_ok())
+    }
+
+    /// Record `signal` as seen; true when it was new.
+    fn first_sight(&self, signal: &SignedSignal) -> bool {
+        locked(&self.seen).insert(signal.dedupe_key())
+    }
+
+    /// Claim the single dial slot for `peer`; false when one is already running.
+    pub(crate) fn begin_dial(&self, peer: PeerId) -> bool {
+        locked(&self.dialing).insert(peer)
+    }
+
+    pub(crate) fn end_dial(&self, peer: PeerId) {
+        locked(&self.dialing).remove(&peer);
+    }
+}
+
+impl Airc {
+    /// Sign `message` for `to` and post it in this node's registry beacon.
+    pub(crate) async fn post_gist_signal(
+        &self,
+        to: PeerId,
+        message: SignalingMessage,
+    ) -> Result<(), AircError> {
+        let signal = SignedSignal::sign(
+            &self.inner.identity.keypair,
+            0,
+            self.inner.identity.peer_id,
+            to,
+            message,
+            crate::time::now_ms()?,
+        );
+        self.inner.gist_signals.post(signal);
+        Ok(())
+    }
+
+    /// Verified signals addressed to this node that the registry carried in.
+    pub(crate) fn subscribe_gist_signals(&self) -> broadcast::Receiver<SignedSignal> {
+        self.inner.gist_signals.inbound.subscribe()
+    }
+
+    /// Woken whenever this node posts a signal; the registry loop publishes on it.
+    pub fn webrtc_signal_wake(&self) -> Arc<Notify> {
+        Arc::clone(&self.inner.gist_signals.wake)
+    }
+
+    /// Whether a handshake is waiting on the registry (drives the fast cadence).
+    pub fn webrtc_handshake_pending(&self) -> bool {
+        crate::time::now_ms()
+            .map(|now_ms| self.inner.gist_signals.has_pending(now_ms))
+            .unwrap_or(false)
+    }
+
+    /// Stamp this node's pending signals on its own beacon in `document`.
+    pub(crate) async fn stamp_gist_signals(
+        &self,
+        document: &mut AccountRegistryDocument,
+    ) -> Result<(), AircError> {
+        let open: HashSet<PeerId> = self
+            .inner
+            .webrtc_channels
+            .lock()
+            .await
+            .keys()
+            .copied()
+            .collect();
+        let signals = self
+            .inner
+            .gist_signals
+            .take_beacon_signals(&open, crate::time::now_ms()?);
+        let self_id = self.inner.identity.peer_id;
+        for beacon in &mut document.peers {
+            if beacon.peer_id() == self_id {
+                beacon.signals = signals.clone();
+            }
+        }
+        Ok(())
+    }
+
+    /// Hand every signal in `beacon` addressed to this node to the handshake tasks,
+    /// after verifying it against the sender's enrolled key. A refused signal is
+    /// reported and skipped; it never reaches a handshake.
+    pub(crate) fn import_gist_signals(&self, beacon: &AccountPeerBeacon, now_ms: u64) {
+        let self_id = self.inner.identity.peer_id;
+        for signal in beacon.signals.iter().filter(|signal| signal.to == self_id) {
+            match self.accept_gist_signal(beacon.peer_id(), signal, now_ms) {
+                Ok(true) => {}
+                Ok(false) => {}
+                Err(error) => tracing::warn!(
+                    from = %beacon.peer_id(),
+                    %error,
+                    "refused a registry-carried WebRTC signal"
+                ),
+            }
+        }
+    }
+
+    /// True when `signal` was new and delivered.
+    fn accept_gist_signal(
+        &self,
+        beacon_owner: PeerId,
+        signal: &SignedSignal,
+        now_ms: u64,
+    ) -> Result<bool, SignalError> {
+        if signal.from != beacon_owner {
+            return Err(SignalError::SenderIsNotBeaconOwner {
+                claimed: signal.from,
+                beacon: beacon_owner,
+            });
+        }
+        signal.verify(&self.inner.registry)?;
+        signal.check_lifetime(now_ms)?;
+        if !self.inner.gist_signals.first_sight(signal) {
+            return Ok(false);
+        }
+        // No receiver means no handshake task is listening; the signal was seen,
+        // and an offerer's own deadline retires the attempt.
+        let _ = self.inner.gist_signals.inbound.send(signal.clone());
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session() -> Uuid {
+        Uuid::from_u128(7)
+    }
+
+    fn offer(sdp: &str) -> SignalingMessage {
+        SignalingMessage::Offer {
+            session_id: session(),
+            sdp: sdp.to_string(),
+        }
+    }
+
+    struct Pair {
+        registry: PeerKeyRegistry,
+        keypair: PeerKeypair,
+        from: PeerId,
+        to: PeerId,
+    }
+
+    fn pair() -> Pair {
+        let keypair = PeerKeypair::generate();
+        let from = PeerId::new();
+        let registry = PeerKeyRegistry::new();
+        registry
+            .enrol(from, 0, keypair.public_bytes())
+            .expect("enrol signer");
+        Pair {
+            registry,
+            keypair,
+            from,
+            to: PeerId::new(),
+        }
+    }
+
+    /// what this catches: a signal the registry (untrusted) carried verifying
+    /// only when untouched, so a gist cannot substitute the DTLS fingerprint
+    /// inside the SDP, redirect the signal to another peer, or re-date it.
+    #[test]
+    fn a_signal_verifies_untouched_and_refuses_every_tamper() {
+        let p = pair();
+        let signal = SignedSignal::sign(&p.keypair, 0, p.from, p.to, offer("v=0 fp=aa"), 1_000);
+        assert_eq!(signal.verify(&p.registry), Ok(()));
+
+        let mut sdp = signal.clone();
+        sdp.message = offer("v=0 fp=bb");
+        assert_eq!(sdp.verify(&p.registry), Err(SignalError::BadSignature));
+
+        let mut redirected = signal.clone();
+        redirected.to = PeerId::new();
+        assert_eq!(
+            redirected.verify(&p.registry),
+            Err(SignalError::BadSignature)
+        );
+
+        let mut redated = signal.clone();
+        redated.issued_at_ms += 1;
+        assert_eq!(redated.verify(&p.registry), Err(SignalError::BadSignature));
+
+        let mut garbled = signal;
+        garbled.signature = "AAAA".to_string();
+        assert_eq!(
+            garbled.verify(&p.registry),
+            Err(SignalError::MalformedSignature)
+        );
+    }
+
+    /// what this catches: accepting a signal from a peer this node never enrolled,
+    /// or one signed by another key under an enrolled id.
+    #[test]
+    fn an_unenrolled_or_impersonating_sender_is_refused() {
+        let p = pair();
+        let stranger = PeerId::new();
+        let signal = SignedSignal::sign(&p.keypair, 0, stranger, p.to, offer("x"), 1_000);
+        assert_eq!(
+            signal.verify(&p.registry),
+            Err(SignalError::UnknownSigner(stranger))
+        );
+
+        let impostor =
+            SignedSignal::sign(&PeerKeypair::generate(), 0, p.from, p.to, offer("x"), 1_000);
+        assert_eq!(impostor.verify(&p.registry), Err(SignalError::BadSignature));
+    }
+
+    /// what this catches: a stale or far-future signal (a dead peer's old offer
+    /// still sitting in the gist) being answered after a restart cleared the
+    /// seen ring.
+    #[test]
+    fn a_signal_outside_its_lifetime_is_refused() {
+        let p = pair();
+        let signal = SignedSignal::sign(&p.keypair, 0, p.from, p.to, offer("x"), 1_000_000);
+        let ttl = GIST_SIGNAL_TTL.as_millis() as u64;
+        assert_eq!(signal.check_lifetime(1_000_000 + ttl), Ok(()));
+        assert!(signal.check_lifetime(1_000_000 + ttl + 1).is_err());
+        assert!(signal.check_lifetime(1_000_000 - ttl - 1).is_err());
+    }
+
+    /// what this catches: the outbox keeping a peer's entry after its channel
+    /// opened (the fast cadence would never end), or keeping two entries per peer.
+    #[test]
+    fn the_outbox_holds_one_entry_per_peer_and_drops_it_when_the_channel_opens() {
+        let p = pair();
+        let state = GistSignalState::default();
+        let first = SignedSignal::sign(&p.keypair, 0, p.from, p.to, offer("a"), 1_000);
+        let second = SignedSignal::sign(&p.keypair, 0, p.from, p.to, offer("b"), 1_001);
+        state.post(first);
+        state.post(second.clone());
+        assert!(state.has_pending(1_001));
+        let none_open = HashSet::new();
+        assert_eq!(state.take_beacon_signals(&none_open, 1_001), vec![second]);
+        let open = HashSet::from([p.to]);
+        assert!(state.take_beacon_signals(&open, 1_001).is_empty());
+        assert!(!state.has_pending(1_001));
+    }
+
+    /// what this catches: a beacon written before signals existed failing to
+    /// decode on a new reader, or a signal-less beacon growing a `signals` key
+    /// that an old reader would have to ignore.
+    #[test]
+    fn a_beacon_without_signals_decodes_and_an_empty_one_is_not_written() {
+        use crate::account_registry::AccountPeerBeacon;
+        let p = pair();
+        let spec = crate::registry::PeerSpec {
+            peer_id: p.from,
+            pubkey: p.keypair.public_bytes(),
+        };
+        let mut beacon = AccountPeerBeacon {
+            presence: crate::coordinator::beacon_now(
+                p.from,
+                "/home/.airc".into(),
+                Vec::new(),
+                1,
+                1_000,
+            ),
+            peer_spec: spec,
+            endpoints: Vec::new(),
+            endpoints_advertised_at_ms: None,
+            endpoints_peer_id: None,
+            signals: Vec::new(),
+        };
+        let json = serde_json::to_string(&beacon).expect("encode");
+        assert!(!json.contains("signals"), "{json}");
+        let decoded: AccountPeerBeacon = serde_json::from_str(&json).expect("old document decodes");
+        assert!(decoded.signals.is_empty());
+
+        beacon.signals = vec![SignedSignal::sign(
+            &p.keypair,
+            0,
+            p.from,
+            p.to,
+            offer("x"),
+            1_000,
+        )];
+        let json = serde_json::to_string(&beacon).expect("encode");
+        let decoded: AccountPeerBeacon = serde_json::from_str(&json).expect("decode");
+        assert_eq!(decoded.signals, beacon.signals);
+    }
+}

@@ -273,6 +273,7 @@ impl AccountRegistryDocument {
                     // `account_registry_document` when the endpoints
                     // belong to a different transport identity.
                     endpoints_peer_id: None,
+                    signals: Vec::new(),
                 })
             })
             .collect();
@@ -339,6 +340,12 @@ pub struct AccountPeerBeacon {
     /// Serde-default so old documents keep decoding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoints_peer_id: Option<airc_core::PeerId>,
+    /// WebRTC connection-setup messages this peer is posting for other
+    /// peers (cross-network rendezvous, `webrtc_gist_signal`). Each is signed
+    /// by the sender, so the untrusted registry cannot forge or alter one.
+    /// Serde-default and omitted when empty so old documents keep decoding.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signals: Vec<crate::webrtc_gist_signal::SignedSignal>,
 }
 
 impl AccountPeerBeacon {
@@ -645,6 +652,7 @@ impl Airc {
                 endpoints: self_endpoints,
                 // Stamped below, with the live path, in ONE place.
                 endpoints_peer_id: None,
+                signals: Vec::new(),
             });
             document
                 .peers
@@ -669,6 +677,9 @@ impl Airc {
                 }
             }
         }
+        // Cross-network rendezvous: this node's pending WebRTC setup messages
+        // ride its own beacon, stamped in one place for both document paths.
+        self.stamp_gist_signals(&mut document).await?;
         Ok(document)
     }
 
@@ -861,6 +872,8 @@ impl Airc {
             )
             .await?;
             self.import_invite_beacon(peer.invite_beacon()).await?;
+            // The sender is enrolled above, so its key verifies its signals.
+            self.import_gist_signals(&peer, now_ms);
         }
         self.sync_account_peer_registry().await?;
         Ok(())
@@ -938,6 +951,7 @@ mod tests {
             2_000,
             vec![channel("general")],
             vec![AccountPeerBeacon {
+                signals: Vec::new(),
                 endpoints_advertised_at_ms: None,
                 endpoints_peer_id: None,
                 presence,
@@ -1006,6 +1020,7 @@ mod tests {
             2_000,
             vec![channel("general")],
             vec![AccountPeerBeacon {
+                signals: Vec::new(),
                 endpoints_advertised_at_ms: None,
                 endpoints_peer_id: None,
                 presence: crate::coordinator::beacon_now(
@@ -1044,6 +1059,7 @@ mod tests {
             2_000,
             vec![channel("general")],
             vec![AccountPeerBeacon {
+                signals: Vec::new(),
                 endpoints_advertised_at_ms: None,
                 endpoints_peer_id: None,
                 presence: crate::coordinator::beacon_now(
@@ -1079,6 +1095,7 @@ mod tests {
             2_000,
             vec![channel("general")],
             vec![AccountPeerBeacon {
+                signals: Vec::new(),
                 endpoints_advertised_at_ms: None,
                 endpoints_peer_id: None,
                 presence: crate::coordinator::beacon_now(
@@ -1148,6 +1165,7 @@ mod tests {
             2_000,
             vec![channel("general")],
             vec![AccountPeerBeacon {
+                signals: Vec::new(),
                 endpoints_advertised_at_ms: None,
                 endpoints_peer_id: None,
                 presence: crate::coordinator::beacon_now(
@@ -1188,6 +1206,7 @@ mod tests {
             2_000,
             vec![channel("general")],
             vec![AccountPeerBeacon {
+                signals: Vec::new(),
                 endpoints_advertised_at_ms: None,
                 endpoints_peer_id: None,
                 presence: crate::coordinator::beacon_now(
@@ -1251,6 +1270,7 @@ mod tests {
                 2_000,
                 vec![channel("general")],
                 vec![AccountPeerBeacon {
+                    signals: Vec::new(),
                     endpoints_advertised_at_ms: None,
                     endpoints_peer_id: None,
                     presence: crate::coordinator::beacon_now(
@@ -1333,6 +1353,7 @@ mod tests {
 
     fn beacon_at(peer_id: PeerId, scope_home: &str, heartbeat_ms: u64) -> AccountPeerBeacon {
         AccountPeerBeacon {
+            signals: Vec::new(),
             endpoints_advertised_at_ms: None,
             endpoints_peer_id: None,
             presence: crate::coordinator::beacon_now(
@@ -1423,6 +1444,7 @@ mod tests {
         let shared_spec = peer_spec(shared);
 
         let stale = AccountPeerBeacon {
+            signals: Vec::new(),
             endpoints_advertised_at_ms: None,
             endpoints_peer_id: None,
             presence: crate::coordinator::beacon_now(
@@ -1438,6 +1460,7 @@ mod tests {
             }],
         };
         let fresh = AccountPeerBeacon {
+            signals: Vec::new(),
             endpoints_advertised_at_ms: None,
             endpoints_peer_id: None,
             presence: crate::coordinator::beacon_now(
@@ -1494,6 +1517,7 @@ mod tests {
         let peer = PeerId::new();
         let spec = peer_spec(peer);
         let daemon_beacon = AccountPeerBeacon {
+            signals: Vec::new(),
             endpoints_advertised_at_ms: None,
             endpoints_peer_id: None,
             presence: crate::coordinator::beacon_now(
@@ -1509,6 +1533,7 @@ mod tests {
             }],
         };
         let manual_sync_beacon = AccountPeerBeacon {
+            signals: Vec::new(),
             endpoints_advertised_at_ms: None,
             endpoints_peer_id: None,
             presence: crate::coordinator::beacon_now(
@@ -1576,6 +1601,7 @@ mod tests {
         let machine = PeerId::new();
         let spec = peer_spec(peer);
         let carrier = AccountPeerBeacon {
+            signals: Vec::new(),
             endpoints_advertised_at_ms: Some(1_000),
             endpoints_peer_id: Some(machine),
             presence: crate::coordinator::beacon_now(
@@ -1591,6 +1617,7 @@ mod tests {
             }],
         };
         let endpointless_winner = AccountPeerBeacon {
+            signals: Vec::new(),
             endpoints_advertised_at_ms: None,
             endpoints_peer_id: None,
             presence: crate::coordinator::beacon_now(
@@ -1654,6 +1681,7 @@ mod tests {
         let machine_peer = PeerId::new();
         let self_hosted_peer = PeerId::new();
         let beacon = |peer_id: PeerId, host: Option<PeerId>| AccountPeerBeacon {
+            signals: Vec::new(),
             endpoints_advertised_at_ms: Some(1_000),
             endpoints_peer_id: host,
             presence: crate::coordinator::beacon_now(
@@ -1738,6 +1766,7 @@ mod tests {
                 hb,
                 vec![channel("general")],
                 vec![AccountPeerBeacon {
+                    signals: Vec::new(),
                     presence: crate::coordinator::beacon_now(
                         peer_id,
                         home.clone(),

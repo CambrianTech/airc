@@ -477,6 +477,7 @@ async fn unknown_channel_auto_rebinds_from_account_registry_cache() {
         now_ms,
         vec![channel_name.clone()],
         vec![airc_lib::AccountPeerBeacon {
+            signals: Vec::new(),
             presence: airc_lib::beacon_now(
                 remote_peer,
                 "/machine/remote/.airc".into(),

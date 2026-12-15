@@ -664,6 +664,7 @@ async fn split_store_import_still_dials_no_silent_shadow() {
         2_000,
         vec![channel.clone()],
         vec![AccountPeerBeacon {
+            signals: Vec::new(),
             endpoints_advertised_at_ms: None,
             endpoints_peer_id: None,
             presence: beacon_now(
@@ -1063,6 +1064,7 @@ fn one_beacon_doc(
         heartbeat_at_ms,
         Vec::new(),
         vec![airc_lib::AccountPeerBeacon {
+            signals: Vec::new(),
             presence: airc_lib::beacon_now(
                 spec.peer_id,
                 "/machine/alice/.airc".into(),

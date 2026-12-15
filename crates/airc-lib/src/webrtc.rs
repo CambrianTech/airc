@@ -64,7 +64,7 @@ use crate::webrtc_signaling::{
 use crate::Airc;
 
 const HANDSHAKE_GATHER_TIMEOUT: Duration = Duration::from_secs(5);
-const HANDSHAKE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const HANDSHAKE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 impl Airc {
     /// Initiate a WebRTC DataChannel to `peer_id`. Drives the full
