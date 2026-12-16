@@ -19,7 +19,7 @@ pub(crate) fn reserve_guarded_request(args: &[String]) -> Result<(bool, String),
     }
 }
 
-pub(crate) fn budget_snapshot(now: f64) -> Result<(usize, usize), Box<dyn Error>> {
+pub(crate) fn budget_snapshot(now: f64) -> Result<airc_lib::gh::governor::Use, Box<dyn Error>> {
     Ok(GhBudget::account_default().snapshot(now)?)
 }
 pub(crate) fn command_class(args: &[String]) -> String {

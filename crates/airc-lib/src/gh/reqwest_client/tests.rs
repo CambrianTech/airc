@@ -378,7 +378,8 @@ fn metered_client(
     base: String,
     dir: &std::path::Path,
 ) -> (ReqwestGhClient, crate::gh::governor::GhBudget) {
-    let budget = crate::gh::governor::GhBudget::at(dir);
+    let budget = crate::gh::governor::GhBudget::at(dir)
+        .with_count(5_000, crate::gh::governor::now_seconds() + 3_600.0);
     let meter = GhMeter::new(budget.clone(), GhClass::Interactive);
     let client =
         ReqwestGhClient::for_test_metered(base, "fixture-token".into(), meter).expect("client");
@@ -443,7 +444,7 @@ async fn every_page_of_a_rollup_is_one_slot_of_the_budget() {
         budget
             .snapshot(crate::gh::governor::now_seconds())
             .expect("snapshot")
-            .0,
+            .sent,
         2,
         "one slot per page"
     );
@@ -459,7 +460,8 @@ async fn a_401_retry_is_its_own_reserved_request() {
     ])
     .await;
     let dir = tempfile::tempdir().expect("tempdir");
-    let budget = crate::gh::governor::GhBudget::at(dir.path());
+    let budget = crate::gh::governor::GhBudget::at(dir.path())
+        .with_count(5_000, crate::gh::governor::now_seconds() + 3_600.0);
     let resolver: TokenResolver = std::sync::Arc::new(|_source| Ok("fresh-token".to_string()));
     let mut client = ReqwestGhClient::for_test_with_resolver(base, "stale-token".into(), resolver)
         .expect("client");
@@ -476,7 +478,7 @@ async fn a_401_retry_is_its_own_reserved_request() {
         budget
             .snapshot(crate::gh::governor::now_seconds())
             .expect("snapshot")
-            .0,
+            .sent,
         2
     );
 }
@@ -558,7 +560,7 @@ async fn a_renamed_repository_redirect_is_followed_as_its_own_reserved_request()
         budget
             .snapshot(crate::gh::governor::now_seconds())
             .expect("snapshot")
-            .0,
+            .sent,
         2
     );
 }

@@ -7,7 +7,7 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 
-use airc_lib::gh::governor::{now_seconds, split_include_output, GhBudget};
+use airc_lib::gh::governor::{now_seconds, split_include_output, GhBudget, Pace};
 
 use crate::gh_state::{
     append_audit, audit_path, budget_snapshot, command_class, cwd, recent_events,
@@ -279,7 +279,23 @@ pub fn run_doctor(count: usize) -> Result<(), Box<dyn Error>> {
         .iter()
         .filter(|event| event.get("allowed").and_then(Value::as_bool) == Some(false))
         .count();
-    let (used, limit) = budget_snapshot(now)?;
+    let budget = budget_snapshot(now)?;
+    let (paced, pace) = match budget.pace {
+        Pace::Spendable(pace) => (
+            budget.sent >= pace,
+            format!(
+                "{} of {pace} in 60s, the pace GitHub's count allows",
+                budget.sent
+            ),
+        ),
+        Pace::Exhausted { until } => (
+            true,
+            format!(
+                "GitHub's count is spent for {}s",
+                (until - now).ceil() as i64
+            ),
+        ),
+    };
 
     println!("  gh governor audit: {}", audit_path().display());
     if wait > 0 {
@@ -289,11 +305,11 @@ pub fn run_doctor(count: usize) -> Result<(), Box<dyn Error>> {
             "  [WARN] gh governor blocked {blocked}/{} recent guarded request(s)",
             rows.len()
         );
-    } else if used >= limit {
-        println!("  [WARN] gh governor local request budget full ({used}/{limit} in 60s)");
+    } else if paced {
+        println!("  [WARN] gh governor pacing: {pace}");
     } else {
         println!(
-            "  [ok] gh governor: no active backoff; {blocked}/{} blocked; budget {used}/{limit} in 60s",
+            "  [ok] gh governor: no active backoff; {blocked}/{} blocked; {pace}",
             rows.len()
         );
     }
@@ -316,7 +332,7 @@ pub fn run_doctor(count: usize) -> Result<(), Box<dyn Error>> {
             println!("           {class_count:4}  {class}");
         }
     }
-    if wait > 0 || blocked > 0 || used >= limit {
+    if wait > 0 || blocked > 0 || paced {
         Err("gh governor degraded".into())
     } else {
         Ok(())

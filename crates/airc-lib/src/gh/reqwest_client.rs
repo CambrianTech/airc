@@ -155,7 +155,11 @@ impl ReqwestGhClient {
         Self::for_test_metered(
             api_base,
             token,
-            GhMeter::new(super::governor::GhBudget::at(dir), GhClass::Interactive),
+            GhMeter::new(
+                super::governor::GhBudget::at(dir)
+                    .with_count(5_000, super::governor::now_seconds() + 3_600.0),
+                GhClass::Interactive,
+            ),
         )
     }
 

@@ -227,6 +227,8 @@ mod ownership_tests {
         "airc-cli/src/gh_client.rs",
         // `gh auth token`: where the metered client gets its token.
         "airc-lib/src/gh/reqwest_client.rs",
+        // `gh api rate_limit`: the governor reads the count it paces by (GitHub does not count it).
+        "airc-lib/src/gh/governor/mod.rs",
     ];
 
     fn rust_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
