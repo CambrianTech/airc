@@ -216,6 +216,83 @@ mod bounded_tests {
 
 #[cfg(test)]
 mod ownership_tests {
+    /// The files allowed to spawn the gh CLI. Every other GitHub call goes through the metered
+    /// client (`airc-lib`'s `gh::reqwest_client`), which reserves in the shared budget and reads
+    /// GitHub's limits back from its headers. A spawn outside this list is a request nobody
+    /// budgeted. The list only shrinks: `sos_commands` and `channel_gist_commands` reserve on the
+    /// governor before spawning, `work_commands_gh` is the open debt (card dec35ec7).
+    const GH_SPAWN_OWNERS: &[&str] = &[
+        // `airc gh run --`: the governed runner itself.
+        "airc-cli/src/gh_commands.rs",
+        // The CLI's GhClient backend.
+        "airc-cli/src/gh_client.rs",
+        // `gh auth token`: where the metered client gets its token.
+        "airc-lib/src/gh/reqwest_client.rs",
+        "airc-cli/src/sos_commands.rs",
+        "airc-cli/src/channel_gist_commands.rs",
+        "airc-cli/src/work_commands_gh.rs",
+    ];
+
+    fn rust_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let entries = std::fs::read_dir(dir)
+            .unwrap_or_else(|error| panic!("test: read {}: {error}", dir.display()));
+        for entry in entries {
+            let path = entry.expect("test: directory entry").path();
+            if path.is_dir() {
+                if path.file_name().is_some_and(|name| name == "target") {
+                    continue;
+                }
+                rust_sources(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    // what this catches: a new spawn of the gh CLI outside its owners, which spends the
+    // account's shared GitHub budget unreserved (the M5's per-frame `gh api user`, the dead
+    // airc-work PR source, 2026-12-16).
+    #[test]
+    fn only_the_listed_owners_spawn_gh() {
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("test: airc-core sits in crates/");
+        let mut sources = Vec::new();
+        rust_sources(crates, &mut sources);
+        let spawner = ["gh_executable", "::resolve()"].concat();
+        let offenders: Vec<String> = sources
+            .iter()
+            .filter_map(|path| {
+                let relative = path
+                    .strip_prefix(crates)
+                    .ok()?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let in_tests = relative.contains("/tests/");
+                let owned = GH_SPAWN_OWNERS.contains(&relative.as_str());
+                let is_self = relative == "airc-core/src/process.rs"
+                    || relative == "airc-core/src/gh_executable.rs";
+                if in_tests || owned || is_self {
+                    return None;
+                }
+                let source = std::fs::read_to_string(path).ok()?;
+                source.contains(&spawner).then_some(relative)
+            })
+            .collect();
+        assert!(
+            offenders.is_empty(),
+            "these files spawn gh outside its owners; call the metered client instead: {offenders:?}"
+        );
+        for owner in GH_SPAWN_OWNERS {
+            let source = std::fs::read_to_string(crates.join(owner))
+                .unwrap_or_else(|error| panic!("test: listed owner {owner} unreadable: {error}"));
+            assert!(
+                source.contains(&spawner),
+                "{owner} no longer spawns gh: remove it from GH_SPAWN_OWNERS so the list shrinks"
+            );
+        }
+    }
+
     #[test]
     fn migrated_launch_paths_cannot_bypass_shared_policy() {
         for source in [
@@ -239,7 +316,6 @@ mod ownership_tests {
             include_str!("../../airc-cli/src/queue_card_staleness.rs"),
             include_str!("../../airc-daemon/src/reclaim.rs"),
             include_str!("../../airc-work/src/local_git.rs"),
-            include_str!("../../airc-work/src/pull_requests/gh.rs"),
             include_str!("../../airc-cli/src/cli/mod.rs"),
             include_str!("../../airc-cli/src/cli/home.rs"),
             include_str!("../../airc-cli/src/cli/peer.rs"),
