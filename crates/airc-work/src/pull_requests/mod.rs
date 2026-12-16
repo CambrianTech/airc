@@ -8,14 +8,9 @@
 //! (`PullRequestCheckSuiteChanged`, `PullRequestMergeStateChanged`,
 //! `PullRequestReviewSubmitted`).
 //!
-//! This is the **skeleton** — the trait, snapshot type, diff logic,
-//! and a stub in-memory source for tests. A real `gh`-CLI source is
-//! intentionally out of scope here; it ships in a follow-up so this
-//! lands as a clean substrate-level contract that consumers
-//! (Continuum, OpenClaw, Hermes, agents) can subscribe against
-//! immediately.
-
-pub mod gh;
+//! The trait, snapshot type, diff logic, and an in-memory source for tests. A GitHub-backed
+//! source belongs on the metered client (`airc-lib`'s `gh::reqwest_client`), never a spawned
+//! `gh`: the spawned one that sat here had no caller and no budget, and was deleted.
 
 use std::collections::HashMap;
 
