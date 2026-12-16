@@ -386,3 +386,32 @@ async fn webrtc_orchestration_round_trip_over_mesh_signaling() {
         Some("webrtc-control-ping")
     );
 }
+
+// what this catches: production ICE bound the wildcard `0.0.0.0` and announced it as its host
+// candidate, so no peer could dial a host candidate and no router port was ever opened; only
+// STUN-reflexive candidates remained, and nothing crossed a symmetric NAT (the M5 at a factory
+// network, 2026-12-16). With the production bind and no STUN at all, two peers on this host
+// must connect on host candidates alone. Fails on the wildcard bind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_candidates_carry_the_route_source_address_and_connect_without_stun() {
+    ensure_crypto_provider();
+    let fixture = paired_airc("webrtc-route-source-test").await;
+    let production_bind_no_stun = airc_lib::IceConfig::from_parts(Some(""), None);
+    assert_eq!(production_bind_no_stun.bind, airc_lib::IceBind::RouteSource);
+    fixture
+        .alice
+        .set_ice_config(production_bind_no_stun.clone());
+    fixture.bob.set_ice_config(production_bind_no_stun);
+    fixture
+        .bob
+        .accept_webrtc_offers()
+        .await
+        .expect("bob spawns webrtc responder");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    fixture
+        .alice
+        .open_webrtc_to(fixture.bob_spec.peer_id)
+        .await
+        .expect("host candidates on the route-source interface connect with no STUN");
+    wait_for_webrtc_channel(fixture.bob.clone(), fixture.alice_spec.peer_id).await;
+}

@@ -155,6 +155,12 @@ impl Airc {
         let (candidate_tx, candidate_rx) = mpsc::unbounded_channel::<RTCIceCandidateInit>();
         let (connected_tx, mut connected_rx) = rtc_channel::<IceOutcome>(1);
         let ice = self.ice_config();
+        let udp_bind = ice.udp_bind().ok_or_else(|| {
+            AircError::Transport(
+                "webrtc: this host has no network route, so there is no interface to gather on"
+                    .into(),
+            )
+        })?;
         let own: OwnConnection = Arc::new(OnceLock::new());
         let pc: Arc<dyn PeerConnection> = Arc::new(
             PeerConnectionBuilder::new()
@@ -168,7 +174,7 @@ impl Airc {
                     connected_tx,
                 }))
                 .with_runtime(runtime)
-                .with_udp_addrs(vec![ice.udp_bind.as_str()])
+                .with_udp_addrs(vec![udp_bind.as_str()])
                 .build()
                 .await
                 .map_err(|error| AircError::Transport(format!("webrtc build: {error}")))?,
@@ -358,6 +364,12 @@ impl Airc {
         let (connected_tx, mut connected_rx) = rtc_channel::<IceOutcome>(1);
         let (channel_tx, mut channel_rx) = mpsc::channel::<Arc<dyn DataChannel>>(1);
         let ice = self.ice_config();
+        let udp_bind = ice.udp_bind().ok_or_else(|| {
+            AircError::Transport(
+                "webrtc: this host has no network route, so there is no interface to gather on"
+                    .into(),
+            )
+        })?;
         let own: OwnConnection = Arc::new(OnceLock::new());
         let mut setting_engine = SettingEngine::default();
         if !self.lan_route_live(initiator).await {
@@ -379,7 +391,7 @@ impl Airc {
                     channel_tx,
                 }))
                 .with_runtime(runtime)
-                .with_udp_addrs(vec![ice.udp_bind.as_str()])
+                .with_udp_addrs(vec![udp_bind.as_str()])
                 .build()
                 .await
                 .map_err(|error| AircError::Transport(format!("webrtc build: {error}")))?,
