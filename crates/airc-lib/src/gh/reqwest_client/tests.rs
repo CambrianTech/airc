@@ -84,8 +84,13 @@ async fn refresh_on_401_retries_once_with_fresh_token() {
         (200, r#"{"total_count":0,"check_runs":[]}"#),
     ])
     .await;
-    let resolver: TokenResolver =
-        std::sync::Arc::new(|| Ok("fresh-token-after-rotation".to_string()));
+    // what this also catches (Cormac on #1743, F1): a daemon spawned with GH_TOKEN re-reading the
+    // environment on a 401 gets the rotated-away token back; the refresh must read the credential
+    // store, so the environment answers with the stale token here.
+    let resolver: TokenResolver = std::sync::Arc::new(|source| match source {
+        TokenSource::CredentialStore => Ok("fresh-token-after-rotation".to_string()),
+        TokenSource::EnvironmentFirst => Ok("stale-token-expired".to_string()),
+    });
     let client =
         ReqwestGhClient::for_test_with_resolver(base, "stale-token-expired".to_string(), resolver)
             .expect("client builds");
@@ -132,7 +137,8 @@ async fn double_401_fails_loud_after_exactly_two_requests() {
         (401, r#"{"message":"Bad credentials"}"#),
     ])
     .await;
-    let resolver: TokenResolver = std::sync::Arc::new(|| Ok("sekrit-fresh-rejected".to_string()));
+    let resolver: TokenResolver =
+        std::sync::Arc::new(|_source| Ok("sekrit-fresh-rejected".to_string()));
     let client = ReqwestGhClient::for_test_with_resolver(
         base,
         "sekrit-stale-rejected".to_string(),
@@ -419,7 +425,7 @@ async fn a_401_retry_is_its_own_reserved_request() {
     .await;
     let dir = tempfile::tempdir().expect("tempdir");
     let budget = crate::gh::governor::GhBudget::at(dir.path());
-    let resolver: TokenResolver = std::sync::Arc::new(|| Ok("fresh-token".to_string()));
+    let resolver: TokenResolver = std::sync::Arc::new(|_source| Ok("fresh-token".to_string()));
     let mut client = ReqwestGhClient::for_test_with_resolver(base, "stale-token".into(), resolver)
         .expect("client");
     client.meter = GhMeter::new(budget.clone(), GhClass::Interactive);
@@ -607,19 +613,46 @@ mod gists {
         );
     }
 
-    // what this catches: a document GitHub cut at 1 MB read short and merged as if whole.
+    // what this catches: a document GitHub cut at 1 MB read short and merged as if whole, or
+    // refused as an error that fails every reader of the account (Cormac on #1743, F3).
     #[tokio::test]
-    async fn a_truncated_file_is_refused_never_read_short() {
+    async fn a_truncated_file_reads_oversized_never_short() {
         let (base, server) = scripted_server(vec![(
             200,
             r#"{"files":{"big.json":{"content":"{\"peers\":[","truncated":true}}}"#,
         )])
         .await;
         let client = ReqwestGhClient::for_test(base, "fixture-token".into()).unwrap();
+        match client.read("big").await {
+            Ok(GistRead::Oversized { filenames }) => assert_eq!(filenames, vec!["big.json"]),
+            other => panic!("test: expected Oversized, got {other:?}"),
+        }
+        join_server(server).await;
+    }
+
+    // what this catches (Cormac on #1743, F2): a secondary-limit 403 that carries neither
+    // retry-after nor a spent primary count arming nothing, so the next tick fires at once.
+    #[tokio::test]
+    async fn a_secondary_limit_without_retry_after_holds_the_next_request() {
+        let (base, server) = scripted_server_with_headers(vec![(
+            403,
+            "x-ratelimit-remaining: 4321\r\nx-ratelimit-reset: 9999999999\r\n".to_string(),
+            r#"{"message":"You have exceeded a secondary rate limit. Please wait a few minutes before you try again."}"#
+                .to_string(),
+        )])
+        .await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (client, _) = metered_client(base, dir.path());
         assert!(matches!(
-            client.read("big").await,
-            Err(GistError::Failed { .. })
+            client.read("a").await,
+            Err(GistError::Throttled { .. })
         ));
+        match client.read("a").await {
+            Err(GistError::Throttled {
+                retry_after_secs, ..
+            }) => assert!(retry_after_secs > 0, "held by the secondary limit"),
+            other => panic!("test: expected a held request, got {other:?}"),
+        }
         join_server(server).await;
     }
 

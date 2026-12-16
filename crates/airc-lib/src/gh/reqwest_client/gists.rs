@@ -91,7 +91,7 @@ impl ReqwestGhClient {
             .await?;
         let status = response.status();
         if !status.is_success() {
-            return Err(map_http_error_status(status, response).await);
+            return Err(self.http_error_status(status, response).await);
         }
         let items: Vec<GistListItem> = response.json().await.map_err(map_reqwest_error)?;
         Ok(items
@@ -108,7 +108,8 @@ impl ReqwestGhClient {
             .collect())
     }
 
-    /// Gist `id`'s files. A file GitHub truncated (over 1 MB) is refused, never read short.
+    /// Gist `id`'s files. A gist with a file GitHub truncated (over 1 MB) is `Oversized`: its
+    /// content is never read short, and one such gist never fails a reader of the others.
     async fn gist(&self, id: &str) -> Result<GistRead, GhError> {
         let url = format!("{}/gists/{id}", self.api_base);
         let response = self
@@ -119,19 +120,27 @@ impl ReqwestGhClient {
             return Ok(GistRead::Gone);
         }
         if !status.is_success() {
-            return Err(map_http_error_status(status, response).await);
+            return Err(self.http_error_status(status, response).await);
         }
         let body: GistBody = response.json().await.map_err(map_reqwest_error)?;
-        let mut files = BTreeMap::new();
-        for (filename, file) in body.files {
-            if file.truncated {
-                return Err(GhError::OutputParse(format!(
-                    "gist {id} file {filename} is truncated by GitHub; a gist document never exceeds 1 MB"
-                )));
-            }
-            files.insert(filename, file.content);
+        let truncated: Vec<String> = body
+            .files
+            .iter()
+            .filter(|(_, file)| file.truncated)
+            .map(|(filename, _)| filename.clone())
+            .collect();
+        if !truncated.is_empty() {
+            return Ok(GistRead::Oversized {
+                filenames: truncated,
+            });
         }
-        Ok(GistRead::Found { files })
+        Ok(GistRead::Found {
+            files: body
+                .files
+                .into_iter()
+                .map(|(filename, file)| (filename, file.content))
+                .collect(),
+        })
     }
 
     /// Set `filename`'s content in gist `id`.
@@ -143,7 +152,7 @@ impl ReqwestGhClient {
             .await?;
         let status = response.status();
         if !status.is_success() {
-            return Err(map_http_error_status(status, response).await);
+            return Err(self.http_error_status(status, response).await);
         }
         Ok(())
     }
@@ -165,7 +174,7 @@ impl ReqwestGhClient {
             .await?;
         let status = response.status();
         if !status.is_success() {
-            return Err(map_http_error_status(status, response).await);
+            return Err(self.http_error_status(status, response).await);
         }
         let created: GistCreated = response.json().await.map_err(map_reqwest_error)?;
         Ok(created.id)
@@ -180,7 +189,7 @@ impl ReqwestGhClient {
         if status.is_success() || status == reqwest::StatusCode::NOT_FOUND {
             return Ok(());
         }
-        Err(map_http_error_status(status, response).await)
+        Err(self.http_error_status(status, response).await)
     }
 }
 

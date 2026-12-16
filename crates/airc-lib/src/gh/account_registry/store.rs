@@ -23,7 +23,7 @@ use crate::account_registry::{
 };
 use crate::subscriptions::MeshIdentity;
 use crate::time;
-use airc_transport::{DescribedGist, GistClient};
+use airc_transport::{DescribedGist, GistClient, GistRead};
 
 /// The account registry on the account's gists.
 #[derive(Clone)]
@@ -191,8 +191,8 @@ impl GhAccountRegistryStore {
         Ok(document)
     }
 
-    /// One gist's document. A gist that is gone, or whose content is not a registry document
-    /// (foreign or corrupt), is `None`: the reader merges what it can read. A refused or failed
+    /// One gist's document. A gist that is gone, oversized, or whose content is not a registry
+    /// document (foreign or corrupt), is `None`: the reader merges what it can read. A refused or failed
     /// request is an error, so a rate limit is never mistaken for an empty registry.
     async fn fetch_gist_document_uncached(
         &self,
@@ -316,9 +316,17 @@ impl GhAccountRegistryStore {
             .read(id)
             .await
             .map_err(AccountRegistryError::from)?;
-        Ok(match read.first_file() {
-            Some((filename, _)) => GistProbe::Found(filename.to_string()),
-            None => GistProbe::Gone,
+        Ok(match read {
+            GistRead::Found { files } => match files.into_keys().next() {
+                Some(filename) => GistProbe::Found(filename),
+                None => GistProbe::Gone,
+            },
+            // Still ours to edit in place: a write replaces the oversized content.
+            GistRead::Oversized { filenames } => match filenames.into_iter().next() {
+                Some(filename) => GistProbe::Found(filename),
+                None => GistProbe::Gone,
+            },
+            GistRead::Gone => GistProbe::Gone,
         })
     }
 

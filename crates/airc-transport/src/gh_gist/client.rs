@@ -21,19 +21,26 @@ pub struct DescribedGist {
 /// A gist read by id: its files by name, or gone (deleted, or never existed).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GistRead {
-    Found { files: BTreeMap<String, String> },
+    Found {
+        files: BTreeMap<String, String>,
+    },
+    /// GitHub serves these files cut at 1 MB (`truncated`), so their content is never read short.
+    /// A registry document never reaches 1 MB: such a gist is not one, and a reader skips it.
+    Oversized {
+        filenames: Vec<String>,
+    },
     Gone,
 }
 
 impl GistRead {
-    /// The file a single-file gist carries (its first by name), if the gist exists.
+    /// The file a single-file gist carries (its first by name), when it exists and is served whole.
     pub fn first_file(&self) -> Option<(&str, &str)> {
         match self {
             Self::Found { files } => files
                 .iter()
                 .next()
                 .map(|(name, content)| (name.as_str(), content.as_str())),
-            Self::Gone => None,
+            Self::Oversized { .. } | Self::Gone => None,
         }
     }
 }

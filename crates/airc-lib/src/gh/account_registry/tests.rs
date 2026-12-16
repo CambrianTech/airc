@@ -530,6 +530,38 @@ mod on_gists {
         );
     }
 
+    // what this catches (Cormac on #1743, F3): one gist GitHub serves truncated (over 1 MB)
+    // failing every refresh on the account; it is skipped and the others still merge.
+    #[tokio::test]
+    async fn an_oversized_gist_is_skipped_and_the_rest_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let gists = Arc::new(MemoryGists::default());
+        let store = store_at(&gists, &dir.path().join("db"), "/machine/prod/.airc").await;
+        let peer = PeerId::new();
+        let live = beacon_for(
+            peer,
+            "/machine/a/.airc",
+            now() - 1_000,
+            "https://live.example.test",
+        );
+        gists.seed_oversized("huge", REGISTRY_DESCRIPTION, "airc-mesh-huge.json");
+        seed(
+            &gists,
+            "g1",
+            &writer_filename(),
+            &document(6_000, vec![live.clone()]),
+        );
+
+        let merged = store
+            .refresh(&mesh())
+            .await
+            .expect("an oversized gist never fails the refresh")
+            .expect("the readable document merges");
+
+        assert_eq!(merged.peers.len(), 1);
+        assert_eq!(merged.peers[0].peer_id(), peer);
+    }
+
     // Card 4b6a0ffa item 1 (post-#1146 audit): refresh is a UNION
     // across per-machine writer gists, exactly as the module doc
     // promises — a peer present only in an OLDER writer's document
