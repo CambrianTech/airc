@@ -158,6 +158,7 @@ pub async fn run_sync(
         gh_bin: crate::commands::gh_bin_override(),
         scope_home: home.to_path_buf(),
         token_override: None,
+        budget: airc_lib::GhBudget::account_default(),
     };
 
     // Gate FIRST (hermetic, then gh-auth): a blocked scope must hear
@@ -244,6 +245,16 @@ fn print_gate_skip(verb: &str, block: &GateBlock) {
                  like every airc transport; LAN/relay/Reticulum paths are unaffected.)"
             );
         }
+        // The account's gh window is full: the credential is fine, the call waits.
+        GateBlock::Throttled {
+            retry_after_secs,
+            reason,
+        } => {
+            println!(
+                "registry {verb} deferred: the gh request governor refused it ({reason}); \
+                 retry in {retry_after_secs}s"
+            );
+        }
     }
 }
 
@@ -258,6 +269,7 @@ pub async fn run_gc(home: &Path, apply: bool) -> Result<(), Box<dyn std::error::
         gh_bin: crate::commands::gh_bin_override(),
         scope_home: home.to_path_buf(),
         token_override: None,
+        budget: airc_lib::GhBudget::account_default(),
     };
     if let Some(block) = gate.block().await {
         print_gate_skip("gc", &block);

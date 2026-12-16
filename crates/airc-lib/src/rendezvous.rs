@@ -137,6 +137,7 @@ pub fn resolve_account_registry_store(
                 gh_bin: gist.gh_bin,
                 scope_home: gist.scope_home,
                 token_override: Some(gist.token_override),
+                budget: crate::gh::governor::GhBudget::account_default(),
             };
             (Box::new(store), gate)
         }

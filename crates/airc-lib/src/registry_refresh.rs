@@ -99,6 +99,11 @@ pub enum RegistryRefreshGate {
         /// not reach the store, so passing the gate with it would
         /// just move the same failure into the publish.
         token_override: Option<crate::gh::account_registry::GhTokenOverride>,
+        /// The one gh request governor the auth probe reserves against, the same
+        /// budget the store's calls use ([`GhBudget::account_default`] in production).
+        ///
+        /// [`GhBudget::account_default`]: crate::gh::governor::GhBudget::account_default
+        budget: crate::gh::governor::GhBudget,
     },
     /// No gate — always run the tick. Used by Sqlite/in-memory stores
     /// that need no external auth (acceptance test + manual `registry
@@ -116,6 +121,12 @@ pub enum GateBlock {
     /// `gh` is not authenticated — the optional same-account
     /// rendezvous transport is simply unavailable.
     GhNotReady,
+    /// The gh governor refused the auth probe: the account's window is full.
+    /// Says nothing about the credential; the tick waits `retry_after_secs`.
+    Throttled {
+        retry_after_secs: u64,
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for GateBlock {
@@ -126,6 +137,13 @@ impl std::fmt::Display for GateBlock {
                 f,
                 "gh transport not ready (not authenticated); this is the optional \
                  same-account rendezvous — skipping cleanly"
+            ),
+            Self::Throttled {
+                retry_after_secs,
+                reason,
+            } => write!(
+                f,
+                "gh governor refused the auth probe ({reason}); next attempt in {retry_after_secs}s"
             ),
         }
     }
@@ -145,19 +163,26 @@ impl RegistryRefreshGate {
                 gh_bin,
                 scope_home,
                 token_override,
+                budget,
             } => {
                 if let Some(block) = crate::gh::account_registry::account_registry_block(scope_home)
                 {
                     return Some(GateBlock::Hermetic(block));
                 }
+                use crate::gh::account_registry::{gh_auth_probe, GhAuthProbe};
                 let recovered = token_override.as_ref().and_then(|slot| slot.get());
-                if crate::gh::account_registry::gh_auth_ready_with_token(
-                    gh_bin.as_deref(),
-                    recovered.as_deref(),
-                )
-                .await
-                {
-                    return None;
+                match gh_auth_probe(gh_bin.as_deref(), recovered.as_deref(), budget).await {
+                    GhAuthProbe::Ready => return None,
+                    GhAuthProbe::Throttled {
+                        retry_after_secs,
+                        reason,
+                    } => {
+                        return Some(GateBlock::Throttled {
+                            retry_after_secs,
+                            reason,
+                        })
+                    }
+                    GhAuthProbe::NotAuthenticated => {}
                 }
                 // Stale-token recovery (card 1f2cbffa): the daemon's
                 // GH_TOKEN env is a spawn-time snapshot and tokens
@@ -169,19 +194,26 @@ impl RegistryRefreshGate {
                     if let Some(fresh) =
                         crate::gh::account_registry::re_resolve_gh_token(gh_bin.as_deref()).await
                     {
-                        if crate::gh::account_registry::gh_auth_ready_with_token(
-                            gh_bin.as_deref(),
-                            Some(&fresh),
-                        )
-                        .await
-                        {
-                            eprintln!(
-                                "airc daemon: gh auth probe failed with the current token, but a \
-                                 re-resolved `gh auth token` passed (token rotated mid-session?) \
-                                 — continuing registry ticks with the fresh token"
-                            );
-                            slot.set(fresh);
-                            return None;
+                        match gh_auth_probe(gh_bin.as_deref(), Some(&fresh), budget).await {
+                            GhAuthProbe::Ready => {
+                                eprintln!(
+                                    "airc daemon: gh auth probe failed with the current token, but a \
+                                     re-resolved `gh auth token` passed (token rotated mid-session?) \
+                                     — continuing registry ticks with the fresh token"
+                                );
+                                slot.set(fresh);
+                                return None;
+                            }
+                            GhAuthProbe::Throttled {
+                                retry_after_secs,
+                                reason,
+                            } => {
+                                return Some(GateBlock::Throttled {
+                                    retry_after_secs,
+                                    reason,
+                                })
+                            }
+                            GhAuthProbe::NotAuthenticated => {}
                         }
                     }
                 }
@@ -424,14 +456,21 @@ where
     if let Some(block) = gate.block().await {
         let code = match &block {
             GateBlock::Hermetic(_) => DiagnosticCode::AccountRegistryHermeticSkip,
-            GateBlock::GhNotReady => DiagnosticCode::AccountRegistryPublishFailed,
+            GateBlock::GhNotReady | GateBlock::Throttled { .. } => {
+                DiagnosticCode::AccountRegistryPublishFailed
+            }
         };
         sink.emit(DiagnosticEvent::warn(
             DiagnosticComponent::Daemon,
             code,
             format!("account registry tick skipped: {block}"),
         ));
-        return TickOutcome::NoChange;
+        return match block {
+            GateBlock::Throttled {
+                retry_after_secs, ..
+            } => TickOutcome::RateLimited { retry_after_secs },
+            GateBlock::Hermetic(_) | GateBlock::GhNotReady => TickOutcome::NoChange,
+        };
     }
     match run_tick(airc, store, sink).await {
         Ok(_) => TickOutcome::Imported,
@@ -611,6 +650,7 @@ mod tests {
             gh_bin: Some(PathBuf::from("airc-nonexistent-gh-binary-for-gate-test")),
             scope_home: PathBuf::from("/machine/prod/.airc"),
             token_override: None,
+            budget: crate::gh::governor::GhBudget::at(dir.path().join("gh-budget")),
         };
         let outcome = sync_once(&airc, &store, &gate).await.unwrap();
         assert_eq!(
@@ -667,6 +707,7 @@ exit 1
             gh_bin: Some(bin),
             scope_home: PathBuf::from("/machine/prod/.airc"),
             token_override: Some(slot.clone()),
+            budget: crate::gh::governor::GhBudget::at(dir.path().join("gh-budget")),
         };
 
         assert!(
@@ -704,6 +745,7 @@ exit 1
             gh_bin: Some(bin),
             scope_home: PathBuf::from("/machine/prod/.airc"),
             token_override: None,
+            budget: crate::gh::governor::GhBudget::at(dir.path().join("gh-budget")),
         };
         assert_eq!(gate.block().await, Some(GateBlock::GhNotReady));
     }
@@ -728,6 +770,7 @@ exit 1
             gh_bin: Some(PathBuf::from("airc-nonexistent-gh-binary-for-gate-test")),
             scope_home: machine.clone(),
             token_override: None,
+            budget: crate::gh::governor::GhBudget::at(dir.path().join("gh-budget")),
         };
         match sync_once(&airc, &store, &gate).await.unwrap() {
             SyncOutcome::Skipped(GateBlock::Hermetic(

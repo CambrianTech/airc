@@ -1133,7 +1133,7 @@ fn gh_no_window(cmd: &mut Command) {
     airc_core::process::configure_background(cmd.as_std_mut());
 }
 
-/// Budget for the `gh auth status` probe in [`gh_auth_ready`] (and the
+/// Budget for the `GET /user` probe in [`gh_auth_probe`] (and the
 /// `gh auth token` re-resolve in [`re_resolve_gh_token`]).
 ///
 /// `gh auth status` is slower than it looks: gh's startup + an OS
@@ -1149,24 +1149,58 @@ fn gh_no_window(cmd: &mut Command) {
 /// worst case with generous headroom for cold starts / loaded CI.
 pub const GH_AUTH_READY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Probe whether the local `gh` is authenticated against GitHub.
-/// Returns true if the effective credential passes an authenticated `GET /user` within
-/// [`GH_AUTH_READY_TIMEOUT`]. Used by callers (e.g.,
-/// `Airc::join_default_context`) to skip publish/refresh cleanly when
-/// the operator isn't logged in.
-pub async fn gh_auth_ready(gh_bin: Option<&Path>) -> bool {
-    gh_auth_ready_with_token(gh_bin, None).await
+/// What one authenticated `GET /user` probe found. A governor refusal is its own
+/// answer: it says the account's gh window is full and nothing about the credential,
+/// so it is never reported as "not authenticated" (2026-12-16, the M5 after a
+/// network change: the window was full and every tick read as an auth failure).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GhAuthProbe {
+    /// The effective credential passed `GET /user` within [`GH_AUTH_READY_TIMEOUT`].
+    Ready,
+    /// gh could not be run, answered non-zero, or did not answer in time.
+    NotAuthenticated,
+    /// The governor refused the probe; retry no sooner than `retry_after_secs`.
+    Throttled {
+        retry_after_secs: u64,
+        reason: String,
+    },
 }
 
-/// Like [`gh_auth_ready`], but the probe carries an explicit
-/// `GH_TOKEN` (card 1f2cbffa): after a stale-token recovery the gate
-/// must re-probe with the FRESH token — gh prefers an env token over
-/// its keyring copy, so without the override the probe would keep
-/// failing on the daemon's immutable spawn-time snapshot.
-pub async fn gh_auth_ready_with_token(gh_bin: Option<&Path>, gh_token: Option<&str>) -> bool {
+/// Probe whether the local `gh` is authenticated against GitHub, through the one
+/// gh request governor like every other registry call (the probe runs every tick,
+/// and spawned around the counter it spent the account's budget unseen). `gh_token`
+/// carries an explicit `GH_TOKEN` (card 1f2cbffa): after a stale-token recovery the
+/// gate must re-probe with the FRESH token, since gh prefers an env token over its
+/// keyring copy.
+pub async fn gh_auth_probe(
+    gh_bin: Option<&Path>,
+    gh_token: Option<&str>,
+    budget: &crate::gh::governor::GhBudget,
+) -> GhAuthProbe {
     let resolved = airc_core::gh_executable::resolve();
     let bin = gh_bin.unwrap_or(&resolved);
-    let mut cmd = auth_probe_command(bin, std::env::var("GH_HOST").ok().as_deref());
+    let host = std::env::var("GH_HOST").ok();
+    let mut cmd = auth_probe_command(bin, host.as_deref());
+    let args: Vec<String> = cmd
+        .as_std()
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    // Same chokepoint semantics as `gh_run`: a denial is typed and honored; a
+    // governor I/O error fails open so a filesystem hiccup cannot brick the mesh.
+    if let Ok(crate::gh::governor::Reservation::Denied {
+        retry_after_secs,
+        reason,
+    }) = budget.reserve_class(
+        &args,
+        crate::gh::governor::now_seconds(),
+        crate::gh::governor::GhClass::Registry,
+    ) {
+        return GhAuthProbe::Throttled {
+            retry_after_secs: retry_after_secs.max(0).unsigned_abs(),
+            reason,
+        };
+    }
     cmd.stdout(Stdio::null()).stderr(Stdio::null());
     if let Some(token) = gh_token {
         cmd.env("GH_TOKEN", token);
@@ -1174,14 +1208,14 @@ pub async fn gh_auth_ready_with_token(gh_bin: Option<&Path>, gh_token: Option<&s
     gh_no_window(&mut cmd);
     let mut child = match cmd.spawn() {
         Ok(child) => child,
-        Err(_) => return false,
+        Err(_) => return GhAuthProbe::NotAuthenticated,
     };
     match timeout(GH_AUTH_READY_TIMEOUT, child.wait()).await {
-        Ok(Ok(status)) => status.success(),
-        Ok(Err(_)) => false,
+        Ok(Ok(status)) if status.success() => GhAuthProbe::Ready,
+        Ok(_) => GhAuthProbe::NotAuthenticated,
         Err(_) => {
             let _ = child.kill().await;
-            false
+            GhAuthProbe::NotAuthenticated
         }
     }
 }
@@ -2117,6 +2151,7 @@ exit 0
     #[cfg(unix)]
     mod gh_auth_gate_stub {
         use super::*;
+        use crate::gh::governor::GhBudget;
         use std::os::unix::fs::PermissionsExt;
         use std::time::Instant;
 
@@ -2146,15 +2181,47 @@ exit 1
 "#
                 );
                 let bin = install_stub(dir.path(), "gh", &script);
-                assert!(
-                    gh_auth_ready_with_token(Some(&bin), Some("valid-effective-token")).await,
+                let budget = GhBudget::at(dir.path().join("gh-budget"));
+                assert_eq!(
+                    gh_auth_probe(Some(&bin), Some("valid-effective-token"), &budget).await,
+                    GhAuthProbe::Ready,
                     "{status_error}"
                 );
-                assert!(
-                    !gh_auth_ready_with_token(Some(&bin), Some("expired-effective-token")).await,
+                assert_eq!(
+                    gh_auth_probe(Some(&bin), Some("expired-effective-token"), &budget).await,
+                    GhAuthProbe::NotAuthenticated,
                     "{status_error}"
                 );
             }
+        }
+
+        // what this catches: the auth probe spawned gh around the governor and read a
+        // full window as "not authenticated" (the M5, 2026-12-16, after a network
+        // change). With the window full, the probe must answer Throttled with a wait
+        // and never run gh; the stub records any run.
+        #[tokio::test]
+        async fn a_full_window_throttles_the_probe_and_never_runs_gh() {
+            let dir = tempfile::tempdir().unwrap();
+            let ran = dir.path().join("ran");
+            let bin = install_stub(
+                dir.path(),
+                "gh",
+                &format!("#!/bin/sh\ntouch {}\nexit 0\n", ran.display()),
+            );
+            let budget = GhBudget::at(dir.path().join("gh-budget"));
+            let call: Vec<String> = ["api", "user"].map(String::from).to_vec();
+            let now = crate::gh::governor::now_seconds();
+            while let Ok(crate::gh::governor::Reservation::Allowed) =
+                budget.reserve_class(&call, now, crate::gh::governor::GhClass::Registry)
+            {
+            }
+            match gh_auth_probe(Some(&bin), None, &budget).await {
+                GhAuthProbe::Throttled {
+                    retry_after_secs, ..
+                } => assert!(retry_after_secs > 0),
+                other => panic!("a full window must throttle the probe, got {other:?}"),
+            }
+            assert!(!ran.exists(), "a throttled probe must not run gh");
         }
 
         // THE #1145 PIN: a gh that takes ~1s to answer but IS
@@ -2168,8 +2235,10 @@ exit 1
         async fn gate_allows_slow_but_authed_gh_900ms_class() {
             let dir = tempfile::tempdir().unwrap();
             let bin = install_stub(dir.path(), "gh", "#!/bin/sh\nsleep 1\nexit 0\n");
-            assert!(
-                gh_auth_ready(Some(&bin)).await,
+            let budget = GhBudget::at(dir.path().join("gh-budget"));
+            assert_eq!(
+                gh_auth_probe(Some(&bin), None, &budget).await,
+                GhAuthProbe::Ready,
                 "slow-but-authed gh (the measured Windows ~900ms class) must pass the gate"
             );
         }
@@ -2182,8 +2251,10 @@ exit 1
             let dir = tempfile::tempdir().unwrap();
             let bin = install_stub(dir.path(), "gh", "#!/bin/sh\nexit 1\n");
             let start = Instant::now();
-            assert!(
-                !gh_auth_ready(Some(&bin)).await,
+            let budget = GhBudget::at(dir.path().join("gh-budget"));
+            assert_eq!(
+                gh_auth_probe(Some(&bin), None, &budget).await,
+                GhAuthProbe::NotAuthenticated,
                 "unauthed gh must fail the gate"
             );
             assert!(
@@ -2202,8 +2273,10 @@ exit 1
             let dir = tempfile::tempdir().unwrap();
             let bin = install_stub(dir.path(), "gh", "#!/bin/sh\nexec sleep 30\n");
             let start = Instant::now();
-            assert!(
-                !gh_auth_ready(Some(&bin)).await,
+            let budget = GhBudget::at(dir.path().join("gh-budget"));
+            assert_eq!(
+                gh_auth_probe(Some(&bin), None, &budget).await,
+                GhAuthProbe::NotAuthenticated,
                 "hung gh must fail the gate"
             );
             let elapsed = start.elapsed();
