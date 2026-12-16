@@ -8,7 +8,6 @@
 use std::net::SocketAddr;
 
 use airc_core::PeerId;
-use airc_transport::GhGistInviteStore;
 use serde::{Deserialize, Serialize};
 
 use crate::error::AircError;
@@ -226,30 +225,6 @@ impl Airc {
 
     pub fn imported_invites(&self) -> Result<Vec<ImportedInvite>, AircError> {
         Ok(self.inner.imported_invites.invites())
-    }
-
-    pub async fn publish_gist_invite(&self, gist_id: &str) -> Result<InviteBeacon, AircError> {
-        let beacon = self.invite_beacon()?;
-        GhGistInviteStore::new(gist_id)
-            .publish(&beacon)
-            .await
-            .map_err(|error| AircError::Transport(error.to_string()))?;
-        Ok(beacon)
-    }
-
-    pub async fn import_gist_invite(
-        &self,
-        gist_id: &str,
-    ) -> Result<Option<InviteBeacon>, AircError> {
-        let Some(beacon) = GhGistInviteStore::new(gist_id)
-            .read::<InviteBeacon>()
-            .await
-            .map_err(|error| AircError::Transport(error.to_string()))?
-        else {
-            return Ok(None);
-        };
-        self.import_invite_beacon(beacon.clone()).await?;
-        Ok(Some(beacon))
     }
 
     /// Record an endpoint this handle advertises (one slot per

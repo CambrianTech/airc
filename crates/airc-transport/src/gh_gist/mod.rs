@@ -1,14 +1,13 @@
-//! GitHub gist bootstrap/rendezvous support.
-//!
-//! GitHub is a public invite beacon, not a runtime transport. It can
-//! publish signed connection metadata so peers can move onto admitted
-//! live routes such as local-fs, LAN/Tailscale TCP, relay, Reticulum,
-//! UDP, or WebRTC. It must not carry sustained chat/event frames.
+//! The gist contract: the account's gists as a rendezvous, never a runtime transport. They
+//! carry signed connection metadata so peers can move onto admitted live routes (local-fs,
+//! LAN/Tailscale TCP, relay, Reticulum, UDP, WebRTC); never sustained chat or event frames.
 
 mod client;
 mod error;
-mod invite;
+#[cfg(any(test, feature = "test-fixtures"))]
+mod memory;
 
-pub use client::{GhCliClient, GistClient};
-pub use error::GhGistError;
-pub use invite::{GhGistInviteStore, GIST_INVITE_FILE};
+pub use client::{DescribedGist, GistClient, GistRead};
+pub use error::GistError;
+#[cfg(any(test, feature = "test-fixtures"))]
+pub use memory::{MemoryGists, WriteRefusal};

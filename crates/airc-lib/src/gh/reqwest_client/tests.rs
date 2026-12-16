@@ -539,3 +539,114 @@ async fn a_redirect_off_the_api_origin_is_refused_and_never_sent() {
     }
     assert_eq!(join_server(server).await.len(), 1);
 }
+
+mod gists {
+    use super::*;
+    use airc_transport::{GistClient, GistError, GistRead};
+
+    // what this catches: the registry reading another tool's gists, or losing the `updated_at`
+    // its read cache keys on. One authenticated list request; only the matching description.
+    #[tokio::test]
+    async fn the_list_keeps_only_the_description_and_carries_updated_at() {
+        let (base, server) = scripted_server(vec![(
+            200,
+            r#"[{"id":"a","description":"airc-account-mesh-registry","updated_at":"2026-12-16T01:00:00Z","files":{"airc-account-mesh-registry.m5.json":{}}},
+                {"id":"b","description":"someone's notes","updated_at":"2026-12-16T02:00:00Z","files":{"notes.md":{}}}]"#,
+        )])
+        .await;
+        let client = ReqwestGhClient::for_test(base, "fixture-token".into()).unwrap();
+        let listed = client
+            .described("airc-account-mesh-registry")
+            .await
+            .unwrap();
+        assert_eq!(
+            listed,
+            vec![airc_transport::DescribedGist {
+                id: "a".into(),
+                filename: "airc-account-mesh-registry.m5.json".into(),
+                updated_at: "2026-12-16T01:00:00Z".into(),
+            }]
+        );
+        let requests = join_server(server).await;
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].starts_with("GET /gists?per_page=100 "),
+            "{}",
+            requests[0]
+        );
+        assert!(requests[0]
+            .to_lowercase()
+            .contains("authorization: bearer fixture-token"));
+    }
+
+    // what this catches: a deleted gist read as a failure (the registry would keep a dead
+    // sentinel) or a write to it reported as anything but Gone (it would never recreate).
+    #[tokio::test]
+    async fn a_404_is_gone_for_reads_and_writes() {
+        let (base, server) = scripted_server(vec![
+            (404, r#"{"message":"Not Found"}"#),
+            (404, r#"{"message":"Not Found"}"#),
+        ])
+        .await;
+        let client = ReqwestGhClient::for_test(base, "fixture-token".into()).unwrap();
+        assert_eq!(client.read("dead").await.unwrap(), GistRead::Gone);
+        match client.write_file("dead", "f.json", "{}").await {
+            Err(GistError::Gone { id }) => assert_eq!(id, "dead"),
+            other => panic!("test: expected Gone, got {other:?}"),
+        }
+        let requests = join_server(server).await;
+        assert!(
+            requests[1].starts_with("PATCH /gists/dead "),
+            "{}",
+            requests[1]
+        );
+        assert!(
+            requests[1].contains(r#""f.json":{"content":"{}"}"#),
+            "{}",
+            requests[1]
+        );
+    }
+
+    // what this catches: a document GitHub cut at 1 MB read short and merged as if whole.
+    #[tokio::test]
+    async fn a_truncated_file_is_refused_never_read_short() {
+        let (base, server) = scripted_server(vec![(
+            200,
+            r#"{"files":{"big.json":{"content":"{\"peers\":[","truncated":true}}}"#,
+        )])
+        .await;
+        let client = ReqwestGhClient::for_test(base, "fixture-token".into()).unwrap();
+        assert!(matches!(
+            client.read("big").await,
+            Err(GistError::Failed { .. })
+        ));
+        join_server(server).await;
+    }
+
+    // what this catches: gist requests paced by anything but GitHub's own count. A response
+    // that spends the limit arms the shared backoff from its headers; the next gist request is
+    // Throttled with that wait and never leaves the machine.
+    #[tokio::test]
+    async fn a_spent_limit_throttles_the_next_gist_request_without_sending_it() {
+        let (base, server) = scripted_server_with_headers(vec![(
+            200,
+            SPENT.to_string(),
+            r#"{"files":{"a.json":{"content":"{}","truncated":false}}}"#.to_string(),
+        )])
+        .await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (client, _) = metered_client(base, dir.path());
+        assert!(matches!(client.read("a").await, Ok(GistRead::Found { .. })));
+        match client.read("a").await {
+            Err(GistError::Throttled {
+                retry_after_secs, ..
+            }) => assert!(retry_after_secs > 0, "the wait GitHub's reset implies"),
+            other => panic!("test: expected Throttled, got {other:?}"),
+        }
+        assert_eq!(
+            join_server(server).await.len(),
+            1,
+            "the held read was never sent"
+        );
+    }
+}

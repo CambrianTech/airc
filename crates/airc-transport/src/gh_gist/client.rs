@@ -1,117 +1,61 @@
-use async_trait::async_trait;
-use serde_json::Value;
-use std::path::PathBuf;
-use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
+//! The gist contract: every operation airc performs on the account's gists. One production
+//! implementation exists, the metered GitHub client in airc-lib (each request reserved in the
+//! account's gh budget, GitHub's rate-limit headers read back from every response); tests use
+//! [`super::MemoryGists`]. Nothing spawns the gh CLI for a gist.
 
-use super::error::GhGistError;
+use std::collections::BTreeMap;
+
+use async_trait::async_trait;
+
+use super::error::GistError;
+
+/// One gist on the account whose description matched, with its first file and the time GitHub
+/// last changed it (a reader re-reads only a gist whose `updated_at` moved).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DescribedGist {
+    pub id: String,
+    pub filename: String,
+    pub updated_at: String,
+}
+
+/// A gist read by id: its files by name, or gone (deleted, or never existed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GistRead {
+    Found { files: BTreeMap<String, String> },
+    Gone,
+}
+
+impl GistRead {
+    /// The file a single-file gist carries (its first by name), if the gist exists.
+    pub fn first_file(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::Found { files } => files
+                .iter()
+                .next()
+                .map(|(name, content)| (name.as_str(), content.as_str())),
+            Self::Gone => None,
+        }
+    }
+}
 
 #[async_trait]
 pub trait GistClient: Send + Sync {
-    async fn get_file(&self, gist_id: &str, filename: &str) -> Result<Option<String>, GhGistError>;
+    /// The account's most recent gists whose description is `description`.
+    async fn described(&self, description: &str) -> Result<Vec<DescribedGist>, GistError>;
 
-    async fn put_file(
+    async fn read(&self, id: &str) -> Result<GistRead, GistError>;
+
+    /// Set `filename`'s content in gist `id`; a gist that does not exist is `GistError::Gone`.
+    async fn write_file(&self, id: &str, filename: &str, content: &str) -> Result<(), GistError>;
+
+    /// Create a secret gist holding one file; its id.
+    async fn create(
         &self,
-        gist_id: &str,
+        description: &str,
         filename: &str,
         content: &str,
-    ) -> Result<(), GhGistError>;
-}
+    ) -> Result<String, GistError>;
 
-#[derive(Debug, Clone)]
-pub struct GhCliClient {
-    gh_bin: PathBuf,
-}
-
-impl GhCliClient {
-    pub fn new() -> Self {
-        Self {
-            gh_bin: airc_core::gh_executable::resolve(),
-        }
-    }
-
-    pub fn with_bin(gh_bin: impl Into<PathBuf>) -> Self {
-        Self {
-            gh_bin: gh_bin.into(),
-        }
-    }
-}
-
-impl Default for GhCliClient {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[async_trait]
-impl GistClient for GhCliClient {
-    async fn get_file(&self, gist_id: &str, filename: &str) -> Result<Option<String>, GhGistError> {
-        let output = Command::from(airc_core::process::background(&self.gh_bin))
-            .args(["api", &format!("gists/{gist_id}")])
-            .output()
-            .await
-            .map_err(|error| GhGistError::Client(error.to_string()))?;
-        if !output.status.success() {
-            return Err(GhGistError::Client(
-                String::from_utf8_lossy(&output.stderr).trim().to_string(),
-            ));
-        }
-        let gist: Value = serde_json::from_slice(&output.stdout)?;
-        Ok(gist
-            .get("files")
-            .and_then(|files| files.get(filename))
-            .and_then(|file| file.get("content"))
-            .and_then(Value::as_str)
-            .map(ToString::to_string))
-    }
-
-    async fn put_file(
-        &self,
-        gist_id: &str,
-        filename: &str,
-        content: &str,
-    ) -> Result<(), GhGistError> {
-        let body = serde_json::json!({
-            "files": {
-                filename: {
-                    "content": content,
-                }
-            }
-        });
-        let mut child = Command::from(airc_core::process::background(&self.gh_bin))
-            .args([
-                "api",
-                "--method",
-                "PATCH",
-                &format!("gists/{gist_id}"),
-                "--input",
-                "-",
-            ])
-            .stdin(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|error| GhGistError::Client(error.to_string()))?;
-
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| GhGistError::Client("failed to open gh stdin".to_string()))?;
-        stdin
-            .write_all(body.to_string().as_bytes())
-            .await
-            .map_err(|error| GhGistError::Client(error.to_string()))?;
-        drop(stdin);
-
-        let output = child
-            .wait_with_output()
-            .await
-            .map_err(|error| GhGistError::Client(error.to_string()))?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(GhGistError::Client(
-                String::from_utf8_lossy(&output.stderr).trim().to_string(),
-            ))
-        }
-    }
+    /// Delete gist `id`; already gone is the same outcome.
+    async fn delete(&self, id: &str) -> Result<(), GistError>;
 }

@@ -568,6 +568,10 @@ async fn map_http_error_status(status: reqwest::StatusCode, resp: reqwest::Respo
 #[path = "reqwest_client/verbs.rs"]
 mod verbs;
 
+#[path = "reqwest_client/gists.rs"]
+mod gists;
+pub use gists::account_gists;
+
 #[cfg(test)]
 #[path = "reqwest_client/tests.rs"]
 mod tests;

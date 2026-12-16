@@ -77,115 +77,46 @@ impl Default for RegistryRefreshConfig {
     }
 }
 
-/// Whether (and how) to gate a tick on transport availability.
+/// Whether a tick may touch the account's gists at all.
 #[derive(Debug, Clone)]
 pub enum RegistryRefreshGate {
-    /// gh gist rendezvous: skip the tick unless the hermetic gate
-    /// (card d793c242) allows this scope to touch gh AND `gh auth
-    /// status` is ready. `gh_bin` is the gh binary path override
-    /// (`None` = `gh` on PATH); `scope_home` is the publishing
-    /// scope's AIRC_HOME (the hermetic gate's input). This is the
-    /// production gate for `GhAccountRegistryStore`.
-    GhAuth {
-        gh_bin: Option<PathBuf>,
-        scope_home: PathBuf,
-        /// Daemon-shared recovered-token slot (card 1f2cbffa). When
-        /// `Some`, a failed auth probe triggers ONE re-resolve +
-        /// re-probe per tick (`gh auth token` with the stale env
-        /// stripped — mirrors `ReqwestGhClient`'s #1147 401-refresh);
-        /// a recovered token lands in the slot so the store's gh
-        /// spawns use it too. `None` (manual `registry sync`, tests)
-        /// = no recovery: outside the daemon a recovered token could
-        /// not reach the store, so passing the gate with it would
-        /// just move the same failure into the publish.
-        token_override: Option<crate::gh::account_registry::GhTokenOverride>,
-    },
+    /// The account's gists: skip the tick when the hermetic gate (card d793c242) forbids this
+    /// scope from touching the production rendezvous. `scope_home` is the publishing scope's
+    /// AIRC_HOME. Authentication is not probed: the tick's own request answers it (a refused
+    /// credential is `AccountRegistryError::AuthRequired`), so no request is spent asking.
+    Hermetic { scope_home: PathBuf },
     /// No gate — always run the tick. Used by Sqlite/in-memory stores
     /// that need no external auth (acceptance test + manual `registry
     /// sync` against a local store).
     Always,
 }
 
-/// Why a tick was skipped. Both variants are clean skips, NOT errors —
-/// but they are LOUD skips: every caller logs the reason.
+/// Why a tick was skipped: a clean skip, NOT an error, but a LOUD one — every caller logs
+/// the reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GateBlock {
     /// Hermetic gate (card d793c242): this scope must never touch the
     /// gh account rendezvous. The payload says exactly why.
     Hermetic(crate::gh::account_registry::AccountRegistryBlock),
-    /// `gh` is not authenticated — the optional same-account
-    /// rendezvous transport is simply unavailable.
-    GhNotReady,
 }
 
 impl std::fmt::Display for GateBlock {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Hermetic(block) => write!(f, "{block}"),
-            Self::GhNotReady => write!(
-                f,
-                "gh transport not ready (not authenticated); this is the optional \
-                 same-account rendezvous — skipping cleanly"
-            ),
         }
     }
 }
 
 impl RegistryRefreshGate {
-    /// Returns `None` if a tick should proceed, or the reason it must
-    /// not. The hermetic gate is checked FIRST: a hermetic scope must
-    /// not even probe the authenticated API. Public so the manual `registry
-    /// sync` CLI verb can order its checks intentionally: gate first,
-    /// THEN the dialable-endpoint requirement (card 4b6a0ffa / #33) —
-    /// a gh-unauthed box must hear "gh not ready", not a misleading
-    /// endpoint refusal.
-    pub async fn block(&self) -> Option<GateBlock> {
+    /// Returns `None` if a tick should proceed, or the reason it must not. Public so the
+    /// manual `registry sync` CLI verb can order its checks: the gate first, then the
+    /// dialable-endpoint requirement (card 4b6a0ffa / #33).
+    pub fn block(&self) -> Option<GateBlock> {
         match self {
-            RegistryRefreshGate::GhAuth {
-                gh_bin,
-                scope_home,
-                token_override,
-            } => {
-                if let Some(block) = crate::gh::account_registry::account_registry_block(scope_home)
-                {
-                    return Some(GateBlock::Hermetic(block));
-                }
-                let recovered = token_override.as_ref().and_then(|slot| slot.get());
-                if crate::gh::account_registry::gh_auth_ready_with_token(
-                    gh_bin.as_deref(),
-                    recovered.as_deref(),
-                )
-                .await
-                {
-                    return None;
-                }
-                // Stale-token recovery (card 1f2cbffa): the daemon's
-                // GH_TOKEN env is a spawn-time snapshot and tokens
-                // rotate mid-session, so before declaring the
-                // transport unavailable make ONE re-resolve + re-probe
-                // attempt. Failure falls through to the existing loud
-                // GhNotReady skip — no new failure modes.
-                if let Some(slot) = token_override {
-                    if let Some(fresh) =
-                        crate::gh::account_registry::re_resolve_gh_token(gh_bin.as_deref()).await
-                    {
-                        if crate::gh::account_registry::gh_auth_ready_with_token(
-                            gh_bin.as_deref(),
-                            Some(&fresh),
-                        )
-                        .await
-                        {
-                            eprintln!(
-                                "airc daemon: gh auth probe failed with the current token, but a \
-                                 re-resolved `gh auth token` passed (token rotated mid-session?) \
-                                 — continuing registry ticks with the fresh token"
-                            );
-                            slot.set(fresh);
-                            return None;
-                        }
-                    }
-                }
-                Some(GateBlock::GhNotReady)
+            RegistryRefreshGate::Hermetic { scope_home } => {
+                crate::gh::account_registry::account_registry_block(scope_home)
+                    .map(GateBlock::Hermetic)
             }
             RegistryRefreshGate::Always => None,
         }
@@ -264,7 +195,7 @@ pub async fn sync_once(
     store: &dyn AccountRegistryStore,
     gate: &RegistryRefreshGate,
 ) -> Result<SyncOutcome, crate::error::AircError> {
-    if let Some(block) = gate.block().await {
+    if let Some(block) = gate.block() {
         return Ok(SyncOutcome::Skipped(block));
     }
     let report = run_tick(airc, store, &StderrJsonDiagnosticSink).await?;
@@ -421,14 +352,10 @@ async fn gated_tick<S>(
 where
     S: AccountRegistryStore,
 {
-    if let Some(block) = gate.block().await {
-        let code = match &block {
-            GateBlock::Hermetic(_) => DiagnosticCode::AccountRegistryHermeticSkip,
-            GateBlock::GhNotReady => DiagnosticCode::AccountRegistryPublishFailed,
-        };
+    if let Some(block) = gate.block() {
         sink.emit(DiagnosticEvent::warn(
             DiagnosticComponent::Daemon,
-            code,
+            DiagnosticCode::AccountRegistryHermeticSkip,
             format!("account registry tick skipped: {block}"),
         ));
         return TickOutcome::NoChange;
@@ -590,129 +517,11 @@ mod tests {
         );
     }
 
-    // The gate cleanly skips (returns Ok(None)) without touching the
-    // store when the transport isn't ready — no crash, no error.
-    #[tokio::test]
-    async fn sync_once_skips_when_gate_not_ready() {
-        let dir = tempdir().unwrap();
-        let machine = dir.path().join("machine/.airc");
-        let wire = dir.path().join("wire");
-        write_identity(&wire).await;
-        let store = sqlite_registry_store_at(&dir.path().join("rendezvous")).await;
-        let airc = Airc::open_with_wire_root_for_test(&machine, &wire)
-            .await
-            .unwrap();
-
-        // A gh binary that does not exist → gh_auth_ready is false →
-        // gate skips. Bounded (gh_auth_ready has its own timeout).
-        // scope_home is production-shaped so the HERMETIC gate does
-        // not fire first — this test pins the auth-skip arm.
-        let gate = RegistryRefreshGate::GhAuth {
-            gh_bin: Some(PathBuf::from("airc-nonexistent-gh-binary-for-gate-test")),
-            scope_home: PathBuf::from("/machine/prod/.airc"),
-            token_override: None,
-        };
-        let outcome = sync_once(&airc, &store, &gate).await.unwrap();
-        assert_eq!(
-            outcome,
-            SyncOutcome::Skipped(GateBlock::GhNotReady),
-            "unready gate must skip with the gh-not-ready reason"
-        );
-    }
-
-    // STALE-TOKEN RECOVERY (card 1f2cbffa item 4, mirrors #1147's
-    // 401-refresh): a daemon whose spawn-time GH_TOKEN snapshot went
-    // stale must NOT skip the tick — the gate makes ONE re-resolve
-    // (`gh auth token`, stale env stripped) + re-probe, and the
-    // recovered token lands in the shared slot for the store's gh
-    // spawns. The stub mirrors real gh: `api user` passes only with
-    // the fresh token in GH_TOKEN; `auth token` echoes an env token
-    // when one is present (so only an env-stripped spawn reaches the
-    // keyring copy). The test process has no fresh token in ITS env —
-    // recovery is the only path to a pass. Mutation check: removing
-    // the re-resolve arm from `block()` makes the first assert see
-    // GhNotReady; removing `slot.set(fresh)` fails the second.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn gate_recovers_from_stale_daemon_token_with_one_re_resolve() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempdir().unwrap();
-        let bin = dir.path().join("gh");
-        std::fs::write(
-            &bin,
-            r#"#!/bin/sh
-case "$1 $2" in
-  "api user")
-    [ "$3 $4" = "--silent --hostname" ] || exit 1
-    [ "${GH_TOKEN-}" = "fresh-token" ] && exit 0
-    exit 1
-    ;;
-  "auth token")
-    if [ -n "${GH_TOKEN-}" ]; then printf '%s\n' "$GH_TOKEN"; exit 0; fi
-    if [ -n "${GITHUB_TOKEN-}" ]; then printf '%s\n' "$GITHUB_TOKEN"; exit 0; fi
-    printf 'fresh-token\n'
-    exit 0
-    ;;
-esac
-exit 1
-"#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let slot = crate::gh::account_registry::GhTokenOverride::new();
-        // scope_home is production-shaped so the hermetic arm does not
-        // fire first (same setup as the gate-skip test above).
-        let gate = RegistryRefreshGate::GhAuth {
-            gh_bin: Some(bin),
-            scope_home: PathBuf::from("/machine/prod/.airc"),
-            token_override: Some(slot.clone()),
-        };
-
-        assert!(
-            gate.block().await.is_none(),
-            "a stale-token tick must recover via one re-resolve instead of skipping"
-        );
-        assert_eq!(
-            slot.get().as_deref(),
-            Some("fresh-token"),
-            "the recovered token must land in the shared slot so the store's gh spawns carry it"
-        );
-        // Next tick passes directly on the slot token (no fresh
-        // failure-then-recover cycle needed).
-        assert!(gate.block().await.is_none());
-    }
-
-    // Without a shared slot (manual `registry sync` — no daemon store
-    // to hand a recovered token to), the gate must NOT attempt
-    // recovery: a stale env still yields the plain GhNotReady skip.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn gate_without_slot_skips_stale_token_without_recovery() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempdir().unwrap();
-        let bin = dir.path().join("gh");
-        // The authenticated probe always fails; auth token would "succeed" — but
-        // with no slot the gate must never even try it.
-        std::fs::write(
-            &bin,
-            "#!/bin/sh\nif [ \"$1 $2\" = \"auth token\" ]; then echo t; exit 0; fi\nexit 1\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let gate = RegistryRefreshGate::GhAuth {
-            gh_bin: Some(bin),
-            scope_home: PathBuf::from("/machine/prod/.airc"),
-            token_override: None,
-        };
-        assert_eq!(gate.block().await, Some(GateBlock::GhNotReady));
-    }
-
-    // HERMETIC GATE (card d793c242): a gh-gated scope whose home is
-    // temp-rooted must skip the tick with the hermetic reason — gh is
-    // never probed, nothing is published. Mutation check: removing the
-    // hermetic arm from `RegistryRefreshGate::block` makes this fall
-    // through to GhNotReady (or run), failing the assert.
+    // HERMETIC GATE (card d793c242): a gated scope whose home is
+    // temp-rooted must skip the tick with the hermetic reason — GitHub is
+    // never asked, nothing is published. Mutation check: removing the
+    // hermetic arm from `RegistryRefreshGate::block` makes the tick run,
+    // failing the assert.
     #[tokio::test]
     async fn sync_once_skips_hermetically_for_temp_scope_home() {
         let dir = tempdir().unwrap();
@@ -724,10 +533,8 @@ exit 1
             .await
             .unwrap();
 
-        let gate = RegistryRefreshGate::GhAuth {
-            gh_bin: Some(PathBuf::from("airc-nonexistent-gh-binary-for-gate-test")),
+        let gate = RegistryRefreshGate::Hermetic {
             scope_home: machine.clone(),
-            token_override: None,
         };
         match sync_once(&airc, &store, &gate).await.unwrap() {
             SyncOutcome::Skipped(GateBlock::Hermetic(
