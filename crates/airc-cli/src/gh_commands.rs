@@ -113,7 +113,7 @@ fn run_gh_with_input(gh_args: Vec<String>, input: Option<String>) -> Result<(), 
     {
         (true, "unguarded".to_string())
     } else {
-        reserve_guarded_request(&gh_args, now)?
+        reserve_guarded_request(&gh_args)?
     };
 
     let mut event = json!({

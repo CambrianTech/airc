@@ -14,8 +14,12 @@
 //! ## What it does
 //!
 //! - **Counter / budget:** a sliding 60s window of request timestamps
-//!   (`budget.jsonl`). `reserve` refuses once the window hits
-//!   class allowance within `max_requests_per_min` (default 30).
+//!   (`budget.jsonl`). Once the window holds the class allowance within
+//!   `max_requests_per_min` (default 30), a reservation is
+//!   [`Reservation::Paced`]: this account's own pacing, which frees within
+//!   the window. [`GhBudget::admit`] waits for that slot, so pacing delays a
+//!   request and never fails it; only GitHub's own limit
+//!   ([`Reservation::Limited`]) reaches a caller.
 //! - **Backoff:** a shared `backoff-until` epoch (`note_rate_limit`
 //!   parses GitHub's own headers — `retry-after`,
 //!   `x-ratelimit-remaining`/`reset` — so the governor honors GitHub's
@@ -28,7 +32,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fs2::FileExt;
 
@@ -45,6 +49,9 @@ pub const DEFAULT_MAX_REQUESTS_PER_MIN: usize = 30;
 /// the registry logged 33k failures, converged never, and undialable peers
 /// took the mesh down).
 pub const REGISTRY_FLOOR: usize = 6;
+
+/// How long one request counts against the budget, in seconds.
+const WINDOW_SECS: f64 = 60.0;
 
 /// Recovery must remain reachable when background registry traffic is saturated.
 pub const RECOVERY_FLOOR: usize = 6;
@@ -106,9 +113,26 @@ pub enum Reservation {
     /// Caller may spawn gh now. The request was recorded against the
     /// budget if it is a quota-relevant command.
     Allowed,
-    /// Caller must NOT call gh. `retry_after_secs` is how long until the
-    /// governor would allow it; `reason` is human-facing.
-    Denied {
+    /// This account's own pacing window is full for the class: a slot frees in
+    /// `ready_in_secs` (at least 1, at most the 60 s window). Our pacing, not
+    /// GitHub's refusal: [`GhBudget::admit`] waits it out and sends.
+    Paced { ready_in_secs: i64, reason: String },
+    /// GitHub limits the account (its `retry-after`, or its count reached the
+    /// floor kept for interactive use) for `retry_after_secs`. No wait inside one
+    /// call absorbs it: the caller hears it, with the wait.
+    Limited {
+        retry_after_secs: i64,
+        reason: String,
+    },
+}
+
+/// What admitting one request ends in ([`GhBudget::admit`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Admission {
+    /// Reserved: send it now.
+    Admitted,
+    /// GitHub limits the account for `retry_after_secs`: not sent.
+    Limited {
         retry_after_secs: i64,
         reason: String,
     },
@@ -174,15 +198,16 @@ impl GhBudget {
         let _lock = self.lock()?;
         let until = self.read_backoff();
         if now < until {
-            return Ok(Reservation::Denied {
+            return Ok(Reservation::Limited {
                 retry_after_secs: (until - now).ceil() as i64,
-                reason: format!("shared gh backoff active for {}s", (until - now) as i64),
+                reason: format!("GitHub limits this account for {}s", (until - now) as i64),
             });
         }
         if !is_quota_relevant(args) {
             return Ok(Reservation::Allowed);
         }
-        let count = self.recent_count(now)?;
+        let window = self.window(now)?;
+        let count = window.len();
         let limit = max_requests_per_min();
         // The floor is reserved for the REGISTRY against EVERY other class, not
         // only beacons: on 2026-09-07 a daemon's boot burst of ~20 interactive
@@ -195,22 +220,59 @@ impl GhBudget {
         // traffic cannot consume; both CLI and library use this single policy.
         let class_limit = request_limit_for(class, limit);
         if count >= class_limit {
-            return Ok(Reservation::Denied {
-                retry_after_secs: self.local_window_frees_in(now)?,
-                reason: format!(
-                    "gh request budget exceeded for {class:?} ({count}/{class_limit} of {limit} in 60s)"
-                ),
+            return Ok(Reservation::Paced {
+                // `count >= class_limit >= 1`, so the window has an oldest entry: the slot frees
+                // the instant it leaves the window.
+                ready_in_secs: (window.iter().copied().fold(f64::INFINITY, f64::min) + WINDOW_SECS
+                    - now)
+                    .ceil() as i64,
+                reason: format!("{class:?} paced ({count}/{class_limit} of {limit} in 60s)"),
             });
         }
         self.record(now)?;
         Ok(Reservation::Allowed)
     }
 
+    /// Reserve one request, waiting out this account's own pacing: a paced
+    /// reservation sleeps until the slot the governor names frees, then asks
+    /// again (another process may have taken it). Pacing therefore delays a
+    /// request, never fails it; only GitHub's own limit comes back. Blocking:
+    /// call it on a blocking thread ([`super::meter::GhMeter`] does).
+    pub fn admit(&self, args: &[String], class: GhClass) -> std::io::Result<Admission> {
+        self.admit_on(args, class, now_seconds, std::thread::sleep)
+    }
+
+    fn admit_on(
+        &self,
+        args: &[String],
+        class: GhClass,
+        mut now: impl FnMut() -> f64,
+        mut wait: impl FnMut(Duration),
+    ) -> std::io::Result<Admission> {
+        loop {
+            match self.reserve_class(args, now(), class)? {
+                Reservation::Allowed => return Ok(Admission::Admitted),
+                Reservation::Paced { ready_in_secs, .. } => {
+                    wait(Duration::from_secs(ready_in_secs.unsigned_abs()))
+                }
+                Reservation::Limited {
+                    retry_after_secs,
+                    reason,
+                } => {
+                    return Ok(Admission::Limited {
+                        retry_after_secs,
+                        reason,
+                    })
+                }
+            }
+        }
+    }
+
     /// `(used_in_last_60s, limit)`. For `airc gh budget` / tests /
     /// the churn harness's footprint assertion.
     pub fn snapshot(&self, now: f64) -> std::io::Result<(usize, usize)> {
         let _lock = self.lock()?;
-        Ok((self.recent_count(now)?, max_requests_per_min()))
+        Ok((self.window(now)?.len(), max_requests_per_min()))
     }
 
     /// Feed GitHub's OWN signal back into the governor — GitHub returns
@@ -308,19 +370,6 @@ impl GhBudget {
 
     // --- internals (file-locked state under `dir`) ---
 
-    fn local_window_frees_in(&self, now: f64) -> std::io::Result<i64> {
-        let oldest = fs::read_to_string(self.dir.join("budget.jsonl"))?
-            .lines()
-            .filter_map(|line| line.trim().parse::<f64>().ok())
-            .filter(|ts| *ts >= now - 60.0)
-            .fold(f64::INFINITY, f64::min);
-        Ok(if oldest.is_finite() {
-            ((oldest + 60.0 - now).ceil() as i64).max(1)
-        } else {
-            1
-        })
-    }
-
     fn lock(&self) -> std::io::Result<GuardLock> {
         fs::create_dir_all(&self.dir)?;
         let file = OpenOptions::new()
@@ -350,16 +399,18 @@ impl GhBudget {
         fs::rename(tmp, path)
     }
 
-    /// Count timestamps within the last 60s, rewriting the file pruned to
-    /// the window (keeps `budget.jsonl` bounded).
-    fn recent_count(&self, now: f64) -> std::io::Result<usize> {
+    /// The request timestamps still in the window at `now`, rewriting the file
+    /// pruned to them (keeps `budget.jsonl` bounded). Half-open: a request
+    /// counts for exactly [`WINDOW_SECS`] after it was sent, so the instant it
+    /// stops counting is the instant its slot frees.
+    fn window(&self, now: f64) -> std::io::Result<Vec<f64>> {
         let path = self.dir.join("budget.jsonl");
-        let cutoff = now - 60.0;
+        let cutoff = now - WINDOW_SECS;
         let kept: Vec<f64> = fs::read_to_string(&path)
             .unwrap_or_default()
             .lines()
             .filter_map(|line| line.trim().parse::<f64>().ok())
-            .filter(|ts| *ts >= cutoff)
+            .filter(|ts| *ts > cutoff)
             .collect();
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
         let mut file = File::create(&tmp)?;
@@ -367,7 +418,7 @@ impl GhBudget {
             writeln!(file, "{ts:.3}")?;
         }
         fs::rename(tmp, path)?;
-        Ok(kept.len())
+        Ok(kept)
     }
 
     fn record(&self, now: f64) -> std::io::Result<()> {
@@ -492,6 +543,67 @@ mod tests {
 
     fn gist_args() -> Vec<String> {
         vec!["api".into(), "/gists/x".into()]
+    }
+
+    /// what this catches: the governor's own pacing failing a request (a caller
+    /// told "held, retry" when its slot frees within the window loops or gives
+    /// up), and GitHub's own limit being waited out inside one call (a hang).
+    #[test]
+    fn admit_waits_out_pacing_and_returns_githubs_limit() {
+        let _env = env_guard();
+        let dir = tempfile::tempdir().expect("tmp");
+        let b = budget(dir.path());
+        let start = 1_000_000.0;
+        let cap = request_limit_for(GhClass::Interactive, max_requests_per_min());
+        for _ in 0..cap {
+            assert!(b
+                .reserve_class(&gist_args(), start, GhClass::Interactive)
+                .unwrap()
+                .allowed());
+        }
+        let clock = std::cell::Cell::new(start);
+        let mut waited = Duration::ZERO;
+        let admitted = b
+            .admit_on(
+                &gist_args(),
+                GhClass::Interactive,
+                || clock.get(),
+                |d| {
+                    waited += d;
+                    clock.set(clock.get() + d.as_secs_f64());
+                },
+            )
+            .unwrap();
+        assert_eq!(admitted, Admission::Admitted);
+        assert_eq!(
+            waited,
+            Duration::from_secs(60),
+            "waits exactly until the window frees"
+        );
+
+        fs::write(
+            dir.path().join("backoff-until"),
+            (clock.get() + 3600.0).to_string(),
+        )
+        .unwrap();
+        let limited = b
+            .admit_on(
+                &gist_args(),
+                GhClass::Interactive,
+                || clock.get(),
+                |_| panic!("GitHub's limit is never slept out inside a call"),
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                limited,
+                Admission::Limited {
+                    retry_after_secs: 3600,
+                    ..
+                }
+            ),
+            "{limited:?}"
+        );
     }
 
     #[test]
