@@ -28,7 +28,7 @@
 //! reconnect-on-drop, and renegotiation remain non-goals.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use airc_core::headers::Headers;
@@ -52,6 +52,7 @@ use webrtc::peer_connection::{
 };
 use webrtc::runtime::{channel as rtc_channel, Sender as RtcSender};
 
+use crate::webrtc_path::OwnConnection;
 use crate::webrtc_trickle::{add_remote_candidate, RemoteSignals, Trickle};
 
 use crate::error::AircError;
@@ -154,6 +155,7 @@ impl Airc {
         let (candidate_tx, candidate_rx) = mpsc::unbounded_channel::<RTCIceCandidateInit>();
         let (connected_tx, mut connected_rx) = rtc_channel::<IceOutcome>(1);
         let ice = self.ice_config();
+        let own: OwnConnection = Arc::new(OnceLock::new());
         let pc: Arc<dyn PeerConnection> = Arc::new(
             PeerConnectionBuilder::new()
                 .with_configuration(ice.rtc_configuration())
@@ -161,6 +163,7 @@ impl Airc {
                 .with_handler(Arc::new(OffererHandler {
                     airc: self.clone(),
                     remote_peer: peer_id,
+                    own: own.clone(),
                     candidate_tx,
                     connected_tx,
                 }))
@@ -170,6 +173,8 @@ impl Airc {
                 .await
                 .map_err(|error| AircError::Transport(format!("webrtc build: {error}")))?,
         );
+        // The handler's own connection, so a late state event never removes a replacement.
+        let _ = own.set(Arc::downgrade(&pc));
 
         for track in prepared_tracks.all_tracks() {
             let local_track: Arc<dyn TrackLocal> = track;
@@ -353,6 +358,7 @@ impl Airc {
         let (connected_tx, mut connected_rx) = rtc_channel::<IceOutcome>(1);
         let (channel_tx, mut channel_rx) = mpsc::channel::<Arc<dyn DataChannel>>(1);
         let ice = self.ice_config();
+        let own: OwnConnection = Arc::new(OnceLock::new());
         let mut setting_engine = SettingEngine::default();
         if !self.lan_route_live(initiator).await {
             // The offer came through the registry: stay in checking until the answer has reached the
@@ -367,6 +373,7 @@ impl Airc {
                 .with_handler(Arc::new(AnswererHandler {
                     airc: self.clone(),
                     remote_peer: initiator,
+                    own: own.clone(),
                     candidate_tx,
                     connected_tx,
                     channel_tx,
@@ -377,6 +384,8 @@ impl Airc {
                 .await
                 .map_err(|error| AircError::Transport(format!("webrtc build: {error}")))?,
         );
+        // The handler's own connection, so a late state event never removes a replacement.
+        let _ = own.set(Arc::downgrade(&pc));
 
         let mut offer = RTCSessionDescription::default();
         offer.sdp_type = RTCSdpType::Offer;
@@ -601,6 +610,7 @@ fn forward_local_candidate(
 struct OffererHandler {
     airc: Airc,
     remote_peer: PeerId,
+    own: OwnConnection,
     candidate_tx: mpsc::UnboundedSender<RTCIceCandidateInit>,
     connected_tx: RtcSender<IceOutcome>,
 }
@@ -615,6 +625,9 @@ impl PeerConnectionEventHandler for OffererHandler {
         if let Some(outcome) = IceOutcome::of(state) {
             let _ = self.connected_tx.try_send(outcome);
         }
+        self.airc
+            .observe_webrtc_path(self.remote_peer, &self.own, state)
+            .await;
     }
 
     async fn on_track(&self, track: Arc<dyn TrackRemote>) {
@@ -627,6 +640,7 @@ impl PeerConnectionEventHandler for OffererHandler {
 struct AnswererHandler {
     airc: Airc,
     remote_peer: PeerId,
+    own: OwnConnection,
     candidate_tx: mpsc::UnboundedSender<RTCIceCandidateInit>,
     connected_tx: RtcSender<IceOutcome>,
     channel_tx: mpsc::Sender<Arc<dyn DataChannel>>,
@@ -642,6 +656,9 @@ impl PeerConnectionEventHandler for AnswererHandler {
         if let Some(outcome) = IceOutcome::of(state) {
             let _ = self.connected_tx.try_send(outcome);
         }
+        self.airc
+            .observe_webrtc_path(self.remote_peer, &self.own, state)
+            .await;
     }
 
     async fn on_data_channel(&self, channel: Arc<dyn DataChannel>) {

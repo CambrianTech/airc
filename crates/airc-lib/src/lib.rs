@@ -88,6 +88,7 @@ mod udp;
 mod webrtc;
 pub mod webrtc_gist_signal;
 pub mod webrtc_media;
+mod webrtc_path;
 pub mod webrtc_signaling;
 mod webrtc_trickle;
 pub mod work;
