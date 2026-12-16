@@ -40,12 +40,7 @@ pub(crate) fn detect_lan_ip() -> Option<Ipv4Addr> {
     if in_container() {
         return None;
     }
-    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
-    socket.connect((Ipv4Addr::new(8, 8, 8, 8), 80)).ok()?;
-    match socket.local_addr().ok()?.ip() {
-        IpAddr::V4(ip) if is_routable_lan_ipv4(ip) => Some(ip),
-        IpAddr::V4(_) | IpAddr::V6(_) => None,
-    }
+    airc_lib::route_source::route_source_ipv4().filter(|ip| is_routable_lan_ipv4(*ip))
 }
 
 /// Self-healing join — detection reuses the ONE advertise-hygiene rule

@@ -41,12 +41,22 @@ const DEFAULT_STUN_URLS: &[&str] = &[
     "stun:stun.cloudflare.com:3478",
 ];
 
-/// Default gather bind: every interface, OS-assigned port.
-const DEFAULT_BIND: &str = "0.0.0.0:0";
-
 /// Loopback gather bind — same-machine only (the pre-NAT-traversal
 /// behavior, kept for tests and explicitly-local embeddings).
 const LOOPBACK_BIND: &str = "127.0.0.1:0";
+
+/// Where the ICE agent binds the UDP socket it gathers candidates on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IceBind {
+    /// The interface this host's traffic leaves from ([`crate::route_source`]), read when each
+    /// connection is built. A wildcard bind (`0.0.0.0`) announced its host candidate as
+    /// `0.0.0.0`, which no peer can dial and no router can forward to, so every connection
+    /// depended on STUN alone and none crossed a symmetric NAT (the M5 at a factory network,
+    /// 2026-12-16: "no candidate pair connected", and no router port ever opened).
+    RouteSource,
+    /// Exactly this `ip:port` (`AIRC_WEBRTC_BIND`, or loopback for hermetic tests).
+    Exact(String),
+}
 
 /// How a PeerConnection gathers ICE candidates: where to bind, and
 /// which STUN servers (if any) to learn public reflexive addresses from.
@@ -54,8 +64,8 @@ const LOOPBACK_BIND: &str = "127.0.0.1:0";
 pub struct IceConfig {
     /// `stun:host:port` URLs. Empty = host candidates only.
     pub stun_urls: Vec<String>,
-    /// UDP address the ICE agent binds for gathering.
-    pub udp_bind: String,
+    /// Where the ICE agent binds for gathering.
+    pub bind: IceBind,
 }
 
 impl IceConfig {
@@ -81,15 +91,11 @@ impl IceConfig {
                 .map(str::to_string)
                 .collect(),
         };
-        let udp_bind = match bind {
-            None => DEFAULT_BIND.to_string(),
-            Some(raw) if raw.trim().is_empty() => DEFAULT_BIND.to_string(),
-            Some(raw) => raw.trim().to_string(),
+        let bind = match bind.map(str::trim) {
+            None | Some("") => IceBind::RouteSource,
+            Some(raw) => IceBind::Exact(raw.to_string()),
         };
-        Self {
-            stun_urls,
-            udp_bind,
-        }
+        Self { stun_urls, bind }
     }
 
     /// Same-machine-only gathering: loopback bind, no STUN. The exact
@@ -98,7 +104,18 @@ impl IceConfig {
     pub fn loopback_only() -> Self {
         Self {
             stun_urls: Vec::new(),
-            udp_bind: LOOPBACK_BIND.to_string(),
+            bind: IceBind::Exact(LOOPBACK_BIND.to_string()),
+        }
+    }
+
+    /// The `ip:port` to bind for one connection, or `None` when this host has no route
+    /// (offline: there is nothing to gather on, and nothing a peer could reach).
+    pub fn udp_bind(&self) -> Option<String> {
+        match &self.bind {
+            IceBind::RouteSource => {
+                crate::route_source::route_source_ipv4().map(|ip| format!("{ip}:0"))
+            }
+            IceBind::Exact(addr) => Some(addr.clone()),
         }
     }
 
@@ -132,7 +149,7 @@ mod tests {
         // "works on my LAN, dead at the coffee shop" gap.
         let default = IceConfig::from_parts(None, None);
         assert_eq!(default.stun_urls.len(), DEFAULT_STUN_URLS.len());
-        assert_eq!(default.udp_bind, DEFAULT_BIND);
+        assert_eq!(default.bind, IceBind::RouteSource);
 
         let none = IceConfig::from_parts(Some(""), None);
         assert!(none.stun_urls.is_empty());
@@ -145,10 +162,10 @@ mod tests {
             custom.stun_urls,
             vec!["stun:relay.grid.example:3478", "stun:other:19302"]
         );
-        assert_eq!(custom.udp_bind, "192.168.1.10:0");
+        assert_eq!(custom.bind, IceBind::Exact("192.168.1.10:0".to_string()));
 
         let loopback = IceConfig::loopback_only();
         assert!(loopback.stun_urls.is_empty());
-        assert_eq!(loopback.udp_bind, LOOPBACK_BIND);
+        assert_eq!(loopback.bind, IceBind::Exact(LOOPBACK_BIND.to_string()));
     }
 }
