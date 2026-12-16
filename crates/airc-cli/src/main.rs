@@ -843,7 +843,7 @@ async fn dispatch(parsed: Cli) -> Result<(), Box<dyn std::error::Error>> {
             ),
             KnockAction::ApprovalField { field } => knock_commands::run_approval_field(&field),
             KnockAction::IdentityJson { name, state_dir } => {
-                knock_commands::run_identity_json(&name, &state_dir)
+                knock_commands::run_identity_json(&name, &state_dir).await
             }
             KnockAction::ExtractKnockerPub => knock_commands::run_extract_knocker_pub(),
             KnockAction::ExtractApproval => knock_commands::run_extract_approval(),
