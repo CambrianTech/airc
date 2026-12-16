@@ -377,3 +377,100 @@ of 340". The ladder for a peer, in order:
 The forwarder sends durable room events over every open route to a peer (LAN, datachannel, relay), and a
 closed adapter is removed when it closes, never kept and sent to. The send receipt names the route each peer
 was reached by, or "no route to <peer>", never a count of enrolled ids.
+
+## Connectivity is one algorithm: measured profiles, candidate sources, ICE as the selector (2026-12-16)
+
+The ladder above is the set of layers; this section is the algorithm that runs them, so that a node on any
+network connects with nobody choosing a layer. Measured 2026-12-16 on the M5 at a factory network (10.6.0.x)
+reaching the home nodes in another city: production ICE bound `0.0.0.0` and announced it as its host
+candidate, so rung 3 had never run on any node (no `router_port_*` line anywhere) and rung 2 worked only when
+both NATs happened to be punchable. Each layer existed; nothing decided, measured or reported which applied.
+
+**The universal form.** Off the LAN there is one decision procedure, ICE. Every layer is a *candidate
+source*, and ICE's connectivity checks pick the pair that works:
+
+| Source | Candidate | Runs when the node's profile says |
+|---|---|---|
+| Host | the route-source interface (`route_source.rs`), never a wildcard | always |
+| Reflexive | the public address STUN reports | the node is behind a NAT |
+| Router-mapped | the router's public address for a forwarded port (UPnP IGD; NAT-PMP/PCP next) | the router answers a mapping request |
+| Meeting point | a datachannel to a reachable account node that forwards room events | the pair's verdict is `NeedsMeetingPoint` |
+
+Sources are not alternatives to choose between: every applicable source runs on every connection, and its
+cost is one request or less. LAN-TCP stays ahead of ICE only because it needs no handshake.
+
+**The profile (measured, never configured).** Each node measures its own network whenever its route source
+changes (a new network) and publishes the result in its registry beacon:
+
+- `mapping`: endpoint-independent or endpoint-dependent (symmetric), from ONE socket's reflexive port at two
+  STUN servers (equal ports = independent; the factory network gave 4359 and 49106);
+- `router`: `Mapped { external }` or `Refused { reason }` (no gateway, refused, external address not public);
+- `public`: whether the route source is itself public (a cloud VM: no NAT at all);
+- `carrier_nat`: whether the reflexive address is in 100.64/10 or the router's external address is private
+  (a second NAT that no mapping can open).
+
+**The pair verdict (a pure function of two profiles).** Before any dial, both sides compute the same verdict
+from the two beacons:
+
+| A | B | Verdict |
+|---|---|---|
+| same route-source subnet | | `Lan` |
+| public, or router `Mapped` | anything | `Direct` (the other side dials in) |
+| endpoint-independent | endpoint-independent | `Punch` |
+| endpoint-dependent | endpoint-independent, router `Refused` | `Punch` (works when B's NAT filters by address only; measured per pair) |
+| endpoint-dependent | endpoint-dependent | `NeedsMeetingPoint` |
+| any pair above with no candidate that ICE connected | | `NeedsMeetingPoint` |
+| `NeedsMeetingPoint` and no reachable account node | | `NoRoute { reason }` |
+
+The verdict decides three things and nothing else: which sources a connection runs (a `NoRoute` pair stops
+dialing until either profile changes, instead of re-offering every cycle), what the send receipt says ("no
+route to <peer>: both networks are symmetric and no account node is reachable from both"), and whether a
+meeting point is sought. ICE still makes the final choice among the candidates the verdict allows, and a
+verdict that ICE contradicts (a `Punch` pair that never connects) downgrades that pair to
+`NeedsMeetingPoint` until a profile changes: the table is a prediction, and the measurement wins.
+
+**The adapter model.** The algorithm never names a layer; layers are adapters behind two contracts, one
+module each, so a configuration nobody has designed for yet arrives as one new adapter and no change to the
+algorithm:
+
+- `NetworkProbe`: interrogates one fact of this node's network and returns a typed finding (mapping
+  behaviour, router mapping, public route source, carrier NAT; later IPv6 reachability, a captive portal, a
+  UDP-blocking firewall). The profile is the set of findings; a probe that cannot answer returns `Unknown`
+  with its reason, never a guess.
+- `CandidateSource`: declares from the profile whether it applies, and gathers its candidates for one
+  connection (host, reflexive, router-mapped, meeting point; later TURN over TCP/443 for UDP-blocked
+  networks, IPv6 host).
+
+Interrogation comes first: a probe answers in one request what a failed dial would take ICE's full timeout to
+learn. Trial and error is the last resort, used only where no probe can answer (whether a symmetric NAT's
+filtering lets a given peer through), and its outcome is recorded in a pair-trial ledger keyed by the two profiles (its own owner; `proven_reach.rs` records which peers acknowledged frames, a different fact) so the same
+trial is never repeated on an unchanged pair of profiles.
+
+**No roles, no races: the gist is the coordinator.** Nothing depends on who dials first or who is "home".
+Both sides publish candidates and their profile; the verdict is symmetric in its two inputs, and ICE checks
+run in both directions, so whichever side can open a port does (a home M5 maps for travelling peers exactly as
+a home 5090 maps for a travelling M5). Every node derives the same reachability graph from the same beacons,
+so meeting points are a deterministic function of it (the reachable nodes, more than one for redundancy), never
+an election or a first-come claim; a node that goes offline drops out when its beacon's freshness lapses and
+every node re-derives. Profiles ride the beacon publishes that already happen and change only on a network
+change: this adds no gh calls.
+
+**Every gh call through the one governor.** The gist's budget is shared by every node and scope on the
+account, so a gh call spawned around the governor is always a defect: on 2026-12-16 the daemon's ungoverned
+`gh api user` probe ran each tick, and when the window filled the refusal read as "not authenticated".
+The owner already exists and is not redesigned here: `gh/governor.rs` (both of GitHub's limiters, read from
+every response's headers) and `gh/meter.rs` with `gh/reqwest_client.rs` (card 73e67eb6, the one metered path).
+The defect is callers that spawn the gh CLI around it, without headers, so the budget never sees GitHub's
+count: the registry store, gist channel, SOS, `airc gh run`, `mesh_identity.rs`, `knock_commands.rs`,
+`merger/gate.rs`. Each moves onto the existing client, and a source-hygiene ratchet fails any gh spawn outside it.
+
+**Validators.** The verdict function is exhaustive over profile pairs in a unit test. Each row runs in
+`tests/nat-lab` before it is claimed live: `cone`, `symmetric` (now with the home router answering UPnP: B
+must connect through the mapped port), `relay`, and `carrier` (a second NAT in front of a home router: the
+mapping is refused with its reason and the pair reports `NeedsMeetingPoint`). The live outliers are the M5 at
+a factory network, a hotel, and a phone hotspot (carrier NAT).
+
+**Slices, in order.** (1) The host source on the route source (#1742).
+(2) `NetworkProfile` measured on route-source change and published in the beacon. (3) The pure verdict and
+the receipt. (4) The lab's UPnP router and carrier rows. (5) NAT-PMP/PCP beside UPnP in the router source. First, ahead of
+(2): every GitHub call on the REST client, and the ratchet.
