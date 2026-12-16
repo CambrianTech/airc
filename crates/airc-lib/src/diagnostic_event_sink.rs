@@ -268,6 +268,8 @@ fn code_header_value(code: DiagnosticCode) -> &'static str {
         DiagnosticCode::PeerDialFailed => "peer_dial_failed",
         DiagnosticCode::RouterPortOpened => "router_port_opened",
         DiagnosticCode::RouterPortRefused => "router_port_refused",
+        DiagnosticCode::WebRtcConnectionDisconnected => "webrtc_connection_disconnected",
+        DiagnosticCode::WebRtcConnectionLost => "webrtc_connection_lost",
         DiagnosticCode::FrameUndeliverable => "frame_undeliverable",
         DiagnosticCode::UnknownChannelRebound => "unknown_channel_rebound",
         DiagnosticCode::ChannelNameReconverged => "channel_name_reconverged",
@@ -330,6 +332,8 @@ mod tests {
             DiagnosticCode::PeerDialFailed,
             DiagnosticCode::RouterPortOpened,
             DiagnosticCode::RouterPortRefused,
+            DiagnosticCode::WebRtcConnectionDisconnected,
+            DiagnosticCode::WebRtcConnectionLost,
         ] {
             let header = code_header_value(code);
             assert!(!header.is_empty(), "{code:?} should map to non-empty");
