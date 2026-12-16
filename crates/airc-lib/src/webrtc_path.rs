@@ -157,8 +157,11 @@ struct SelectedRoute {
 }
 
 impl SelectedRoute {
-    /// Read the selected pair from a stats report. A side the report does not carry reads
-    /// `unreported`, so the event still says which half the engine left out.
+    /// Read the selected pair from a stats report. The engine (rtc 0.20.0-alpha.1,
+    /// `handler/ice.rs`) records the pair's candidate ids raw, but registers each candidate under
+    /// `RTCLocalIceCandidate_<id>` / `RTCRemoteIceCandidate_<id>` (`peer_connection/internal.rs`),
+    /// so a side is looked up by that registered id. A side the report does not carry reads
+    /// `unreported`, so the event still names the half the engine left out.
     fn of(report: &RTCStatsReport) -> Self {
         let pair = report
             .transport()
@@ -167,31 +170,39 @@ impl SelectedRoute {
                 RTCStatsReportEntry::IceCandidatePair(pair) => Some(pair),
                 _ => None,
             });
-        let side = |id: Option<&str>| -> String {
-            let candidate = id
-                .and_then(|id| report.get(id))
-                .and_then(|entry| match entry {
-                    RTCStatsReportEntry::LocalCandidate(candidate)
-                    | RTCStatsReportEntry::RemoteCandidate(candidate) => Some(candidate),
-                    _ => None,
-                });
-            match candidate {
-                Some(candidate) => match &candidate.address {
-                    Some(address) => {
-                        format!("{} {address}:{}", candidate.candidate_type, candidate.port)
-                    }
-                    None => format!(
-                        "{} (address withheld):{}",
-                        candidate.candidate_type, candidate.port
-                    ),
-                },
-                None => "unreported".to_string(),
-            }
+        let Some(pair) = pair else {
+            return Self {
+                local: "unreported (no selected pair)".to_string(),
+                remote: "unreported (no selected pair)".to_string(),
+            };
         };
         Self {
-            local: side(pair.map(|pair| pair.local_candidate_id.as_str())),
-            remote: side(pair.map(|pair| pair.remote_candidate_id.as_str())),
+            local: side(
+                report,
+                &format!("RTCLocalIceCandidate_{}", pair.local_candidate_id),
+            ),
+            remote: side(
+                report,
+                &format!("RTCRemoteIceCandidate_{}", pair.remote_candidate_id),
+            ),
         }
+    }
+}
+
+/// One side of a selected pair as `type address:port`, from the candidate registered under `id`.
+fn side(report: &RTCStatsReport, id: &str) -> String {
+    match report.get(id) {
+        Some(
+            RTCStatsReportEntry::LocalCandidate(candidate)
+            | RTCStatsReportEntry::RemoteCandidate(candidate),
+        ) => match &candidate.address {
+            Some(address) => format!("{} {address}:{}", candidate.candidate_type, candidate.port),
+            None => format!(
+                "{} (address withheld):{}",
+                candidate.candidate_type, candidate.port
+            ),
+        },
+        _ => format!("unreported ({id})"),
     }
 }
 
