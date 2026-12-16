@@ -96,6 +96,12 @@ pub enum DiagnosticCode {
     /// an outbound route-discovery dial. Offline peers are normal mesh
     /// weather — but every failed dial attempt must be visible.
     PeerDialFailed,
+    /// A node's router forwarded a public port to a WebRTC connection's host candidate over UPnP
+    /// (`router_port.rs`), announced to the peer as a reflexive candidate.
+    RouterPortOpened,
+    /// No router port was opened for a host candidate; the field `reason` names the typed refusal
+    /// (no gateway answered, the gateway refused, or its external address is not public).
+    RouterPortRefused,
     /// Card 39d37629: an accepted inbound frame could not be routed /
     /// persisted into a bound room transcript (unknown channel, store
     /// append failure, decode failure, verification failure, or no

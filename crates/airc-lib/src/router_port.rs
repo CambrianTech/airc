@@ -24,10 +24,15 @@
 //!
 //! A network whose router does not answer (hotel and office networks usually do not), a router
 //! that refuses the mapping, and a router whose own public address is not public (a second NAT in
-//! front of it). Each is a typed [`RouterPortRefusal`], logged at debug; the connection proceeds
-//! with the candidates it already has.
+//! front of it). Each is a typed [`RouterPortRefusal`], published as a `router_port_refused`
+//! diagnostic with its reason; the connection proceeds with the candidates it already has.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+
+use airc_diagnostics::{
+    DiagnosticCode, DiagnosticComponent, DiagnosticEvent, DiagnosticSeverity, DiagnosticSink,
+};
 
 use igd_next::aio::tokio::search_gateway;
 use igd_next::{AddAnyPortError, PortMappingProtocol, SearchError, SearchOptions};
@@ -129,25 +134,51 @@ pub(crate) fn mapped_candidate(host: &RTCIceCandidate, external: SocketAddr) -> 
 }
 
 /// Open a router port for `host` if it is forwardable, and hand the mapped candidate to the
-/// handshake when the router answers. The handshake forwards it like any late candidate.
-pub(crate) fn announce(host: &RTCIceCandidate, tx: &mpsc::UnboundedSender<RTCIceCandidateInit>) {
+/// handshake when the router answers. The handshake forwards it like any late candidate. Every
+/// outcome is one diagnostic event (`router_port_opened` / `router_port_refused`), so a node's
+/// daemon log says whether its router took part in a connection.
+pub(crate) fn announce(
+    host: &RTCIceCandidate,
+    tx: &mpsc::UnboundedSender<RTCIceCandidateInit>,
+    diag: Arc<dyn DiagnosticSink>,
+) {
     let Some(local) = forwardable(host) else {
         return;
     };
     let host = host.clone();
     let tx = tx.clone();
     tokio::spawn(async move {
-        match open(local).await {
+        let refusal = match open(local).await {
             Ok(external) => match mapped_candidate(&host, external).to_json() {
                 Ok(init) => {
-                    tracing::info!(%local, %external, "router opened a port for webrtc");
+                    diag.emit(
+                        DiagnosticEvent::new(
+                            DiagnosticSeverity::Info,
+                            DiagnosticComponent::WebRtc,
+                            DiagnosticCode::RouterPortOpened,
+                            "router forwarded a public port to a webrtc host candidate",
+                        )
+                        .with_field("local", local)
+                        .with_field("external", external),
+                    );
                     // The receiver is gone only once the handshake has ended.
                     let _ = tx.send(init);
+                    return;
                 }
-                Err(error) => tracing::warn!(%error, "router-mapped candidate not encodable"),
+                Err(error) => format!("mapped candidate not encodable: {error}"),
             },
-            Err(refusal) => tracing::debug!(%local, %refusal, "no router port for webrtc"),
-        }
+            Err(refusal) => refusal.to_string(),
+        };
+        diag.emit(
+            DiagnosticEvent::new(
+                DiagnosticSeverity::Info,
+                DiagnosticComponent::WebRtc,
+                DiagnosticCode::RouterPortRefused,
+                "no router port for a webrtc host candidate",
+            )
+            .with_field("local", local)
+            .with_field("reason", refusal),
+        );
     });
 }
 
