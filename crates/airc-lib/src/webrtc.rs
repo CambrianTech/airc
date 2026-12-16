@@ -585,10 +585,11 @@ fn default_media_engine() -> Result<MediaEngine, AircError> {
 /// ([`crate::router_port`]). The receiver is gone only once the handshake has
 /// ended, when a late candidate has nowhere to go.
 fn forward_local_candidate(
+    airc: &Airc,
     tx: &mpsc::UnboundedSender<RTCIceCandidateInit>,
     event: RTCPeerConnectionIceEvent,
 ) {
-    crate::router_port::announce(&event.candidate, tx);
+    crate::router_port::announce(&event.candidate, tx, airc.diag_sink());
     match event.candidate.to_json() {
         Ok(init) => {
             let _ = tx.send(init);
@@ -607,7 +608,7 @@ struct OffererHandler {
 #[async_trait::async_trait]
 impl PeerConnectionEventHandler for OffererHandler {
     async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
-        forward_local_candidate(&self.candidate_tx, event);
+        forward_local_candidate(&self.airc, &self.candidate_tx, event);
     }
 
     async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
@@ -634,7 +635,7 @@ struct AnswererHandler {
 #[async_trait::async_trait]
 impl PeerConnectionEventHandler for AnswererHandler {
     async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
-        forward_local_candidate(&self.candidate_tx, event);
+        forward_local_candidate(&self.airc, &self.candidate_tx, event);
     }
 
     async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
