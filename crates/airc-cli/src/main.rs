@@ -23,8 +23,6 @@
 mod addressed_bridge;
 mod agent_resume;
 mod build_info;
-mod channel_gist_cli;
-mod channel_gist_commands;
 mod checkout_steward;
 mod cli;
 mod client_id;
@@ -124,7 +122,6 @@ use uuid::Uuid;
 
 use airc_core::PeerId;
 
-use channel_gist_cli::ChannelGistAction;
 use cli::{Cli, Command, PeerAction, SosAction};
 use collaboration_cli::CollaborationAction;
 use envelope_cli::EnvelopeAction;
@@ -232,9 +229,6 @@ fn exit_code(result: Result<(), Box<dyn std::error::Error>>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            if let Some(code) = channel_gist_commands::command_exit_code(error.as_ref()) {
-                return ExitCode::from(code);
-            }
             if let Some(code) = collaboration_commands::command_exit_code(error.as_ref()) {
                 return ExitCode::from(code);
             }
@@ -288,32 +282,6 @@ async fn dispatch(parsed: Cli) -> Result<(), Box<dyn std::error::Error>> {
             CollaborationAction::PrunePeers(args) => {
                 collaboration_peers::run_prune_peers(&home, args)
             }
-        },
-
-        Command::ChannelGist(args) => match args.action {
-            ChannelGistAction::Resolve {
-                channel,
-                create_if_missing,
-                require_invite,
-            } => channel_gist_commands::run_resolve(&channel, create_if_missing, require_invite),
-            ChannelGistAction::Find {
-                channel,
-                require_invite,
-            } => channel_gist_commands::run_find(&channel, require_invite),
-            ChannelGistAction::HostPreflight { channel, config } => {
-                channel_gist_commands::run_host_preflight(&channel, config.as_deref())
-            }
-            ChannelGistAction::RememberCreated {
-                channel,
-                gist_id,
-                description,
-                payload_file,
-            } => channel_gist_commands::run_remember_created(
-                &channel,
-                &gist_id,
-                &description,
-                &payload_file,
-            ),
         },
 
         Command::Identity(args) => match args.action {
