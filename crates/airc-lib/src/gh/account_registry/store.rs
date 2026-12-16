@@ -553,6 +553,14 @@ impl AccountRegistryStore for GhAccountRegistryStore {
         }
         Ok(Some(document))
     }
+
+    async fn account_login(&self) -> Result<Option<String>, AccountRegistryError> {
+        self.gists
+            .account_login()
+            .await
+            .map(Some)
+            .map_err(AccountRegistryError::from)
+    }
 }
 
 #[cfg(test)]

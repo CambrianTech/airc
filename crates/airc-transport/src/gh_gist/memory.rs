@@ -26,6 +26,8 @@ pub struct MemoryGists {
 #[derive(Default)]
 struct State {
     gists: BTreeMap<String, Gist>,
+    /// The account signed in, if any: [`MemoryGists::sign_in`].
+    login: Option<String>,
     created: u64,
     clock: u64,
     operations: Vec<String>,
@@ -50,6 +52,11 @@ impl State {
 impl MemoryGists {
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The account these gists belong to answers `login`; until then it is `AuthRequired`.
+    pub fn sign_in(&self, login: &str) {
+        self.state().login = Some(login.to_string());
     }
 
     /// A gist already on the account, as another machine published it.
@@ -195,5 +202,14 @@ impl GistClient for MemoryGists {
         state.operations.push(format!("delete {id}"));
         state.gists.remove(id);
         Ok(())
+    }
+
+    async fn account_login(&self) -> Result<String, GistError> {
+        match &self.state().login {
+            Some(login) => Ok(login.clone()),
+            None => Err(GistError::AuthRequired {
+                detail: "no account signed in".to_string(),
+            }),
+        }
     }
 }

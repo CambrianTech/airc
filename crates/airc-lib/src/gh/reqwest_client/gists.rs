@@ -302,4 +302,10 @@ impl GistClient for ReqwestGhClient {
             .await
             .map_err(|error| self.gist_error(error))
     }
+
+    async fn account_login(&self) -> Result<String, GistError> {
+        self.viewer_login()
+            .await
+            .map_err(|error| self.gist_error(error))
+    }
 }

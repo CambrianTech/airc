@@ -68,4 +68,7 @@ pub trait GistClient: Send + Sync {
 
     /// Delete gist `id`; already gone is the same outcome.
     async fn delete(&self, id: &str) -> Result<(), GistError>;
+
+    /// The login of the account these gists belong to.
+    async fn account_login(&self) -> Result<String, GistError>;
 }
