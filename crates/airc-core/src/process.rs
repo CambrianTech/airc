@@ -219,8 +219,7 @@ mod ownership_tests {
     /// The files allowed to spawn the gh CLI. Every other GitHub call goes through the metered
     /// client (`airc-lib`'s `gh::reqwest_client`), which reserves in the shared budget and reads
     /// GitHub's limits back from its headers. A spawn outside this list is a request nobody
-    /// budgeted. The list only shrinks: `sos_commands` and `channel_gist_commands` reserve on the
-    /// governor before spawning, and are the next to move onto the metered client.
+    /// budgeted. The list only shrinks.
     const GH_SPAWN_OWNERS: &[&str] = &[
         // `airc gh run --`: the governed runner itself.
         "airc-cli/src/gh_commands.rs",
@@ -228,8 +227,6 @@ mod ownership_tests {
         "airc-cli/src/gh_client.rs",
         // `gh auth token`: where the metered client gets its token.
         "airc-lib/src/gh/reqwest_client.rs",
-        "airc-cli/src/sos_commands.rs",
-        "airc-cli/src/channel_gist_commands.rs",
     ];
 
     fn rust_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -301,7 +298,6 @@ mod ownership_tests {
             include_str!("../../airc-daemon/src/auto_update.rs"),
             include_str!("../../airc-cli/src/gh_client.rs"),
             include_str!("../../airc-transport/src/gh_gist/client.rs"),
-            include_str!("../../airc-cli/src/channel_gist_commands.rs"),
             include_str!("../../airc-cli/src/client_id.rs"),
             include_str!("../../airc-cli/src/doctor/binary.rs"),
             include_str!("../../airc-cli/src/gh_commands.rs"),

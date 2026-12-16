@@ -14,13 +14,6 @@ pub(crate) fn reserve_guarded_request(
     reserve_request(args, now, GhClass::Beacon)
 }
 
-pub(crate) fn reserve_recovery_request(
-    args: &[String],
-    now: f64,
-) -> Result<(bool, String), Box<dyn Error>> {
-    reserve_request(args, now, GhClass::Recovery)
-}
-
 fn reserve_request(
     args: &[String],
     now: f64,

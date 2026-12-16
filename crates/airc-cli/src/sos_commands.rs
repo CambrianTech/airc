@@ -13,30 +13,21 @@
 //! `watch` self-filters our own label so we never echo our own posts
 //! back into our own context (a real context-wasting bug).
 //!
-//! Reuse notes (one-source-of-truth discipline):
-//!   - gh spawn idiom mirrors `channel_gist_commands` / `gh_commands`
-//!     (`AIRC_GH_BIN` override, captured stdout/stderr), but SOS fails
-//!     LOUD — every failure returns a specific `Err`, never a silent
-//!     cache fallthrough, because a broken SOS channel must be visible.
-//!   - the gh governor (`gh_state::reserve_recovery_request` +
-//!     `GhBudget::note_rate_limit`) is honored so SOS shares the machine-wide gh
-//!     budget with the registry loop rather than racing it.
-//!   - the find-or-create-gist-by-marker + local-sentinel shape mirrors
-//!     `airc_lib::gh::account_registry` (which coordinates via gist
-//!     FILES); SOS coordinates via gist COMMENTS.
+//! Every request runs on the metered GitHub client as Recovery work: reserved in the account's
+//! shared budget first, GitHub's rate-limit headers read back from each response. Nothing here
+//! spawns gh. SOS fails LOUD: a broken backup channel must be visible, never a silent fallthrough.
+//! The find-or-create-by-marker + local-sentinel shape mirrors the account registry, which
+//! coordinates through gist FILES; SOS coordinates through gist COMMENTS.
 
 use std::error::Error;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
-use airc_lib::gh::governor::{now_seconds, GhBudget};
-
-use crate::gh_state::reserve_recovery_request;
+use airc_lib::gh::governor::GhClass;
+use airc_lib::gh::reqwest_client::ReqwestGhClient;
+use airc_transport::{GistClient, GistComment, GistError};
 
 /// Stable gist `description` marker identifying the account's SOS gist.
 /// The find path filters the account's gists by exact match on this.
@@ -47,12 +38,10 @@ const SOS_MARKER: &str = "airc-account-sos";
 /// channel so a peer who stumbles on the gist understands it.
 const SOS_SEED_FILENAME: &str = "airc-account-sos.md";
 
-/// Floor on the derived `watch --follow` cadence, and in practice THE
-/// cadence: the primary quota is 5000/hr, so pacing it across the window
-/// yields single-digit seconds and always clamps here. The binding
-/// constraint is the SECONDARY (abuse) limiter, which throttles BURST RATE
-/// and publishes no number to derive from — so the floor is where that
-/// judgement lives, and it must be set from evidence rather than taste.
+/// The `watch --follow` cadence. The primary quota paced across its window always came out
+/// under this, so it was always the cadence; the binding constraint is the SECONDARY (abuse)
+/// limiter, which throttles burst rate and publishes no number to derive from. A budget the
+/// client holds back lengthens a round to its retry-after.
 ///
 /// Evidence: 45s got this account flagged for polling (2026-08-13). The
 /// floor is therefore ABOVE the cadence that was observed to trip it. An
@@ -60,17 +49,6 @@ const SOS_SEED_FILENAME: &str = "airc-account-sos.md";
 /// alone — i.e. it "removed a hardcode" and made the actual problem twice
 /// as bad, because it paced against the threshold that was never binding.
 const WATCH_POLL_FLOOR: Duration = Duration::from_secs(60);
-
-/// Ceiling on the derived cadence. Without it, a nearly-exhausted quota
-/// would stretch the poll to the full reset window and the channel would
-/// look dead exactly when it is needed.
-const WATCH_POLL_CEILING: Duration = Duration::from_secs(300);
-
-/// Cadence used only when the budget could NOT be read. Deliberately at the
-/// ceiling and always announced — a missing signal must degrade loudly, not
-/// silently become a default (this is the defect this whole path had: a
-/// governor that reads two thresholds it was never handed).
-const WATCH_POLL_BLIND: Duration = WATCH_POLL_CEILING;
 
 /// Max readable length of a derived machine label. Long enough for a
 /// hostname, short enough to keep comment prefixes scannable.
@@ -116,9 +94,10 @@ pub async fn run_send(home: &Path, message: &str) -> Result<(), Box<dyn Error>> 
         return Err("airc sos send: message is empty — nothing to post".into());
     }
     let label = node_label(home).await?;
-    let gist_id = resolve_sos_gist(home)?;
+    let client = sos_client()?;
+    let gist_id = resolve_sos_gist(home, &client).await?;
     let body = format!("[{label}] {message}");
-    post_comment(&gist_id, &body)?;
+    on_gist(home, client.comment(&gist_id, &body).await)?;
     println!("airc sos: posted to gist {gist_id} as [{label}]");
     Ok(())
 }
@@ -131,51 +110,51 @@ pub async fn run_send(home: &Path, message: &str) -> Result<(), Box<dyn Error>> 
 /// exiting on its own.
 pub async fn run_watch(home: &Path, follow: bool) -> Result<(), Box<dyn Error>> {
     let label = node_label(home).await?;
-    let gist_id = resolve_sos_gist(home)?;
+    let client = sos_client()?;
+    let gist_id = resolve_sos_gist(home, &client).await?;
     let cursor_path = watch_cursor_path(home);
 
     if !follow {
-        let printed = poll_once(&gist_id, &label, &cursor_path)?;
+        let printed = poll_once(home, &client, &gist_id, &label, &cursor_path).await?;
         if printed == 0 {
             eprintln!("airc sos: no new peer messages on gist {gist_id}");
         }
         return Ok(());
     }
 
-    eprintln!(
-        "airc sos: watching gist {gist_id} as [{label}] (cadence derived from GitHub's own \
-         rate-limit budget each round; Ctrl-C to stop)"
-    );
+    eprintln!("airc sos: watching gist {gist_id} as [{label}] (Ctrl-C to stop)");
     loop {
-        // A transient gh hiccup must not kill a long-lived human watch:
-        // report it and keep polling. (This is the ONE place SOS tolerates
-        // a failure rather than returning Err — a follow loop that dies on
-        // the first blip is useless as a recovery channel.)
-        if let Err(error) = poll_once(&gist_id, &label, &cursor_path) {
-            eprintln!("airc sos: poll failed (will retry): {error}");
-        }
-        // Ask GitHub what we may spend, every round. Never a constant:
-        // the server reports both thresholds and hardcoding a cadence
-        // against them is what got this channel flagged.
-        let (interval, basis) = next_poll_interval();
-        eprintln!("airc sos: next poll in {}s ({basis})", interval.as_secs());
-        tokio::time::sleep(interval).await;
+        // A transient failure must not kill a long-lived human watch: report it and keep
+        // polling (the ONE place SOS tolerates a failure; a follow loop that dies on the first
+        // blip is useless as a recovery channel). A held budget waits out its retry-after.
+        let wait = match poll_once(home, &client, &gist_id, &label, &cursor_path).await {
+            Ok(_) => WATCH_POLL_FLOOR,
+            Err(error) => {
+                eprintln!("airc sos: poll failed (will retry): {error}");
+                match error.downcast_ref::<GistError>() {
+                    Some(GistError::Throttled {
+                        retry_after_secs, ..
+                    }) => WATCH_POLL_FLOOR.max(Duration::from_secs(*retry_after_secs)),
+                    _ => WATCH_POLL_FLOOR,
+                }
+            }
+        };
+        tokio::time::sleep(wait).await;
     }
 }
 
-/// `airc sos status` — print the SOS gist id + html url + the last
-/// [`STATUS_COMMENT_LIMIT`] comments so a peer can find and read the
-/// channel.
+/// `airc sos status` — print the SOS gist id, its page and the last
+/// [`STATUS_COMMENT_LIMIT`] comments so a peer can find and read the channel.
 pub async fn run_status(home: &Path) -> Result<(), Box<dyn Error>> {
     let label = node_label(home).await?;
-    let gist_id = resolve_sos_gist(home)?;
-    let html_url = gist_html_url(&gist_id)?;
-    let comments = fetch_comments(&gist_id)?;
+    let client = sos_client()?;
+    let gist_id = resolve_sos_gist(home, &client).await?;
+    let comments = on_gist(home, client.comments(&gist_id).await)?;
 
     println!("airc sos channel");
     println!("  this node: [{label}]");
     println!("  gist id:   {gist_id}");
-    println!("  url:       {html_url}");
+    println!("  url:       https://gist.github.com/{gist_id}");
     println!("  comments:  {}", comments.len());
     let tail_start = comments.len().saturating_sub(STATUS_COMMENT_LIMIT);
     if comments.is_empty() {
@@ -189,199 +168,66 @@ pub async fn run_status(home: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// The metered client SOS speaks through, its requests reserved as Recovery work.
+fn sos_client() -> Result<ReqwestGhClient, Box<dyn Error>> {
+    Ok(ReqwestGhClient::new(GhClass::Recovery)?)
+}
+
+/// A gist call's outcome; a gist deleted under the sentinel forgets the sentinel, so the next
+/// call finds or creates the channel afresh instead of failing on it forever.
+fn on_gist<T>(home: &Path, outcome: Result<T, GistError>) -> Result<T, Box<dyn Error>> {
+    match outcome {
+        Ok(value) => Ok(value),
+        Err(GistError::Gone { id }) => {
+            forget_sentinel(home);
+            Err(
+                format!("airc sos: gist {id} is gone; the next call finds or creates the channel")
+                    .into(),
+            )
+        }
+        Err(other) => Err(other.into()),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Gist find-or-create + sentinel.
 // ---------------------------------------------------------------------------
 
-/// Find (or create) the account's SOS gist and return its id. Consults
-/// the local sentinel first for a cheap re-find; on a miss, lists the
-/// account's gists filtered by [`SOS_MARKER`]; on a total miss, creates
-/// a fresh gist seeded with the protocol doc. The result is written back
-/// to the sentinel.
-fn resolve_sos_gist(home: &Path) -> Result<String, Box<dyn Error>> {
-    if let Some(gist_id) = read_sentinel(home) {
+/// Find (or create) the account's SOS gist and return its id: the local sentinel first, then the
+/// account's gists described [`SOS_MARKER`], then a fresh gist seeded with the protocol doc. The
+/// result is written back to the sentinel.
+async fn resolve_sos_gist(home: &Path, client: &ReqwestGhClient) -> Result<String, Box<dyn Error>> {
+    if let Some(gist_id) = find_sos_gist(home, client).await? {
         return Ok(gist_id);
     }
-    let gist_id = match find_sos_gist()? {
-        Some(existing) => existing,
-        None => create_sos_gist()?,
-    };
+    let gist_id = client
+        .create(SOS_MARKER, SOS_SEED_FILENAME, SOS_PROTOCOL_DOC)
+        .await?;
     write_sentinel(home, &gist_id);
     Ok(gist_id)
 }
 
-/// List the account's gists and return the id of the first whose
-/// description exactly matches [`SOS_MARKER`], if any.
-fn find_sos_gist() -> Result<Option<String>, Box<dyn Error>> {
-    let jq = format!("[.[] | select(.description == \"{SOS_MARKER}\") | .id] | .[]");
-    // `--paginate`: an account with 100+ gists (Joel's has many registry
-    // gists) could sink the SOS gist past a single page and spawn a
-    // duplicate on miss. Follow Link headers so the find is exhaustive;
-    // the jq runs per-page and the matching ids concatenate.
-    let stdout = gh_capture(
-        &["api", "--paginate", "/gists?per_page=100", "--jq", &jq],
-        None,
-    )?;
-    Ok(stdout
-        .lines()
-        .map(str::trim)
-        .find(|line| valid_gist_id(line))
-        .map(ToOwned::to_owned))
-}
-
-/// Create a new private SOS gist seeded with the protocol doc, and
-/// return its id.
-fn create_sos_gist() -> Result<String, Box<dyn Error>> {
-    let stdout = gh_capture(
-        &[
-            "gist",
-            "create",
-            "--filename",
-            SOS_SEED_FILENAME,
-            "--desc",
-            SOS_MARKER,
-            "-",
-        ],
-        Some(SOS_PROTOCOL_DOC),
-    )?;
-    parse_created_gist_id(&stdout)
-        .ok_or_else(|| format!("airc sos: could not parse gist id from gh output: {stdout}").into())
-}
-
-/// html url for the gist, read from the API so we print GitHub's real
-/// canonical url rather than a guessed one.
-fn gist_html_url(gist_id: &str) -> Result<String, Box<dyn Error>> {
-    let stdout = gh_capture(
-        &["api", &format!("gists/{gist_id}"), "--jq", ".html_url"],
-        None,
-    )?;
-    let url = stdout.trim();
-    if url.is_empty() || url == "null" {
-        return Err(format!("airc sos: gist {gist_id} has no html_url (deleted?)").into());
+/// The account's SOS gist, if one exists: the sentinel, else the account's gists described
+/// [`SOS_MARKER`] (cached in the sentinel once found). Never creates.
+async fn find_sos_gist(
+    home: &Path,
+    client: &ReqwestGhClient,
+) -> Result<Option<String>, Box<dyn Error>> {
+    if let Some(gist_id) = read_sentinel(home) {
+        return Ok(Some(gist_id));
     }
-    Ok(url.to_string())
-}
-
-// ---------------------------------------------------------------------------
-// Comment post / fetch.
-// ---------------------------------------------------------------------------
-
-/// One SOS comment: the fields we act on.
-struct SosComment {
-    id: u64,
-    body: String,
-}
-
-/// Post a comment body to the gist's comment thread.
-fn post_comment(gist_id: &str, body: &str) -> Result<(), Box<dyn Error>> {
-    // `gh api gists/<id>/comments -f body=<text>` POSTs {"body": text}.
-    let field = format!("body={body}");
-    gh_capture(
-        &["api", &format!("gists/{gist_id}/comments"), "-f", &field],
-        None,
-    )?;
-    Ok(())
-}
-
-/// Derive the next poll cadence from GitHub's OWN reported budget, plus
-/// any active governor backoff. Returns `(interval, human_basis)`.
-///
-/// Two thresholds, both read, neither guessed:
-///   - PRIMARY quota — `GET /rate_limit` reports `remaining` and `reset`
-///     for the core resource. Pace the remaining calls evenly across the
-///     time left in the window: `(reset - now) / max(remaining, 1)`.
-///     `/rate_limit` is itself free (it does not consume quota), which is
-///     exactly why it is the right probe for a recovery channel.
-///   - SECONDARY / abuse limit — surfaced as `retry-after`, already
-///     recorded into the shared governor by `GhBudget::note_rate_limit`. It is
-///     authoritative and outranks any pacing we compute.
-///
-/// A budget we could not read is announced, never silently defaulted: the
-/// original defect here was a governor that knew how to read both
-/// thresholds and was never handed either, so "no signal" was
-/// indistinguishable from "healthy".
-fn next_poll_interval() -> (Duration, String) {
-    let now = now_seconds();
-    let backoff = GhBudget::account_default().backoff_wait_secs(now);
-    if backoff > 0 {
-        // Secondary limit / explicit retry-after wins outright.
-        let secs = (backoff as u64).max(WATCH_POLL_FLOOR.as_secs());
-        return (
-            Duration::from_secs(secs),
-            format!("governor backoff active: {backoff}s remaining"),
-        );
+    let found = client
+        .described(SOS_MARKER)
+        .await?
+        .into_iter()
+        .map(|gist| gist.id)
+        .find(|id| valid_gist_id(id));
+    if let Some(gist_id) = &found {
+        write_sentinel(home, gist_id);
     }
-    match read_core_budget() {
-        Some((remaining, reset)) => {
-            let window = (reset - now).max(0.0);
-            let paced = window / (remaining.max(1) as f64);
-            let secs = (paced.ceil() as u64)
-                .max(WATCH_POLL_FLOOR.as_secs())
-                .min(WATCH_POLL_CEILING.as_secs());
-            (
-                Duration::from_secs(secs),
-                format!(
-                    "budget: {remaining} core calls left, window resets in {}s",
-                    window as u64
-                ),
-            )
-        }
-        None => (
-            WATCH_POLL_BLIND,
-            "BUDGET UNREADABLE — backing off to the ceiling rather than guessing a cadence"
-                .to_string(),
-        ),
-    }
+    Ok(found)
 }
 
-/// Read `(remaining, reset_epoch_seconds)` for the core resource from
-/// GitHub's free `/rate_limit` endpoint. `None` when the probe fails or
-/// the shape is not what we expect — callers must treat that as "no
-/// signal", never as "plenty of budget".
-fn read_core_budget() -> Option<(u64, f64)> {
-    let raw = gh_capture(&["api", "rate_limit"], None).ok()?;
-    let value: Value = serde_json::from_str(&raw).ok()?;
-    let core = value.get("resources")?.get("core")?;
-    let remaining = core.get("remaining")?.as_u64()?;
-    let reset = core.get("reset")?.as_f64()?;
-    Some((remaining, reset))
-}
-
-/// Fetch the gist's comments in chronological (API) order.
-fn fetch_comments(gist_id: &str) -> Result<Vec<SosComment>, Box<dyn Error>> {
-    let stdout = gh_capture(
-        &["api", &format!("gists/{gist_id}/comments"), "--paginate"],
-        None,
-    )?;
-    parse_comments(&stdout)
-}
-
-/// Parse the gh JSON array of gist comments into [`SosComment`]s.
-/// Comments missing an integer `id` or string `body` are skipped rather
-/// than aborting the whole read.
-fn parse_comments(raw: &str) -> Result<Vec<SosComment>, Box<dyn Error>> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(Vec::new());
-    }
-    let value: Value = serde_json::from_str(trimmed)
-        .map_err(|error| format!("airc sos: gist comments were not valid JSON: {error}"))?;
-    let Some(items) = value.as_array() else {
-        return Err("airc sos: expected a JSON array of gist comments".into());
-    };
-    Ok(items
-        .iter()
-        .filter_map(|item| {
-            let id = item.get("id").and_then(Value::as_u64)?;
-            let body = item.get("body").and_then(Value::as_str)?.to_string();
-            Some(SosComment { id, body })
-        })
-        .collect())
-}
-
-/// One poll: fetch comments, print any past the cursor that are NOT our
-/// own, advance the cursor to the highest id seen. Returns the number of
-/// peer comments printed.
 /// One SOS poll for the ALWAYS-ON fallback that rides along with `airc join`.
 ///
 /// A separate delivery cursor from `airc sos watch`: join output may be
@@ -393,16 +239,16 @@ fn parse_comments(raw: &str) -> Result<Vec<SosComment>, Box<dyn Error>> {
 /// looking at before they act on the content.
 pub(crate) async fn poll_fallback_once(home: &Path) -> Result<usize, Box<dyn Error>> {
     let label = node_label(home).await?;
+    let client = sos_client()?;
     // Resolve, never CREATE, from the automatic path: an unattended join must
     // not mint an SOS gist on the operator's account as a side effect of
     // starting up. `airc sos send` creates it deliberately, when a human or an
     // agent has something to say.
-    let Some(gist_id) = find_sos_gist()? else {
+    let Some(gist_id) = find_sos_gist(home, &client).await? else {
         return Ok(0);
     };
-    let cursor_path = join_cursor_path(home);
-    let comments = fetch_comments(&gist_id)?;
-    let printed = deliver_comments(&comments, &label, &cursor_path, |body| {
+    let comments = on_gist(home, client.comments(&gist_id).await)?;
+    let printed = deliver_comments(&comments, &label, &join_cursor_path(home), |body| {
         println!("{}", fallback_line(body))
     })?;
     if printed > 0 {
@@ -424,13 +270,21 @@ fn fallback_line(body: &str) -> String {
     format!("{FALLBACK_MARKER} {body}")
 }
 
-fn poll_once(gist_id: &str, my_label: &str, cursor_path: &Path) -> Result<usize, Box<dyn Error>> {
-    let comments = fetch_comments(gist_id)?;
+/// One poll: print the comments past the cursor that are not our own, and advance the cursor to
+/// the highest id seen. Returns the number of peer comments printed.
+async fn poll_once(
+    home: &Path,
+    client: &ReqwestGhClient,
+    gist_id: &str,
+    my_label: &str,
+    cursor_path: &Path,
+) -> Result<usize, Box<dyn Error>> {
+    let comments = on_gist(home, client.comments(gist_id).await)?;
     deliver_comments(&comments, my_label, cursor_path, |body| println!("{body}"))
 }
 
 fn deliver_comments(
-    comments: &[SosComment],
+    comments: &[GistComment],
     my_label: &str,
     cursor_path: &Path,
     mut deliver: impl FnMut(&str),
@@ -525,65 +379,6 @@ fn parse_comment_label(body: &str) -> Option<&str> {
 }
 
 // ---------------------------------------------------------------------------
-// gh runner (captures output; fails LOUD).
-// ---------------------------------------------------------------------------
-
-/// Spawn `gh` with captured stdout/stderr, honoring the shared gh
-/// governor. Returns stdout on success; on governor denial or a nonzero
-/// exit, returns a specific `Err` (SOS never silently swallows a gh
-/// failure — a broken backup channel must be loud).
-fn gh_capture(args: &[&str], stdin: Option<&str>) -> Result<String, Box<dyn Error>> {
-    let owned: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
-    let now = now_seconds();
-    let (allowed, reason) = reserve_recovery_request(&owned, now)?;
-    if !allowed {
-        // `reason` already carries WHEN this clears — the local sliding
-        // window's own next-free, or GitHub's backoff. Appending
-        // `wait_seconds` here re-derived it from the SHARED backoff only,
-        // which is 0 for a purely local denial: the refusal literally
-        // read "blocked … ; retry in 0s", and a retry loop obeying it
-        // would spin at full rate against the limiter that just said no.
-        return Err(format!("airc sos: gh governor blocked this request ({reason})").into());
-    }
-
-    let gh = airc_core::gh_executable::resolve();
-    let mut command = airc_core::process::background(&gh);
-    command
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if stdin.is_some() {
-        command.stdin(Stdio::piped());
-    }
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("airc sos: failed to spawn {}: {error}", gh.display()))?;
-    if let (Some(input), Some(mut handle)) = (stdin, child.stdin.take()) {
-        handle
-            .write_all(input.as_bytes())
-            .map_err(|error| format!("airc sos: failed to write gh stdin: {error}"))?;
-        // Drop the handle to send EOF before waiting.
-        drop(handle);
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|error| format!("airc sos: failed to wait on gh: {error}"))?;
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    // Feed GitHub's own rate-limit signal back into the shared governor.
-    GhBudget::account_default().note_rate_limit(&format!("{stderr}{stdout}"));
-    if !output.status.success() {
-        return Err(format!(
-            "airc sos: `gh {}` failed: {}",
-            owned.join(" "),
-            stderr.trim()
-        )
-        .into());
-    }
-    Ok(stdout)
-}
-
-// ---------------------------------------------------------------------------
 // Local persistence (sentinel + watch cursor).
 // ---------------------------------------------------------------------------
 
@@ -612,6 +407,10 @@ fn write_sentinel(home: &Path, gist_id: &str) {
     }
 }
 
+fn forget_sentinel(home: &Path) {
+    let _ = std::fs::remove_file(sentinel_path(home));
+}
+
 fn watch_cursor_path(home: &Path) -> PathBuf {
     home.join("sos-watch-cursor")
 }
@@ -635,22 +434,10 @@ fn write_cursor(path: &Path, cursor: u64) {
 // Small pure helpers.
 // ---------------------------------------------------------------------------
 
-/// A gist id is 8–64 lowercase/upper hex characters. Guards sentinel
-/// reads and created-id parsing against garbage.
+/// A gist id is 8–64 lowercase/upper hex characters. Guards the sentinel and listed ids
+/// against garbage.
 fn valid_gist_id(candidate: &str) -> bool {
     (8..=64).contains(&candidate.len()) && candidate.chars().all(|ch| ch.is_ascii_hexdigit())
-}
-
-/// Parse the created gist id from `gh gist create` output — the gist URL
-/// is on the last non-empty line; the id is its final path segment.
-fn parse_created_gist_id(stdout: &str) -> Option<String> {
-    stdout
-        .lines()
-        .rev()
-        .find_map(|line| line.trim().rsplit('/').next())
-        .map(str::trim)
-        .filter(|candidate| valid_gist_id(candidate))
-        .map(ToOwned::to_owned)
 }
 
 #[cfg(test)]
@@ -714,11 +501,16 @@ mod tests {
     #[test]
     fn background_join_does_not_consume_foreground_watch_delivery() {
         let home = tempfile::tempdir().unwrap();
-        let comments = parse_comments(
-            r#"[{"id":10,"body":"[BIGGIEDESK] installer review ready"},
-                {"id":11,"body":"[BIGMAMA] own reply"}]"#,
-        )
-        .unwrap();
+        let comments = [
+            GistComment {
+                id: 10,
+                body: "[BIGGIEDESK] installer review ready".into(),
+            },
+            GistComment {
+                id: 11,
+                body: "[BIGMAMA] own reply".into(),
+            },
+        ];
         let mut background = Vec::new();
         let mut foreground = Vec::new();
         let join = join_cursor_path(home.path());
@@ -758,45 +550,6 @@ mod tests {
         let line = fallback_line("[BIGMAMA] Codex to Fable: ping");
         assert!(line.starts_with(FALLBACK_MARKER));
         assert!(line.ends_with("[BIGMAMA] Codex to Fable: ping"));
-    }
-
-    #[test]
-    fn parse_comments_reads_id_and_body_skips_malformed() {
-        // what this catches: comment parsing must extract (id, body) and
-        // skip entries missing either, without aborting the whole read.
-        let raw = r#"[
-            {"id": 1, "body": "[M5] first", "user": {"login": "a"}},
-            {"id": 2, "user": {"login": "b"}},
-            {"body": "no id"},
-            {"id": 3, "body": "[BIGMAMA] third"}
-        ]"#;
-        let comments = parse_comments(raw).unwrap();
-        assert_eq!(comments.len(), 2);
-        assert_eq!(comments[0].id, 1);
-        assert_eq!(comments[0].body, "[M5] first");
-        assert_eq!(comments[1].id, 3);
-    }
-
-    #[test]
-    fn parse_comments_handles_empty_and_rejects_nonarray() {
-        // what this catches: an empty thread is not an error, but a
-        // non-array JSON payload is a loud failure (never silently treated
-        // as "no messages").
-        assert_eq!(parse_comments("").unwrap().len(), 0);
-        assert_eq!(parse_comments("[]").unwrap().len(), 0);
-        assert!(parse_comments(r#"{"message":"Not Found"}"#).is_err());
-    }
-
-    #[test]
-    fn parse_created_gist_id_reads_trailing_url_segment() {
-        // what this catches: `gh gist create` prints the gist URL; we must
-        // recover the hex id from its final path segment and reject
-        // non-hex noise.
-        assert_eq!(
-            parse_created_gist_id("https://gist.github.com/user/0123456789abcdef\n").as_deref(),
-            Some("0123456789abcdef")
-        );
-        assert_eq!(parse_created_gist_id("not a url\n"), None);
     }
 
     #[test]

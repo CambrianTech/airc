@@ -46,6 +46,14 @@ impl GistRead {
     }
 }
 
+/// One comment on a gist. Ids rise with time, so a reader keeps the highest it has seen as its
+/// cursor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GistComment {
+    pub id: u64,
+    pub body: String,
+}
+
 #[async_trait]
 pub trait GistClient: Send + Sync {
     /// The account's most recent gists whose description is `description`.
@@ -71,4 +79,11 @@ pub trait GistClient: Send + Sync {
 
     /// The login of the account these gists belong to.
     async fn account_login(&self) -> Result<String, GistError>;
+
+    /// Every comment on gist `id`, oldest first. A gist that does not exist is
+    /// `GistError::Gone`.
+    async fn comments(&self, id: &str) -> Result<Vec<GistComment>, GistError>;
+
+    /// Add a comment to gist `id`. A gist that does not exist is `GistError::Gone`.
+    async fn comment(&self, id: &str, body: &str) -> Result<(), GistError>;
 }

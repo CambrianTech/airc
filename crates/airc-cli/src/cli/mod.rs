@@ -16,7 +16,6 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use airc_lib::PeerSpec;
 
-use crate::channel_gist_cli::ChannelGistArgs;
 use crate::collaboration_cli::CollaborationArgs;
 use crate::envelope_cli::EnvelopeArgs;
 use crate::gh_cli::GhArgs;
@@ -134,9 +133,6 @@ pub enum Command {
 
     /// Inspect collaboration health during Rust cutover.
     Collaboration(CollaborationArgs),
-
-    /// Resolve channel-to-gist discovery state during Rust cutover.
-    ChannelGist(ChannelGistArgs),
 
     /// Identity and whois helpers during Rust cutover.
     Identity(IdentityArgs),

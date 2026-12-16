@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 
 use airc_transport::gh_gist::parts;
-use airc_transport::{DescribedGist, GistClient, GistError, GistRead};
+use airc_transport::{DescribedGist, GistClient, GistComment, GistError, GistRead};
 
 use super::*;
 
@@ -265,6 +265,67 @@ impl ReqwestGhClient {
     }
 }
 
+impl ReqwestGhClient {
+    /// Gist `id`'s comments, page by page until a short page; a missing gist is `Gone`.
+    async fn gist_comments(&self, id: &str) -> Result<Vec<GistComment>, GistError> {
+        let mut comments = Vec::new();
+        let mut page = 1u32;
+        loop {
+            let url = format!(
+                "{}/gists/{id}/comments?per_page={GIST_PAGE}&page={page}",
+                self.api_base
+            );
+            let response = self
+                .send_authed(reqwest::Method::GET, &url, NO_BODY)
+                .await
+                .map_err(|error| self.gist_error(error))?;
+            let status = response.status();
+            if status == reqwest::StatusCode::NOT_FOUND {
+                return Err(GistError::Gone { id: id.to_string() });
+            }
+            if !status.is_success() {
+                return Err(self.gist_error(self.http_error_status(status, response).await));
+            }
+            let listed: Vec<CommentBody> = response
+                .json()
+                .await
+                .map_err(|error| self.gist_error(map_reqwest_error(error)))?;
+            let full = listed.len() == GIST_PAGE as usize;
+            comments.extend(listed.into_iter().map(|comment| GistComment {
+                id: comment.id,
+                body: comment.body,
+            }));
+            if !full {
+                return Ok(comments);
+            }
+            page += 1;
+        }
+    }
+
+    async fn gist_comment(&self, id: &str, body: &str) -> Result<(), GistError> {
+        let url = format!("{}/gists/{id}/comments", self.api_base);
+        let payload = serde_json::json!({ "body": body });
+        let response = self
+            .send_authed(reqwest::Method::POST, &url, Some(&payload))
+            .await
+            .map_err(|error| self.gist_error(error))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(GistError::Gone { id: id.to_string() });
+        }
+        if !status.is_success() {
+            return Err(self.gist_error(self.http_error_status(status, response).await));
+        }
+        Ok(())
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct CommentBody {
+    id: u64,
+    body: String,
+}
+
 #[async_trait]
 impl GistClient for ReqwestGhClient {
     async fn described(&self, description: &str) -> Result<Vec<DescribedGist>, GistError> {
@@ -307,5 +368,13 @@ impl GistClient for ReqwestGhClient {
         self.viewer_login()
             .await
             .map_err(|error| self.gist_error(error))
+    }
+
+    async fn comments(&self, id: &str) -> Result<Vec<GistComment>, GistError> {
+        self.gist_comments(id).await
+    }
+
+    async fn comment(&self, id: &str, body: &str) -> Result<(), GistError> {
+        self.gist_comment(id, body).await
     }
 }
