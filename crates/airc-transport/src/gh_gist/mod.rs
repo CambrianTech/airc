@@ -6,6 +6,7 @@ mod client;
 mod error;
 #[cfg(any(test, feature = "test-fixtures"))]
 mod memory;
+pub mod parts;
 
 pub use client::{DescribedGist, GistClient, GistRead};
 pub use error::GistError;

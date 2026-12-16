@@ -544,7 +544,7 @@ mod on_gists {
             now() - 1_000,
             "https://live.example.test",
         );
-        gists.seed_oversized("huge", REGISTRY_DESCRIPTION, "airc-mesh-huge.json");
+        gists.seed_partial("huge", REGISTRY_DESCRIPTION, "airc-mesh-huge.json");
         seed(
             &gists,
             "g1",

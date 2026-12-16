@@ -36,8 +36,8 @@ struct Gist {
     description: String,
     files: BTreeMap<String, String>,
     updated_at: String,
-    /// GitHub would serve its files truncated (over 1 MB).
-    oversized: bool,
+    /// GitHub would serve it truncated, or its parts are not all present.
+    partial: bool,
 }
 
 impl State {
@@ -62,13 +62,13 @@ impl MemoryGists {
                 description: description.to_string(),
                 files: [(filename.to_string(), content.to_string())].into(),
                 updated_at,
-                oversized: false,
+                partial: false,
             },
         );
     }
 
-    /// A gist on the account whose file is over 1 MB, which GitHub serves truncated.
-    pub fn seed_oversized(&self, id: &str, description: &str, filename: &str) {
+    /// A gist on the account whose document cannot be read whole (truncated, or a part missing).
+    pub fn seed_partial(&self, id: &str, description: &str, filename: &str) {
         let mut state = self.state();
         let updated_at = state.tick();
         state.gists.insert(
@@ -77,7 +77,7 @@ impl MemoryGists {
                 description: description.to_string(),
                 files: [(filename.to_string(), String::new())].into(),
                 updated_at,
-                oversized: true,
+                partial: true,
             },
         );
     }
@@ -128,7 +128,7 @@ impl GistClient for MemoryGists {
         let mut state = self.state();
         state.operations.push(format!("read {id}"));
         Ok(match state.gists.get(id) {
-            Some(gist) if gist.oversized => GistRead::Oversized {
+            Some(gist) if gist.partial => GistRead::Partial {
                 filenames: gist.files.keys().cloned().collect(),
             },
             Some(gist) => GistRead::Found {
@@ -162,7 +162,7 @@ impl GistClient for MemoryGists {
             .get_mut(id)
             .ok_or_else(|| GistError::Gone { id: id.to_string() })?;
         gist.files.insert(filename.to_string(), content.to_string());
-        gist.oversized = false;
+        gist.partial = false;
         gist.updated_at = updated_at;
         Ok(())
     }
@@ -184,7 +184,7 @@ impl GistClient for MemoryGists {
                 description: description.to_string(),
                 files: [(filename.to_string(), content.to_string())].into(),
                 updated_at,
-                oversized: false,
+                partial: false,
             },
         );
         Ok(id)

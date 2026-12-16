@@ -18,15 +18,16 @@ pub struct DescribedGist {
     pub updated_at: String,
 }
 
-/// A gist read by id: its files by name, or gone (deleted, or never existed).
+/// A gist read by id: its documents by logical name (a document stored in parts is joined, see
+/// [`super::parts`]), partial, or gone (deleted, or never existed).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GistRead {
     Found {
         files: BTreeMap<String, String>,
     },
-    /// GitHub serves these files cut at 1 MB (`truncated`), so their content is never read short.
-    /// A registry document never reaches 1 MB: such a gist is not one, and a reader skips it.
-    Oversized {
+    /// These documents cannot be read whole: GitHub served a file truncated, or a document's
+    /// parts are not all present. Never read short; a reader skips the gist.
+    Partial {
         filenames: Vec<String>,
     },
     Gone,
@@ -40,7 +41,7 @@ impl GistRead {
                 .iter()
                 .next()
                 .map(|(name, content)| (name.as_str(), content.as_str())),
-            Self::Oversized { .. } | Self::Gone => None,
+            Self::Partial { .. } | Self::Gone => None,
         }
     }
 }
@@ -52,10 +53,12 @@ pub trait GistClient: Send + Sync {
 
     async fn read(&self, id: &str) -> Result<GistRead, GistError>;
 
-    /// Set `filename`'s content in gist `id`; a gist that does not exist is `GistError::Gone`.
+    /// Set document `filename` in gist `id`, in parts when it is larger than GitHub serves whole;
+    /// the parts of its previous version that this write does not replace are deleted. A gist that
+    /// does not exist is `GistError::Gone`.
     async fn write_file(&self, id: &str, filename: &str, content: &str) -> Result<(), GistError>;
 
-    /// Create a secret gist holding one file; its id.
+    /// Create a secret gist holding one document (in parts when large); its id.
     async fn create(
         &self,
         description: &str,

@@ -322,7 +322,7 @@ impl GhAccountRegistryStore {
                 None => GistProbe::Gone,
             },
             // Still ours to edit in place: a write replaces the oversized content.
-            GistRead::Oversized { filenames } => match filenames.into_iter().next() {
+            GistRead::Partial { filenames } => match filenames.into_iter().next() {
                 Some(filename) => GistProbe::Found(filename),
                 None => GistProbe::Gone,
             },

@@ -591,25 +591,44 @@ mod gists {
     async fn a_404_is_gone_for_reads_and_writes() {
         let (base, server) = scripted_server(vec![
             (404, r#"{"message":"Not Found"}"#),
+            (
+                200,
+                r#"{"files":{"f.json":{"content":"{}","truncated":false}}}"#,
+            ),
+            (404, r#"{"message":"Not Found"}"#),
             (404, r#"{"message":"Not Found"}"#),
         ])
         .await;
         let client = ReqwestGhClient::for_test(base, "fixture-token".into()).unwrap();
         assert_eq!(client.read("dead").await.unwrap(), GistRead::Gone);
+        assert!(matches!(
+            client.read("live").await,
+            Ok(GistRead::Found { .. })
+        ));
+        match client.write_file("live", "f.json", "{\"v\":2}").await {
+            Err(GistError::Gone { id }) => assert_eq!(id, "live"),
+            other => panic!("test: expected Gone, got {other:?}"),
+        }
+        // A write to a gist this client has not read learns its files first; gone there is Gone.
         match client.write_file("dead", "f.json", "{}").await {
             Err(GistError::Gone { id }) => assert_eq!(id, "dead"),
             other => panic!("test: expected Gone, got {other:?}"),
         }
         let requests = join_server(server).await;
         assert!(
-            requests[1].starts_with("PATCH /gists/dead "),
+            requests[2].starts_with("PATCH /gists/live "),
             "{}",
-            requests[1]
+            requests[2]
         );
         assert!(
-            requests[1].contains(r#""f.json":{"content":"{}"}"#),
+            requests[2].contains(r#""f.json":{"content":"{\"v\":2}"}"#),
             "{}",
-            requests[1]
+            requests[2]
+        );
+        assert!(
+            requests[3].starts_with("GET /gists/dead "),
+            "{}",
+            requests[3]
         );
     }
 
@@ -624,10 +643,39 @@ mod gists {
         .await;
         let client = ReqwestGhClient::for_test(base, "fixture-token".into()).unwrap();
         match client.read("big").await {
-            Ok(GistRead::Oversized { filenames }) => assert_eq!(filenames, vec!["big.json"]),
-            other => panic!("test: expected Oversized, got {other:?}"),
+            Ok(GistRead::Partial { filenames }) => assert_eq!(filenames, vec!["big.json"]),
+            other => panic!("test: expected Partial, got {other:?}"),
         }
         join_server(server).await;
+    }
+
+    // what this catches: a document read from parts out of order or short, and a rewrite that
+    // leaves the previous version's parts behind (the gist grows, a reader meets two part sets).
+    #[tokio::test]
+    async fn a_parted_document_reads_joined_and_a_rewrite_deletes_its_old_parts() {
+        let (base, server) = scripted_server(vec![
+            (
+                200,
+                r#"{"files":{"r.json.part-2-of-2":{"content":"bc","truncated":false},"r.json.part-1-of-2":{"content":"a","truncated":false}}}"#,
+            ),
+            (200, "{}"),
+        ])
+        .await;
+        let client = ReqwestGhClient::for_test(base, "fixture-token".into()).unwrap();
+        match client.read("g").await {
+            Ok(GistRead::Found { files }) => assert_eq!(files["r.json"], "abc"),
+            other => panic!("test: expected the joined document, got {other:?}"),
+        }
+        client
+            .write_file("g", "r.json", "{}")
+            .await
+            .expect("rewrite");
+        let requests = join_server(server).await;
+        assert_eq!(requests.len(), 2, "the rewrite needs no second read");
+        let patch = &requests[1];
+        assert!(patch.contains(r#""r.json":{"content":"{}"}"#), "{patch}");
+        assert!(patch.contains(r#""r.json.part-1-of-2":null"#), "{patch}");
+        assert!(patch.contains(r#""r.json.part-2-of-2":null"#), "{patch}");
     }
 
     // what this catches (Cormac on #1743, F2): a secondary-limit 403 that carries neither

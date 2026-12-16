@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 
+use airc_transport::gh_gist::parts;
 use airc_transport::{DescribedGist, GistClient, GistError, GistRead};
 
 use super::*;
@@ -48,6 +49,22 @@ pub fn account_gists() -> Result<std::sync::Arc<dyn GistClient>, GhError> {
 }
 
 impl ReqwestGhClient {
+    fn gist_files(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, Vec<String>>> {
+        self.gist_files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn remember_files(&self, id: &str, names: Vec<String>) {
+        self.gist_files().insert(id.to_string(), names);
+    }
+
+    fn remembered_files(&self, id: &str) -> Option<Vec<String>> {
+        self.gist_files().get(id).cloned()
+    }
+
     /// How long the account's shared backoff holds every request, in whole seconds.
     pub fn held_for_secs(&self) -> u64 {
         self.meter.held_for_secs()
@@ -98,7 +115,7 @@ impl ReqwestGhClient {
             .into_iter()
             .filter(|item| item.description.as_deref() == Some(description))
             .filter_map(|item| {
-                let filename = item.files.into_keys().next()?;
+                let filename = parts::logical_name(&item.files.into_keys().next()?);
                 Some(DescribedGist {
                     id: item.id,
                     filename,
@@ -108,8 +125,9 @@ impl ReqwestGhClient {
             .collect())
     }
 
-    /// Gist `id`'s files. A gist with a file GitHub truncated (over 1 MB) is `Oversized`: its
-    /// content is never read short, and one such gist never fails a reader of the others.
+    /// Gist `id`'s documents, each joined from its parts. A gist with a file GitHub truncated, or
+    /// a document missing a part, is `Partial`: never read short, and one such gist never fails a
+    /// reader of the others. The stored file names are remembered for the next write.
     async fn gist(&self, id: &str) -> Result<GistRead, GhError> {
         let url = format!("{}/gists/{id}", self.api_base);
         let response = self
@@ -117,36 +135,72 @@ impl ReqwestGhClient {
             .await?;
         let status = response.status();
         if status == reqwest::StatusCode::NOT_FOUND {
+            self.gist_files().remove(id);
             return Ok(GistRead::Gone);
         }
         if !status.is_success() {
             return Err(self.http_error_status(status, response).await);
         }
         let body: GistBody = response.json().await.map_err(map_reqwest_error)?;
+        self.remember_files(id, body.files.keys().cloned().collect());
         let truncated: Vec<String> = body
             .files
             .iter()
             .filter(|(_, file)| file.truncated)
-            .map(|(filename, _)| filename.clone())
+            .map(|(filename, _)| parts::logical_name(filename))
             .collect();
         if !truncated.is_empty() {
-            return Ok(GistRead::Oversized {
+            return Ok(GistRead::Partial {
                 filenames: truncated,
             });
         }
-        Ok(GistRead::Found {
-            files: body
-                .files
+        let assembled = parts::assemble(
+            body.files
                 .into_iter()
                 .map(|(filename, file)| (filename, file.content))
                 .collect(),
+        );
+        if !assembled.incomplete.is_empty() {
+            return Ok(GistRead::Partial {
+                filenames: assembled.incomplete,
+            });
+        }
+        Ok(GistRead::Found {
+            files: assembled.documents,
         })
     }
 
-    /// Set `filename`'s content in gist `id`.
+    /// The file names gist `id` holds: remembered from this client's last read or write of it,
+    /// else read once. A gist that is gone is `NotInGithubRepo`, which a write reports as `Gone`.
+    async fn stored_files(&self, id: &str) -> Result<Vec<String>, GhError> {
+        if let Some(names) = self.remembered_files(id) {
+            return Ok(names);
+        }
+        match self.gist(id).await? {
+            GistRead::Gone => Err(GhError::NotInGithubRepo {
+                stderr: format!("gist {id} is gone"),
+            }),
+            GistRead::Found { .. } | GistRead::Partial { .. } => {
+                Ok(self.remembered_files(id).unwrap_or_default())
+            }
+        }
+    }
+
+    /// Set document `filename` in gist `id`: its parts written and the stale parts of its previous
+    /// version deleted, in one request.
     async fn edit_gist_file(&self, id: &str, filename: &str, content: &str) -> Result<(), GhError> {
         let url = format!("{}/gists/{id}", self.api_base);
-        let body = serde_json::json!({ "files": { filename: { "content": content } } });
+        let written = parts::split(filename, content);
+        let existing = self.stored_files(id).await?;
+        let stale = parts::stale(existing.iter().map(String::as_str), filename, &written);
+        let mut files = serde_json::Map::new();
+        for (name, chunk) in &written {
+            files.insert(name.clone(), serde_json::json!({ "content": chunk }));
+        }
+        for name in &stale {
+            files.insert(name.clone(), serde_json::Value::Null);
+        }
+        let body = serde_json::json!({ "files": files });
         let response = self
             .send_authed(reqwest::Method::PATCH, &url, Some(&body))
             .await?;
@@ -154,6 +208,14 @@ impl ReqwestGhClient {
         if !status.is_success() {
             return Err(self.http_error_status(status, response).await);
         }
+        let mut kept: Vec<String> = existing
+            .into_iter()
+            .filter(|name| !stale.contains(name))
+            .collect();
+        kept.extend(written.into_iter().map(|(name, _)| name));
+        kept.sort();
+        kept.dedup();
+        self.remember_files(id, kept);
         Ok(())
     }
 
@@ -164,10 +226,15 @@ impl ReqwestGhClient {
         content: &str,
     ) -> Result<String, GhError> {
         let url = format!("{}/gists", self.api_base);
+        let written = parts::split(filename, content);
+        let mut files = serde_json::Map::new();
+        for (name, chunk) in &written {
+            files.insert(name.clone(), serde_json::json!({ "content": chunk }));
+        }
         let body = serde_json::json!({
             "description": description,
             "public": false,
-            "files": { filename: { "content": content } },
+            "files": files,
         });
         let response = self
             .send_authed(reqwest::Method::POST, &url, Some(&body))
@@ -177,6 +244,10 @@ impl ReqwestGhClient {
             return Err(self.http_error_status(status, response).await);
         }
         let created: GistCreated = response.json().await.map_err(map_reqwest_error)?;
+        self.remember_files(
+            &created.id,
+            written.into_iter().map(|(name, _)| name).collect(),
+        );
         Ok(created.id)
     }
 
@@ -187,6 +258,7 @@ impl ReqwestGhClient {
             .await?;
         let status = response.status();
         if status.is_success() || status == reqwest::StatusCode::NOT_FOUND {
+            self.gist_files().remove(id);
             return Ok(());
         }
         Err(self.http_error_status(status, response).await)

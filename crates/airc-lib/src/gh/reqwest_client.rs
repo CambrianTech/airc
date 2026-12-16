@@ -86,6 +86,9 @@ pub struct ReqwestGhClient {
     api_base: String,
     /// Reserves each request in the account budget and hears each response's rate-limit headers.
     meter: GhMeter,
+    /// The file names each gist held when this client last read or wrote it, so rewriting a
+    /// document deletes its stale parts without another read (`reqwest_client/gists.rs`).
+    gist_files: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>>,
     #[cfg(any(test, feature = "mock"))]
     test_resolver: Option<TokenResolver>,
 }
@@ -134,6 +137,7 @@ impl ReqwestGhClient {
             token: std::sync::Arc::new(std::sync::RwLock::new(None)),
             api_base: "https://api.github.com".to_string(),
             meter,
+            gist_files: std::sync::Arc::default(),
             #[cfg(any(test, feature = "mock"))]
             test_resolver: None,
         })
