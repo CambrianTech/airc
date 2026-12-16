@@ -32,7 +32,7 @@ pub mod webrtc_datachannel;
 
 // Re-exports — stable public surface.
 pub use error::LocalFsError;
-pub use gh_gist::{DescribedGist, GistClient, GistError, GistRead};
+pub use gh_gist::{DescribedGist, GistClient, GistComment, GistError, GistRead};
 #[cfg(any(test, feature = "test-fixtures"))]
 pub use gh_gist::{MemoryGists, WriteRefusal};
 pub use lan_tcp::{

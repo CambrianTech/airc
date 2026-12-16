@@ -766,3 +766,52 @@ mod gists {
         );
     }
 }
+
+// what this catches: the SOS channel's comment thread read from the wrong endpoint or fields,
+// a post sent without its body, or a deleted gist read as an empty thread instead of Gone (the
+// sentinel would then point at it forever).
+#[tokio::test]
+async fn gist_comments_read_and_post_and_a_deleted_gist_is_gone() {
+    use airc_transport::{GistClient, GistComment, GistError};
+    let (base, server) = scripted_server(vec![
+        (
+            200,
+            r#"[{"id":10,"body":"[M5] hello","user":{"login":"a"}}]"#.to_string(),
+        ),
+        (201, r#"{"id":11,"body":"[BIGMAMA] ack"}"#.to_string()),
+        (404, r#"{"message":"Not Found"}"#.to_string()),
+    ])
+    .await;
+    let client = ReqwestGhClient::for_test(base, "fixture-token".into()).expect("client");
+    assert_eq!(
+        client.comments("abcdef0123").await.expect("comments"),
+        vec![GistComment {
+            id: 10,
+            body: "[M5] hello".into()
+        }]
+    );
+    client
+        .comment("abcdef0123", "[BIGMAMA] ack")
+        .await
+        .expect("comment");
+    assert!(matches!(
+        client.comments("0123abcdef").await,
+        Err(GistError::Gone { id }) if id == "0123abcdef"
+    ));
+    let requests = join_server(server).await;
+    assert!(
+        requests[0].starts_with("GET /gists/abcdef0123/comments?per_page=100&page=1 HTTP/1.1"),
+        "{}",
+        requests[0]
+    );
+    assert!(
+        requests[1].starts_with("POST /gists/abcdef0123/comments HTTP/1.1"),
+        "{}",
+        requests[1]
+    );
+    assert!(
+        requests[1].contains(r#""body":"[BIGMAMA] ack""#),
+        "{}",
+        requests[1]
+    );
+}

@@ -8,7 +8,7 @@ mod error;
 mod memory;
 pub mod parts;
 
-pub use client::{DescribedGist, GistClient, GistRead};
+pub use client::{DescribedGist, GistClient, GistComment, GistRead};
 pub use error::GistError;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub use memory::{MemoryGists, WriteRefusal};

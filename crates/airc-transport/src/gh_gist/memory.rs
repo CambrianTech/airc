@@ -6,7 +6,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 
-use super::client::{DescribedGist, GistClient, GistRead};
+use super::client::{DescribedGist, GistClient, GistComment, GistRead};
 use super::error::GistError;
 
 /// How [`MemoryGists`] answers writes while a refusal is set.
@@ -40,6 +40,7 @@ struct Gist {
     updated_at: String,
     /// GitHub would serve it truncated, or its parts are not all present.
     partial: bool,
+    comments: Vec<GistComment>,
 }
 
 impl State {
@@ -70,6 +71,7 @@ impl MemoryGists {
                 files: [(filename.to_string(), content.to_string())].into(),
                 updated_at,
                 partial: false,
+                comments: Vec::new(),
             },
         );
     }
@@ -85,6 +87,7 @@ impl MemoryGists {
                 files: [(filename.to_string(), String::new())].into(),
                 updated_at,
                 partial: true,
+                comments: Vec::new(),
             },
         );
     }
@@ -192,6 +195,7 @@ impl GistClient for MemoryGists {
                 files: [(filename.to_string(), content.to_string())].into(),
                 updated_at,
                 partial: false,
+                comments: Vec::new(),
             },
         );
         Ok(id)
@@ -211,5 +215,28 @@ impl GistClient for MemoryGists {
                 detail: "no account signed in".to_string(),
             }),
         }
+    }
+
+    async fn comments(&self, id: &str) -> Result<Vec<GistComment>, GistError> {
+        let mut state = self.state();
+        state.operations.push(format!("comments {id}"));
+        match state.gists.get(id) {
+            Some(gist) => Ok(gist.comments.clone()),
+            None => Err(GistError::Gone { id: id.to_string() }),
+        }
+    }
+
+    async fn comment(&self, id: &str, body: &str) -> Result<(), GistError> {
+        let mut state = self.state();
+        state.operations.push(format!("comment {id}"));
+        let Some(gist) = state.gists.get_mut(id) else {
+            return Err(GistError::Gone { id: id.to_string() });
+        };
+        let next = gist.comments.last().map_or(1, |last| last.id + 1);
+        gist.comments.push(GistComment {
+            id: next,
+            body: body.to_string(),
+        });
+        Ok(())
     }
 }
