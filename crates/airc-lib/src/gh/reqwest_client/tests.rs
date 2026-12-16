@@ -243,16 +243,19 @@ async fn pr_create_posts_typed_body_to_pulls_endpoint() {
     }
 }
 
-// what this catches (card 73e67eb6): the four verbs code/github needs sent to the wrong endpoint,
-// with the wrong media type, or decoded from the wrong fields. One scripted GitHub answers all four
-// in order.
+// what this catches (cards 73e67eb6, dec35ec7): a verb sent to the wrong endpoint or media type,
+// decoded from the wrong fields, a branch lookup without its base, or a merged PR read as closed.
+// One scripted GitHub answers every verb in order.
 #[tokio::test]
-async fn diff_comment_issue_and_branch_pr_reach_their_endpoints_and_decode() {
+async fn diff_comment_issue_branch_pr_refs_and_default_branch_reach_their_endpoints_and_decode() {
     let (base, server) = scripted_server(vec![
         (200, "diff --git a/x b/x\n".to_string()),
         (201, r#"{"html_url":"https://github.com/octo/repo/pull/7#issuecomment-1"}"#.to_string()),
         (201, r#"{"html_url":"https://github.com/octo/repo/issues/9","number":9}"#.to_string()),
         (200, r#"[{"number":7,"html_url":"https://github.com/octo/repo/pull/7","head":{"sha":"abc"},"base":{"ref":"canary"}}]"#.to_string()),
+        (200, r#"{"state":"closed","merged":true,"head":{"ref":"agent/x"},"base":{"ref":"canary"}}"#.to_string()),
+        (200, r#"{"state":"closed","merged":false,"head":{"ref":"agent/y"},"base":{"ref":"main"}}"#.to_string()),
+        (200, r#"{"default_branch":"canary"}"#.to_string()),
     ])
     .await;
     let client = ReqwestGhClient::for_test(base, "fixture-token".into()).expect("client");
@@ -293,6 +296,7 @@ async fn diff_comment_issue_and_branch_pr_reach_their_endpoints_and_decode() {
         .pr_for_branch(PrForBranchArgs {
             repo: repo(),
             head: "agent/x".into(),
+            base: "canary".into(),
         })
         .await
         .expect("pr for branch");
@@ -300,6 +304,29 @@ async fn diff_comment_issue_and_branch_pr_reach_their_endpoints_and_decode() {
     assert_eq!(
         (open.number, open.head_sha.as_str(), open.base.as_str()),
         (7, "abc", "canary")
+    );
+    let refs = |number| {
+        client.pr_refs(PrRefsArgs {
+            repo: repo(),
+            number,
+        })
+    };
+    // a merged PR reads closed with merged set: it is Merged, never Closed
+    assert_eq!(
+        refs(7).await.expect("merged refs"),
+        PrRefs {
+            state: PrState::Merged,
+            head: "agent/x".into(),
+            base: "canary".into()
+        }
+    );
+    assert_eq!(refs(8).await.expect("closed refs").state, PrState::Closed);
+    assert_eq!(
+        client
+            .repo_default_branch(RepoArgs { repo: repo() })
+            .await
+            .expect("default branch"),
+        "canary"
     );
 
     let requests = join_server(server).await;
@@ -331,11 +358,19 @@ async fn diff_comment_issue_and_branch_pr_reach_their_endpoints_and_decode() {
         requests[2]
     );
     assert!(
-        requests[3]
-            .starts_with("GET /repos/octo/repo/pulls?state=open&head=octo%3Aagent%2Fx HTTP/1.1"),
+        requests[3].starts_with(
+            "GET /repos/octo/repo/pulls?state=open&head=octo%3Aagent%2Fx&base=canary HTTP/1.1"
+        ),
         "{}",
         requests[3]
     );
+    for (request, line) in requests[4..].iter().zip([
+        "GET /repos/octo/repo/pulls/7 HTTP/1.1",
+        "GET /repos/octo/repo/pulls/8 HTTP/1.1",
+        "GET /repos/octo/repo HTTP/1.1",
+    ]) {
+        assert!(request.starts_with(line), "{request}");
+    }
 }
 
 /// A client reserving in a fresh budget dir of its own, and that budget.

@@ -187,9 +187,48 @@ pub trait GhClient: Send + Sync {
     /// Open an issue (`gh issue create`; REST `issues`).
     async fn issue_create(&self, args: IssueCreateArgs) -> Result<IssueCreated, GhError>;
 
-    /// The open pull request whose head is `head`, if any (`gh pr list --head`; REST
-    /// `pulls?head=owner:branch`).
+    /// The open pull request from `head` into `base`, if any (`gh pr list --head --base`; REST
+    /// `pulls?head=owner:branch&base=`). GitHub allows one open pull request per head and base,
+    /// so the answer is exact.
     async fn pr_for_branch(&self, args: PrForBranchArgs) -> Result<Option<PrSummary>, GhError>;
+
+    /// A pull request's state and branch names, one request (`gh pr view --json
+    /// state,headRefName,baseRefName`; REST `pulls/{n}`). What linking a card reads; it needs no
+    /// check rollup, so it is not [`GhClient::pr_view`].
+    async fn pr_refs(&self, args: PrRefsArgs) -> Result<PrRefs, GhError>;
+
+    /// The repository's default branch (`gh repo view --json defaultBranchRef`; REST
+    /// `repos/{repo}`).
+    async fn repo_default_branch(&self, args: RepoArgs) -> Result<String, GhError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrRefsArgs {
+    pub repo: String,
+    pub number: u64,
+}
+
+/// Where a pull request stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrState {
+    Open,
+    Closed,
+    Merged,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrRefs {
+    pub state: PrState,
+    /// The branch the pull request is opened from.
+    pub head: String,
+    /// The branch it targets.
+    pub base: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoArgs {
+    /// `owner/name`.
+    pub repo: String,
 }
 
 #[derive(Debug, Clone)]
@@ -228,6 +267,8 @@ pub struct PrForBranchArgs {
     pub repo: String,
     /// The branch name the pull request is opened from.
     pub head: String,
+    /// The branch it targets.
+    pub base: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

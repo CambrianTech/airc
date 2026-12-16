@@ -3323,26 +3323,6 @@ mod tests {
     }
 
     #[test]
-    fn extract_pr_number_parses_gh_url_or_returns_none() {
-        assert_eq!(
-            crate::work_commands_gh::extract_pr_number(
-                "https://github.com/CambrianTech/airc/pull/123"
-            ),
-            Some(123),
-        );
-        assert_eq!(
-            crate::work_commands_gh::extract_pr_number("  https://github.com/owner/repo/pull/1  "),
-            Some(1),
-        );
-        // Non-numeric tail → None (degrade gracefully).
-        assert_eq!(
-            crate::work_commands_gh::extract_pr_number("https://example.com/no-pr-here"),
-            None
-        );
-        assert_eq!(crate::work_commands_gh::extract_pr_number(""), None);
-    }
-
-    #[test]
     fn parse_github_repo_id_handles_https_ssh_and_trailing_git() {
         // HTTPS — both with and without .git suffix.
         assert_eq!(

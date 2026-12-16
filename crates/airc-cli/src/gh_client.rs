@@ -31,7 +31,8 @@ pub use airc_lib::gh::client::{
     map_spawn_error, parse_issue_view, parse_pr_url, parse_pr_view, BranchCheckRollupArgs, GhCheck,
     GhClient, GhError, IssueCreateArgs, IssueCreated, IssueView, IssueViewArgs, MergeReceipt,
     PrCommentArgs, PrCommented, PrCreateArgs, PrCreated, PrDiffArgs, PrEditBaseArgs,
-    PrForBranchArgs, PrMergeArgs, PrSummary, PrView, PrViewArgs,
+    PrForBranchArgs, PrMergeArgs, PrRefs, PrRefsArgs, PrState, PrSummary, PrView, PrViewArgs,
+    RepoArgs,
 };
 // parse_check_runs is only used inside merger's #[cfg(test)] block — accessed
 // via the airc_lib path there to avoid a "unused re-export" lint in non-test
@@ -264,23 +265,102 @@ impl GhClient for ShellGhClient {
                     &args.repo,
                     "--head",
                     &args.head,
+                    "--base",
+                    &args.base,
                     "--state",
                     "open",
                     "--json",
-                    "number,url,headRefOid,baseRefName",
-                    "--limit",
-                    "1",
+                    "number,url,headRefOid,baseRefName,headRepositoryOwner",
                 ],
             )
             .await?;
         let open: Vec<ListedPull> = serde_json::from_slice(&stdout)?;
-        Ok(open.into_iter().next().map(|pull| PrSummary {
-            number: pull.number,
-            url: pull.url,
-            head_sha: pull.head_ref_oid,
-            base: pull.base_ref_name,
-        }))
+        // gh's `--head` takes a bare branch name, so a fork's PR from a branch of the same name
+        // lists too; only the repository owner's is the card's (REST qualifies `owner:branch`).
+        let owner = args
+            .repo
+            .split_once('/')
+            .map(|(owner, _)| owner)
+            .ok_or_else(|| {
+                GhError::OutputParse(format!("repository `{}` is not owner/name", args.repo))
+            })?;
+        Ok(open
+            .into_iter()
+            .find(|pull| pull.head_repository_owner.login.eq_ignore_ascii_case(owner))
+            .map(|pull| PrSummary {
+                number: pull.number,
+                url: pull.url,
+                head_sha: pull.head_ref_oid,
+                base: pull.base_ref_name,
+            }))
     }
+
+    async fn pr_refs(&self, args: PrRefsArgs) -> Result<PrRefs, GhError> {
+        let number = args.number.to_string();
+        let stdout = self
+            .run(
+                None,
+                &[
+                    "pr",
+                    "view",
+                    &number,
+                    "--repo",
+                    &args.repo,
+                    "--json",
+                    "state,headRefName,baseRefName",
+                ],
+            )
+            .await?;
+        let viewed: ViewedRefs = serde_json::from_slice(&stdout)?;
+        let state = match viewed.state.as_str() {
+            "OPEN" => PrState::Open,
+            "CLOSED" => PrState::Closed,
+            "MERGED" => PrState::Merged,
+            other => {
+                return Err(GhError::OutputParse(format!(
+                    "pull request #{} state `{other}` is not OPEN, CLOSED or MERGED",
+                    args.number
+                )))
+            }
+        };
+        Ok(PrRefs {
+            state,
+            head: viewed.head_ref_name,
+            base: viewed.base_ref_name,
+        })
+    }
+
+    async fn repo_default_branch(&self, args: RepoArgs) -> Result<String, GhError> {
+        let stdout = self
+            .run(
+                None,
+                &["repo", "view", &args.repo, "--json", "defaultBranchRef"],
+            )
+            .await?;
+        let viewed: ViewedRepo = serde_json::from_slice(&stdout)?;
+        Ok(viewed.default_branch_ref.name)
+    }
+}
+
+/// `gh pr view --json state,headRefName,baseRefName`.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ViewedRefs {
+    state: String,
+    head_ref_name: String,
+    base_ref_name: String,
+}
+
+/// `gh repo view --json defaultBranchRef`.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ViewedRepo {
+    default_branch_ref: NamedRef,
+}
+
+#[derive(serde::Deserialize)]
+struct NamedRef {
+    name: String,
 }
 
 /// One row of `gh pr list --json number,url,headRefOid,baseRefName`.
@@ -291,6 +371,12 @@ struct ListedPull {
     url: String,
     head_ref_oid: String,
     base_ref_name: String,
+    head_repository_owner: NamedLogin,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct NamedLogin {
+    login: String,
 }
 
 fn utf8(stdout: Vec<u8>) -> Result<String, GhError> {
