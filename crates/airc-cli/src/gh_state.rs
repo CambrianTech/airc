@@ -4,31 +4,22 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 
-use airc_lib::gh::governor::{GhBudget, GhClass, Reservation};
+use airc_lib::gh::governor::{Admission, GhBudget, GhClass};
 use serde_json::Value;
 
-pub(crate) fn reserve_guarded_request(
-    args: &[String],
-    now: f64,
-) -> Result<(bool, String), Box<dyn Error>> {
-    reserve_request(args, now, GhClass::Beacon)
-}
-
-fn reserve_request(
-    args: &[String],
-    now: f64,
-    class: GhClass,
-) -> Result<(bool, String), Box<dyn Error>> {
-    match GhBudget::account_default().reserve_class(args, now, class)? {
-        Reservation::Allowed => Ok((true, "allowed".into())),
-        Reservation::Denied {
+/// Admit one `airc gh run` request: the account's own pacing waits for its slot, so only
+/// GitHub's own limit refuses it.
+pub(crate) fn reserve_guarded_request(args: &[String]) -> Result<(bool, String), Box<dyn Error>> {
+    match GhBudget::account_default().admit(args, GhClass::Beacon)? {
+        Admission::Admitted => Ok((true, "allowed".into())),
+        Admission::Limited {
             retry_after_secs,
             reason,
         } => Ok((false, format!("{reason}; retry in {retry_after_secs}s"))),
     }
 }
 
-pub(crate) fn budget_snapshot(now: f64) -> Result<(usize, usize), Box<dyn Error>> {
+pub(crate) fn budget_snapshot(now: f64) -> Result<airc_lib::gh::governor::Use, Box<dyn Error>> {
     Ok(GhBudget::account_default().snapshot(now)?)
 }
 pub(crate) fn command_class(args: &[String]) -> String {

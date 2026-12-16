@@ -43,10 +43,9 @@ const SIGNAL_CONTEXT: &str = "airc/webrtc-gist-signal/v1";
 /// Registry cadence while a handshake is pending (a signal posted and its
 /// channel not yet open). The normal cadence is 120 s (`DEFAULT_CADENCE`). A
 /// pending tick costs about three gh calls (gist list, the changed peer's
-/// fetch, one publish) against the Registry class's 24 per minute
-/// (`gh::governor::request_limit_for`); 15 s is 12 calls per minute, which
-/// leaves headroom for the other registry users on the machine, and the
-/// governor still refuses a tick that would overdraw.
+/// fetch, one publish); 15 s is 12 calls per minute against the pace GitHub's
+/// own count allows (`gh::governor::Pace`), and the governor paces a tick that
+/// would overdraw.
 pub const HANDSHAKE_RENDEZVOUS_CADENCE: Duration = Duration::from_secs(15);
 
 /// How long the offerer waits for an answer that travels through the registry.

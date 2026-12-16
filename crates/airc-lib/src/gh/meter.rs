@@ -2,11 +2,12 @@
 //! held by each GitHub client and reserves one slot in the account's shared budget ([`GhBudget`])
 //! immediately before each request leaves: one verb may be several requests (a PR's metadata and
 //! then each page of its checks, a 401 retry), and a response that spends the limit holds the very
-//! next request. A refused request is [`GhError::Held`], never sent. Before this, the merger's PR
+//! next request. The account's own pacing delays a request until its slot frees
+//! ([`GhBudget::admit`]); only GitHub's own limit is [`GhError::Held`], never sent. Before this, the merger's PR
 //! polling went straight to GitHub and spent the account's limit unbudgeted.
 
 use super::client::GhError;
-use super::governor::{now_seconds, GhBudget, GhClass, Reservation};
+use super::governor::{now_seconds, Admission, GhBudget, GhClass};
 
 /// The account budget, and the class a client's requests are reserved as.
 #[derive(Debug, Clone)]
@@ -25,19 +26,17 @@ impl GhMeter {
         Self::new(GhBudget::account_default(), class)
     }
 
-    /// Reserve one physical request, named by `request` (the gh argv, or `api <verb>` for REST).
-    /// The reservation is file I/O under the budget's shared lock, so it runs on the blocking
-    /// pool, never on an async worker.
+    /// Reserve one physical request, named by `request` (the gh argv, or `api <verb>` for REST),
+    /// waiting out the account's own pacing. The reservation is file I/O under the budget's shared
+    /// lock and the wait a sleep, so it runs on the blocking pool, never on an async worker.
     pub async fn reserve(&self, request: Vec<String>) -> Result<(), GhError> {
         let (budget, class) = (self.budget.clone(), self.class);
-        let reservation = tokio::task::spawn_blocking(move || {
-            budget.reserve_class(&request, now_seconds(), class)
-        })
-        .await
-        .map_err(|joined| GhError::Process(std::io::Error::other(joined)))??;
-        match reservation {
-            Reservation::Allowed => Ok(()),
-            Reservation::Denied {
+        let admission = tokio::task::spawn_blocking(move || budget.admit(&request, class))
+            .await
+            .map_err(|joined| GhError::Process(std::io::Error::other(joined)))??;
+        match admission {
+            Admission::Admitted => Ok(()),
+            Admission::Limited {
                 retry_after_secs,
                 reason,
             } => Err(GhError::Held {

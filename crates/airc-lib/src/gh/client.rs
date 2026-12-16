@@ -64,10 +64,11 @@ pub enum GhError {
     #[error("github rate limit reached: {stderr}")]
     RateLimited { stderr: String },
 
-    /// The machine's governor held this call back before it reached GitHub: the account's shared
-    /// budget is spent, or GitHub said to back off. Nothing was sent; retry after `retry_after_secs`
-    /// (card 73e67eb6). Distinct from [`RateLimited`](Self::RateLimited), which GitHub returned.
-    #[error("gh call held by the governor ({reason}); retry in {retry_after_secs}s")]
+    /// GitHub limits the account (its `retry-after`, or its count at the floor kept for
+    /// interactive use), so the governor did not send this call; retry after `retry_after_secs`
+    /// (card 73e67eb6). The account's own pacing never ends here: it delays a call until its slot
+    /// frees. Distinct from [`RateLimited`](Self::RateLimited), which GitHub returned to this call.
+    #[error("GitHub limits this account ({reason}); not sent, retry in {retry_after_secs}s")]
     Held {
         retry_after_secs: i64,
         reason: String,
