@@ -581,12 +581,14 @@ fn default_media_engine() -> Result<MediaEngine, AircError> {
     Ok(media_engine)
 }
 
-/// Hand a gathered candidate to its handshake. The receiver is gone only once the handshake has
+/// Hand a gathered candidate to its handshake, and ask the router to open a port for it
+/// ([`crate::router_port`]). The receiver is gone only once the handshake has
 /// ended, when a late candidate has nowhere to go.
 fn forward_local_candidate(
     tx: &mpsc::UnboundedSender<RTCIceCandidateInit>,
     event: RTCPeerConnectionIceEvent,
 ) {
+    crate::router_port::announce(&event.candidate, tx);
     match event.candidate.to_json() {
         Ok(init) => {
             let _ = tx.send(init);

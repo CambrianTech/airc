@@ -356,7 +356,17 @@ of 340". The ladder for a peer, in order:
      the peer's signature, so the gist cannot substitute a channel;
    - offers and answers are setup facts: the beacon drops them once the channel is open, and a closed
      channel re-offers.
-3. **A meeting point**, for a pair whose punch fails (one side behind a symmetric NAT: the laptop on its
+3. **The home node opens its own port** (`router_port.rs`), for a pair whose punch fails because one side
+   is behind a symmetric NAT (a hotel or coffee-shop network) and the other behind a home router. A node
+   asks its router over UPnP IGD to forward the port its connection already bound, and announces the
+   router's public address as one more server-reflexive candidate; the strict side's checks then arrive
+   through the forward. No user configures anything and nothing is paid for. Measured 2026-12-15: the
+   home Google Fiber router (OpenWrt MiniUPnPd, edge, public 136.37.173.32) answered SSDP; the venue
+   network refused UPnP, NAT-PMP and PCP, which is why the home side is the one that maps. A router
+   whose own external address is private (a second router behind the edge) is refused with a typed
+   reason rather than announced. The lease is the announcing signal's lifetime (`GIST_SIGNAL_TTL`); a
+   connected flow lives in the router's connection tracking after the rule lapses.
+4. **A meeting point**, for a pair whose punch fails (one side behind a symmetric NAT: the laptop on its
    travel network, 2026-12-15, got public ports 19441 and 3824 for one socket from two STUN servers). A node
    with no NAT in front of it (a cloud VM with UDP open) is an ordinary account daemon: each side's
    datachannel to it needs no punch from the VM's end, so even the symmetric side connects, and the daemon
