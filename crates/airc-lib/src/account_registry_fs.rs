@@ -178,6 +178,10 @@ impl AccountRegistryStore for FsAccountRegistryStore {
         prune_stale_peers(&mut document.peers, now_ms, DEFAULT_PEER_FRESHNESS_TTL_MS);
         Ok(Some(document))
     }
+
+    async fn account_login(&self) -> Result<Option<String>, AccountRegistryError> {
+        Ok(None)
+    }
 }
 
 /// One safe filesystem path component from a mesh-identity string.

@@ -92,6 +92,10 @@ impl AccountRegistryStore for WriterStore {
             freshest.into_values().collect(),
         )))
     }
+
+    async fn account_login(&self) -> Result<Option<String>, AccountRegistryError> {
+        Ok(None)
+    }
 }
 
 async fn standalone(dir: &TempDir, name: &str) -> Airc {

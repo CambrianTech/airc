@@ -406,6 +406,11 @@ pub trait AccountRegistryStore: Send + Sync {
         &self,
         mesh_identity: &MeshIdentity,
     ) -> Result<Option<AccountRegistryDocument>, AccountRegistryError>;
+
+    /// The GitHub login of the account this registry lives on; `None` for a store with no GitHub
+    /// account behind it (a shared folder, the local cache). A provisional mesh identity heals to
+    /// it after a tick (`mesh_identity::heal_provisional`).
+    async fn account_login(&self) -> Result<Option<String>, AccountRegistryError>;
 }
 
 /// Delegating impl so a `Box<dyn AccountRegistryStore>` — what the
@@ -429,6 +434,10 @@ impl AccountRegistryStore for Box<dyn AccountRegistryStore> {
     ) -> Result<Option<AccountRegistryDocument>, AccountRegistryError> {
         (**self).refresh(mesh_identity).await
     }
+
+    async fn account_login(&self) -> Result<Option<String>, AccountRegistryError> {
+        (**self).account_login().await
+    }
 }
 
 /// Same delegation for `Arc<dyn AccountRegistryStore>` — the shape the
@@ -449,6 +458,10 @@ impl AccountRegistryStore for Arc<dyn AccountRegistryStore> {
         mesh_identity: &MeshIdentity,
     ) -> Result<Option<AccountRegistryDocument>, AccountRegistryError> {
         (**self).refresh(mesh_identity).await
+    }
+
+    async fn account_login(&self) -> Result<Option<String>, AccountRegistryError> {
+        (**self).account_login().await
     }
 }
 
@@ -517,6 +530,10 @@ impl AccountRegistryStore for SqliteAccountRegistryStore {
             })?;
         document.validate()?;
         Ok(Some(document))
+    }
+
+    async fn account_login(&self) -> Result<Option<String>, AccountRegistryError> {
+        Ok(None)
     }
 }
 
@@ -875,7 +892,7 @@ mod tests {
             .unwrap();
         crate::mesh_identity::resolve_with(
             &store,
-            || {
+            || async {
                 Some((
                     "joelteply".to_string(),
                     crate::mesh_identity::Source::Operator,

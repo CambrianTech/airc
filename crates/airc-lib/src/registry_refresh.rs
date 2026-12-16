@@ -146,6 +146,9 @@ async fn run_tick(
             return Err(error);
         }
     };
+    // The publish reached the registry's account, so a provisional mesh identity takes its login
+    // before this tick's refresh reads under it.
+    heal_mesh_identity(airc, store).await;
     let refreshed = match airc.refresh_account_registry(store).await {
         Ok(doc) => doc,
         Err(error) => {
@@ -371,6 +374,36 @@ where
     }
 }
 
+/// A publish reached the registry: a provisional mesh identity (cached while GitHub was unreachable) takes
+/// the registry account's login. The store answers it, so a store with no GitHub account behind
+/// it asks nothing; a canonical identity asks nothing either ([`crate::mesh_identity::heal_provisional`]).
+async fn heal_mesh_identity(airc: &Airc, store: &dyn AccountRegistryStore) {
+    let now_ms = match crate::time::now_ms() {
+        Ok(now_ms) => now_ms,
+        Err(error) => {
+            tracing::warn!(%error, "mesh identity: no clock to stamp a healed identity");
+            return;
+        }
+    };
+    let healed = crate::mesh_identity::heal_provisional(
+        airc.coordinator_store(),
+        || async {
+            match store.account_login().await {
+                Ok(login) => login.map(|login| (login, crate::mesh_identity::Source::GhApiUser)),
+                Err(error) => {
+                    tracing::warn!(%error, "mesh identity: registry account login unavailable");
+                    None
+                }
+            }
+        },
+        now_ms,
+    )
+    .await;
+    if let Err(error) = healed {
+        tracing::warn!(%error, "mesh identity: provisional value not healed");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -385,7 +418,7 @@ mod tests {
             .unwrap();
         crate::mesh_identity::resolve_with(
             &store,
-            || {
+            || async {
                 Some((
                     "joelteply".to_string(),
                     crate::mesh_identity::Source::Operator,
@@ -654,6 +687,10 @@ mod tests {
                 self.imported.notify_one();
                 Ok(None)
             }
+
+            async fn account_login(&self) -> Result<Option<String>, AccountRegistryError> {
+                Ok(None)
+            }
         }
         let dir = tempdir().unwrap();
         let wire = dir.path().join("wire");
@@ -823,6 +860,10 @@ mod tests {
                 _: &MeshIdentity,
             ) -> Result<Option<AccountRegistryDocument>, AccountRegistryError> {
                 panic!("a denied publish must not proceed to refresh")
+            }
+
+            async fn account_login(&self) -> Result<Option<String>, AccountRegistryError> {
+                Ok(None)
             }
         }
 

@@ -1050,6 +1050,10 @@ impl airc_lib::AccountRegistryStore for StubRendezvous {
     ) -> Result<Option<airc_lib::AccountRegistryDocument>, airc_lib::AccountRegistryError> {
         Ok(self.doc.lock().expect("stub lock").clone())
     }
+
+    async fn account_login(&self) -> Result<Option<String>, airc_lib::AccountRegistryError> {
+        Ok(None)
+    }
 }
 
 /// One-beacon registry document for `peer` advertising `endpoints`,

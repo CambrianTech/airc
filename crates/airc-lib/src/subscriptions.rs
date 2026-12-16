@@ -15,9 +15,9 @@
 //! is namespaced by an opaque [`MeshIdentity`] string (intended to be
 //! the user's authenticated Git/GitHub identity) so that two scopes on
 //! the same identity converge to the same `RoomId` for a given
-//! channel, and cross-identity channels do NOT collide. For v1, the
-//! identity is supplied by the caller; a follow-up wires it to
-//! `gh api user --jq .login` via the machine-global coordinator.
+//! channel, and cross-identity channels do NOT collide. The identity is
+//! the account's GitHub login, resolved and cached by
+//! [`crate::mesh_identity`] in the machine-global coordinator store.
 //!
 //! ## Storage
 //!
@@ -189,10 +189,9 @@ pub enum ChannelNameError {
     InvalidChar(char),
 }
 
-/// Opaque mesh-identity string. v1 callers may pass any stable token;
-/// future revisions wire this to `gh api user --jq .login` via the
-/// machine-global coordinator so all scopes on one GitHub account
-/// converge to the same `RoomId` for a given channel.
+/// Opaque mesh-identity string: the account's GitHub login as
+/// [`crate::mesh_identity`] resolves it, so all scopes on one GitHub
+/// account converge to the same `RoomId` for a given channel.
 ///
 /// Wrapper instead of bare String so misuse like
 /// `derive_room_id(name, name)` is impossible.

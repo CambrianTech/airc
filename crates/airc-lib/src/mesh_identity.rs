@@ -11,8 +11,8 @@
 //!
 //! 1. **Cached value** in the `mesh_identity` ORM table, if fresh
 //!    (`resolved_at_ms` within [`DEFAULT_TTL_MS`]).
-//! 2. **`gh api user --jq .login`** — the canonical GitHub identity
-//!    when `gh` is installed and authenticated.
+//! 2. **The authenticated account's login** (`GET /user` on the metered GitHub client) — the
+//!    canonical identity when a token is available.
 //! 3. **`git config user.email`** fallback when `gh` isn't available.
 //! 4. **`local:<host>:<user>`** last-resort deterministic local
 //!    identity. Warned in a side-channel (callers can read it from
@@ -23,10 +23,12 @@
 //!
 //! Only `gh_api_user` (and an explicit `operator` override) are
 //! *sticky*. `git_email` and `local_host_user` are **provisional** —
-//! they're used only because `gh` was unreachable at resolve time and
+//! they're used only because GitHub was unreachable at resolve time and
 //! they do NOT converge across a user's scopes/machines. So a
-//! provisional value never sticks: every resolve re-probes `gh` and
-//! overwrites it the instant `gh` answers. This self-heals a scope that
+//! provisional value never sticks: [`heal_provisional`], run after each
+//! registry tick that reached GitHub, asks for the login and overwrites it
+//! the instant GitHub answers. A resolve never asks itself: it runs per
+//! frame, and asking there spent one request per frame while provisional. This self-heals a scope that
 //! forked onto `git config user.email` during a brief `gh` outage —
 //! e.g. one tab resolving `joelteply` via gh and another
 //! `joelteply@yahoo.com` via git, which silently splits the account
@@ -142,10 +144,34 @@ impl From<std::time::SystemTimeError> for MeshIdentityError {
     }
 }
 
-/// Resolve via the default fallback chain (gh → git email → local
+/// Resolve via the default fallback chain (GitHub login → git email → local
 /// hostname/user) and persist. Most callers want this.
 pub async fn resolve(store: &dyn EventStore) -> Result<CachedIdentity, MeshIdentityError> {
     resolve_with(store, default_resolver, now_ms()?).await
+}
+
+/// Replace a provisional cached identity with the GitHub login `resolver` yields, when it yields
+/// one. A sticky or absent cache is left alone and `resolver` is never called, so a healthy machine
+/// spends no request here. The registry tick runs it with its store's account login.
+pub async fn heal_provisional<F, Fut>(
+    store: &dyn EventStore,
+    resolver: F,
+    now_ms: u64,
+) -> Result<(), MeshIdentityError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Option<(String, Source)>>,
+{
+    let Some(cached) = load_cached(store).await? else {
+        return Ok(());
+    };
+    if !matches!(cached.source, Source::GitEmail | Source::LocalHostUser) {
+        return Ok(());
+    }
+    if let Some((identity, Source::GhApiUser)) = resolver().await {
+        save(store, &persisted_entry(identity, Source::GhApiUser, now_ms)).await?;
+    }
+    Ok(())
 }
 
 /// Resolve with an injected resolver closure. The closure returns
@@ -154,13 +180,14 @@ pub async fn resolve(store: &dyn EventStore) -> Result<CachedIdentity, MeshIdent
 ///
 /// Used by tests to bypass `gh` / `git` shell-outs and by production
 /// callers via [`resolve`].
-pub async fn resolve_with<F>(
+pub async fn resolve_with<F, Fut>(
     store: &dyn EventStore,
     resolver: F,
     now_ms: u64,
 ) -> Result<CachedIdentity, MeshIdentityError>
 where
-    F: FnOnce() -> Option<(String, Source)>,
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Option<(String, Source)>>,
 {
     if let Some(cached) = load_cached(store).await? {
         // Operator caches are explicit overrides (env var, CLI override,
@@ -177,29 +204,30 @@ where
         if cached.source == Source::GhApiUser && !cached.is_expired(now_ms) {
             return Ok(cached);
         }
-        // `GitEmail` / `LocalHostUser` are PROVISIONAL (or this is an
-        // expired `GhApiUser`): re-probe and, the instant `gh` answers,
-        // overwrite with the canonical login. This enforces one identity
-        // per machine — a scope that forked onto `git config user.email`
-        // during a brief `gh` outage self-heals instead of stranding the
-        // account in a second room. See the module docs.
-        match resolver() {
+        // `GitEmail` / `LocalHostUser` are PROVISIONAL: kept until
+        // [`heal_provisional`] replaces them after a registry tick reaches
+        // GitHub (see the module docs). Never asked for here, per frame.
+        if cached.source != Source::GhApiUser {
+            return Ok(cached);
+        }
+        // An expired `GhApiUser`: ask once; an unreachable GitHub keeps the
+        // existing value (never downgrade a cached value to local).
+        match resolver().await {
             Some((identity, Source::GhApiUser)) => {
                 let entry = persisted_entry(identity, Source::GhApiUser, now_ms);
                 save(store, &entry).await?;
                 return Ok(entry);
             }
-            // gh still unreachable — keep the existing value rather than
-            // churning it for an equally-non-canonical one (stability
-            // until gh returns; never downgrade a cached value to local).
             _ => return Ok(cached),
         }
     }
 
     // No cache yet: resolve fresh, falling back to a deterministic
     // machine-local identity if neither gh nor git can answer.
-    let (identity, source) =
-        resolver().unwrap_or_else(|| (local_fallback_identity(), Source::LocalHostUser));
+    let (identity, source) = match resolver().await {
+        Some(resolved) => resolved,
+        None => (local_fallback_identity(), Source::LocalHostUser),
+    };
     let entry = persisted_entry(identity, source, now_ms);
     save(store, &entry).await?;
     Ok(entry)
@@ -290,14 +318,11 @@ impl TryFrom<StoredMeshIdentity> for CachedIdentity {
     }
 }
 
-/// Default resolver: `gh api user --jq .login` then `git config
-/// user.email`. Returns `None` if neither succeeds — caller falls
-/// back to `LocalHostUser`.
-fn default_resolver() -> Option<(String, Source)> {
-    if let Some(login) = run_command(&["gh", "api", "user", "--jq", ".login"]) {
-        if !login.is_empty() {
-            return Some((login, Source::GhApiUser));
-        }
+/// Default resolver: the GitHub login, then `git config user.email`. Returns `None` if neither
+/// answers — caller falls back to `LocalHostUser`.
+async fn default_resolver() -> Option<(String, Source)> {
+    if let Some(login) = gh_login().await {
+        return Some(login);
     }
     if let Some(email) = run_command(&["git", "config", "user.email"]) {
         if !email.is_empty() {
@@ -305,6 +330,29 @@ fn default_resolver() -> Option<(String, Source)> {
         }
     }
     None
+}
+
+/// The authenticated account's login, from one metered request (`GET /user`). `None` when no
+/// token resolves or GitHub does not answer; the reason is logged, and the caller keeps or
+/// falls back as above.
+async fn gh_login() -> Option<(String, Source)> {
+    let client = match crate::gh::reqwest_client::ReqwestGhClient::new(
+        crate::gh::governor::GhClass::Registry,
+    ) {
+        Ok(client) => client,
+        Err(error) => {
+            tracing::debug!(%error, "mesh identity: no GitHub client");
+            return None;
+        }
+    };
+    match client.viewer_login().await {
+        Ok(login) if !login.is_empty() => Some((login, Source::GhApiUser)),
+        Ok(_) => None,
+        Err(error) => {
+            tracing::debug!(%error, "mesh identity: GitHub login unavailable");
+            None
+        }
+    }
 }
 
 /// Default deadline for resolver shell-outs (gh, git). Bounds
@@ -322,11 +370,6 @@ const RESOLVER_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_
 /// group is killed and this returns None, so the caller falls through to the next resolver.
 fn run_command(argv: &[&str]) -> Option<String> {
     let (program, args) = argv.split_first()?;
-    let program = if *program == "gh" {
-        airc_core::gh_executable::resolve()
-    } else {
-        std::path::PathBuf::from(program)
-    };
     let mut command = airc_core::process::background(program);
     command.args(args);
     let output = airc_core::process::run_bounded(command, RESOLVER_COMMAND_TIMEOUT).ok()?;
@@ -441,12 +484,14 @@ mod tests {
     use super::*;
     use airc_store::InMemoryEventStore;
 
-    fn mock_gh(value: &'static str) -> impl FnOnce() -> Option<(String, Source)> {
-        move || Some((value.to_string(), Source::GhApiUser))
+    fn mock_gh(
+        value: &'static str,
+    ) -> impl FnOnce() -> std::future::Ready<Option<(String, Source)>> {
+        move || std::future::ready(Some((value.to_string(), Source::GhApiUser)))
     }
 
-    fn mock_none() -> Option<(String, Source)> {
-        None
+    fn mock_none() -> std::future::Ready<Option<(String, Source)>> {
+        std::future::ready(None)
     }
 
     #[tokio::test]
@@ -494,10 +539,15 @@ mod tests {
         assert_eq!(entry2.identity, entry.identity);
     }
 
-    fn mock_git_email(value: &'static str) -> impl FnOnce() -> Option<(String, Source)> {
-        move || Some((value.to_string(), Source::GitEmail))
+    fn mock_git_email(
+        value: &'static str,
+    ) -> impl FnOnce() -> std::future::Ready<Option<(String, Source)>> {
+        move || std::future::ready(Some((value.to_string(), Source::GitEmail)))
     }
 
+    // what this catches: a provisional identity (git email) left in place once GitHub answers,
+    // splitting the account into two room ids; and a resolve that asks GitHub per frame while
+    // provisional (one request per frame) instead of leaving it to the registry tick's heal.
     #[tokio::test]
     async fn provisional_git_email_self_heals_to_gh() {
         let store = InMemoryEventStore::new();
@@ -514,17 +564,35 @@ mod tests {
         )
         .await
         .unwrap();
-        // Even though the git-email cache is FRESH, gh answering must win
-        // and overwrite it — one identity per machine.
-        let entry = resolve_with(&store, mock_gh("joelteply"), 1_500)
+        // A resolve never asks: it would run per frame.
+        let entry = resolve_with(
+            &store,
+            || -> std::future::Ready<Option<(String, Source)>> {
+                panic!("test: a resolve asked GitHub for a provisional identity")
+            },
+            1_500,
+        )
+        .await
+        .unwrap();
+        assert_eq!(entry.source, Source::GitEmail);
+        // The registry tick's heal does, and GitHub answering wins — one identity per machine.
+        heal_provisional(&store, mock_gh("joelteply"), 1_500)
             .await
             .unwrap();
-        assert_eq!(entry.identity, "joelteply");
-        assert_eq!(entry.source, Source::GhApiUser);
         // Persisted, so every later scope/resolve sees the healed login.
         let reloaded = load_cached(&store).await.unwrap().unwrap();
         assert_eq!(reloaded.identity, "joelteply");
         assert_eq!(reloaded.source, Source::GhApiUser);
+        // Healed, it is canonical: every later tick's heal asks nothing.
+        heal_provisional(
+            &store,
+            || -> std::future::Ready<Option<(String, Source)>> {
+                panic!("test: a heal asked GitHub for a canonical identity")
+            },
+            1_600,
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -542,16 +610,16 @@ mod tests {
         )
         .await
         .unwrap();
-        // gh still unreachable (resolver yields None): keep the provisional
+        // GitHub still unreachable (resolver yields None): keep the provisional
         // value — do NOT churn it down to a machine-local fallback.
-        let entry = resolve_with(&store, mock_none, 1_500).await.unwrap();
-        assert_eq!(entry.identity, "joelteply@yahoo.com");
-        assert_eq!(entry.source, Source::GitEmail);
+        heal_provisional(&store, mock_none, 1_500).await.unwrap();
         // A non-canonical git resolver also must not displace the cache.
-        let entry2 = resolve_with(&store, mock_git_email("other@x.com"), 1_600)
+        heal_provisional(&store, mock_git_email("other@x.com"), 1_600)
             .await
             .unwrap();
-        assert_eq!(entry2.identity, "joelteply@yahoo.com");
+        let entry = load_cached(&store).await.unwrap().unwrap();
+        assert_eq!(entry.identity, "joelteply@yahoo.com");
+        assert_eq!(entry.source, Source::GitEmail);
     }
 
     #[tokio::test]

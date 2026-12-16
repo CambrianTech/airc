@@ -603,6 +603,9 @@ mod verbs;
 mod gists;
 pub use gists::account_gists;
 
+#[path = "reqwest_client/user.rs"]
+mod user;
+
 #[cfg(test)]
 #[path = "reqwest_client/tests.rs"]
 mod tests;
