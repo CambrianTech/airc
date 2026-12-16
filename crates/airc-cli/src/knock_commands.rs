@@ -82,9 +82,16 @@ pub fn run_approval_field(field: &str) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-pub fn run_identity_json(name: &str, state_dir: &Path) -> Result<(), Box<dyn Error>> {
-    let identity = load_knock_identity(state_dir, name);
-    println!("{}", serde_json::to_string(&identity)?);
+pub async fn run_identity_json(name: &str, state_dir: &Path) -> Result<(), Box<dyn Error>> {
+    let stored = read_identity_file(state_dir);
+    let login = match string_field(&stored, "gh_login") {
+        Some(login) => Some(login),
+        None => fetch_gh_login().await,
+    };
+    println!(
+        "{}",
+        serde_json::to_string(&knock_identity(name, &stored, login))?
+    );
     Ok(())
 }
 
@@ -180,21 +187,23 @@ fn extract_knocker_pub(markdown: &str) -> Option<String> {
         })
 }
 
-fn load_knock_identity(state_dir: &Path, name: &str) -> Value {
-    let identity_path = state_dir.join("identity.json");
-    let identity = fs::read_to_string(identity_path)
+/// The scope's stored identity card, or `Null` when there is none yet.
+fn read_identity_file(state_dir: &Path) -> Value {
+    fs::read_to_string(state_dir.join("identity.json"))
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .unwrap_or(Value::Null);
+        .unwrap_or(Value::Null)
+}
 
+/// The identity JSON a knock issue embeds: the stored card's fields, and `login` (the stored
+/// `gh_login`, else the account's login read from GitHub) as `gh_login`.
+fn knock_identity(name: &str, stored: &Value, login: Option<String>) -> Value {
     json!({
         "name": name,
-        "pronouns": string_field(&identity, "pronouns").unwrap_or_default(),
-        "role": string_field(&identity, "role").unwrap_or_default(),
-        "bio": string_field(&identity, "bio").unwrap_or_default(),
-        "gh_login": string_field(&identity, "gh_login")
-            .or_else(query_gh_login)
-            .unwrap_or_default(),
+        "pronouns": string_field(stored, "pronouns").unwrap_or_default(),
+        "role": string_field(stored, "role").unwrap_or_default(),
+        "bio": string_field(stored, "bio").unwrap_or_default(),
+        "gh_login": login.unwrap_or_default(),
     })
 }
 
@@ -206,20 +215,25 @@ fn string_field(value: &Value, key: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn query_gh_login() -> Option<String> {
-    let output = airc_core::process::background(airc_core::gh_executable::resolve())
-        .args(["api", "user", "--jq", ".login"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let login = String::from_utf8(output.stdout).ok()?;
-    let login = login.trim();
-    if login.is_empty() {
-        None
-    } else {
-        Some(login.to_owned())
+/// The account's login, from one metered request (`GET /user`) on the governed client. A knock
+/// without it still goes out with an empty `gh_login`; the reason is printed to stderr.
+async fn fetch_gh_login() -> Option<String> {
+    let client = match airc_lib::gh::reqwest_client::ReqwestGhClient::new(
+        airc_lib::gh::governor::GhClass::Interactive,
+    ) {
+        Ok(client) => client,
+        Err(error) => {
+            eprintln!("airc knock: no GitHub client for the login: {error}");
+            return None;
+        }
+    };
+    match client.viewer_login().await {
+        Ok(login) if !login.is_empty() => Some(login),
+        Ok(_) => None,
+        Err(error) => {
+            eprintln!("airc knock: GitHub login unavailable: {error}");
+            None
+        }
     }
 }
 
@@ -339,7 +353,9 @@ mod tests {
         )
         .unwrap();
 
-        let value = load_knock_identity(dir.path(), "clio");
+        let stored = read_identity_file(dir.path());
+        let login = string_field(&stored, "gh_login");
+        let value = knock_identity("clio", &stored, login);
 
         assert_eq!(value["name"], "clio");
         assert_eq!(value["pronouns"], "they/them");
@@ -352,7 +368,11 @@ mod tests {
     fn identity_json_defaults_when_file_is_missing() {
         let dir = tempfile::tempdir().unwrap();
 
-        let value = load_knock_identity(dir.path(), "fresh");
+        // what this catches: a knock assembled with no identity file reaching the network (it
+        // spawned an unmetered gh call, from a unit test too); the login is the caller's input.
+        let stored = read_identity_file(dir.path());
+        assert_eq!(stored, Value::Null);
+        let value = knock_identity("fresh", &stored, None);
 
         assert_eq!(value["name"], "fresh");
         assert_eq!(value["pronouns"], "");
