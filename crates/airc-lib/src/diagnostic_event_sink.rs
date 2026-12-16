@@ -268,6 +268,7 @@ fn code_header_value(code: DiagnosticCode) -> &'static str {
         DiagnosticCode::PeerDialFailed => "peer_dial_failed",
         DiagnosticCode::RouterPortOpened => "router_port_opened",
         DiagnosticCode::RouterPortRefused => "router_port_refused",
+        DiagnosticCode::WebRtcConnectionOpened => "webrtc_connection_opened",
         DiagnosticCode::WebRtcConnectionDisconnected => "webrtc_connection_disconnected",
         DiagnosticCode::WebRtcConnectionLost => "webrtc_connection_lost",
         DiagnosticCode::FrameUndeliverable => "frame_undeliverable",
@@ -332,6 +333,7 @@ mod tests {
             DiagnosticCode::PeerDialFailed,
             DiagnosticCode::RouterPortOpened,
             DiagnosticCode::RouterPortRefused,
+            DiagnosticCode::WebRtcConnectionOpened,
             DiagnosticCode::WebRtcConnectionDisconnected,
             DiagnosticCode::WebRtcConnectionLost,
         ] {

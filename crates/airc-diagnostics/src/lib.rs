@@ -102,6 +102,9 @@ pub enum DiagnosticCode {
     /// No router port was opened for a host candidate; the field `reason` names the typed refusal
     /// (no gateway answered, the gateway refused, or its external address is not public).
     RouterPortRefused,
+    /// A WebRTC connection reached Connected; the fields `local` and `remote` name the candidate
+    /// pair ICE selected, type and address (`webrtc_path.rs`).
+    WebRtcConnectionOpened,
     /// A connected WebRTC path reported Disconnected; it may recover, and ICE reports Failed if
     /// it does not (`webrtc_path.rs`).
     WebRtcConnectionDisconnected,
