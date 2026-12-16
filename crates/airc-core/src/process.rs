@@ -220,7 +220,7 @@ mod ownership_tests {
     /// client (`airc-lib`'s `gh::reqwest_client`), which reserves in the shared budget and reads
     /// GitHub's limits back from its headers. A spawn outside this list is a request nobody
     /// budgeted. The list only shrinks: `sos_commands` and `channel_gist_commands` reserve on the
-    /// governor before spawning, `work_commands_gh` is the open debt (card dec35ec7).
+    /// governor before spawning, and are the next to move onto the metered client.
     const GH_SPAWN_OWNERS: &[&str] = &[
         // `airc gh run --`: the governed runner itself.
         "airc-cli/src/gh_commands.rs",
@@ -230,7 +230,6 @@ mod ownership_tests {
         "airc-lib/src/gh/reqwest_client.rs",
         "airc-cli/src/sos_commands.rs",
         "airc-cli/src/channel_gist_commands.rs",
-        "airc-cli/src/work_commands_gh.rs",
     ];
 
     fn rust_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {

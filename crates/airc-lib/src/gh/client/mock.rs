@@ -6,7 +6,8 @@ use async_trait::async_trait;
 use super::{
     BranchCheckRollupArgs, GhCheck, GhClient, GhError, IssueCreateArgs, IssueCreated, IssueView,
     IssueViewArgs, MergeReceipt, PrCommentArgs, PrCommented, PrCreateArgs, PrCreated, PrDiffArgs,
-    PrEditBaseArgs, PrForBranchArgs, PrMergeArgs, PrSummary, PrView, PrViewArgs,
+    PrEditBaseArgs, PrForBranchArgs, PrMergeArgs, PrRefs, PrRefsArgs, PrSummary, PrView,
+    PrViewArgs, RepoArgs,
 };
 
 /// One verb's queued responses and the arguments it was called with, in order. All state is
@@ -62,6 +63,8 @@ pub struct MockGhClient {
     pr_comment: Canned<PrCommentArgs, PrCommented>,
     issue_create: Canned<IssueCreateArgs, IssueCreated>,
     pr_for_branch: Canned<PrForBranchArgs, Option<PrSummary>>,
+    pr_refs: Canned<PrRefsArgs, PrRefs>,
+    repo_default_branch: Canned<RepoArgs, String>,
 }
 
 impl MockGhClient {
@@ -102,6 +105,12 @@ impl MockGhClient {
     }
     pub fn queue_pr_for_branch(&self, result: Result<Option<PrSummary>, GhError>) {
         self.pr_for_branch.queue(result);
+    }
+    pub fn queue_pr_refs(&self, result: Result<PrRefs, GhError>) {
+        self.pr_refs.queue(result);
+    }
+    pub fn queue_repo_default_branch(&self, result: Result<String, GhError>) {
+        self.repo_default_branch.queue(result);
     }
 
     // --- call records ---
@@ -155,6 +164,9 @@ impl MockGhClient {
     pub fn received_pr_for_branch_calls(&self) -> Vec<PrForBranchArgs> {
         self.pr_for_branch.received()
     }
+    pub fn received_pr_refs_calls(&self) -> Vec<PrRefsArgs> {
+        self.pr_refs.received()
+    }
 }
 
 /// Build the "no response queued" error so test failures name
@@ -201,6 +213,12 @@ impl GhClient for MockGhClient {
     }
     async fn pr_for_branch(&self, args: PrForBranchArgs) -> Result<Option<PrSummary>, GhError> {
         self.pr_for_branch.answer("pr_for_branch", args)
+    }
+    async fn pr_refs(&self, args: PrRefsArgs) -> Result<PrRefs, GhError> {
+        self.pr_refs.answer("pr_refs", args)
+    }
+    async fn repo_default_branch(&self, args: RepoArgs) -> Result<String, GhError> {
+        self.repo_default_branch.answer("repo_default_branch", args)
     }
 }
 

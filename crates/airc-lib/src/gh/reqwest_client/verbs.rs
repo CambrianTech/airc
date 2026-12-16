@@ -194,7 +194,8 @@ impl GhClient for ReqwestGhClient {
             .map_err(|refused| GhError::OutputParse(format!("pull request list URL: {refused}")))?;
         url.query_pairs_mut()
             .append_pair("state", "open")
-            .append_pair("head", &format!("{owner}:{}", args.head));
+            .append_pair("head", &format!("{owner}:{}", args.head))
+            .append_pair("base", &args.base);
         let response = self
             .send_authed(reqwest::Method::GET, url.as_str(), NO_BODY)
             .await?;
@@ -206,4 +207,58 @@ impl GhClient for ReqwestGhClient {
             base: pull.base.r#ref,
         }))
     }
+
+    async fn pr_refs(&self, args: PrRefsArgs) -> Result<PrRefs, GhError> {
+        let url = format!(
+            "{}/repos/{}/pulls/{}",
+            self.api_base, args.repo, args.number
+        );
+        let response = self
+            .send_authed(reqwest::Method::GET, &url, NO_BODY)
+            .await?;
+        let pull: PullRefs = self.decode(response).await?;
+        let state = match (pull.state.as_str(), pull.merged) {
+            (_, true) => PrState::Merged,
+            ("open", false) => PrState::Open,
+            ("closed", false) => PrState::Closed,
+            (other, false) => {
+                return Err(GhError::OutputParse(format!(
+                    "pull request #{} state `{other}` is neither open nor closed",
+                    args.number
+                )))
+            }
+        };
+        Ok(PrRefs {
+            state,
+            head: pull.head.r#ref,
+            base: pull.base.r#ref,
+        })
+    }
+
+    async fn repo_default_branch(&self, args: RepoArgs) -> Result<String, GhError> {
+        let url = format!("{}/repos/{}", self.api_base, args.repo);
+        let response = self
+            .send_authed(reqwest::Method::GET, &url, NO_BODY)
+            .await?;
+        let repo: RepoBody = self.decode(response).await?;
+        Ok(repo.default_branch)
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct PullRefs {
+    state: String,
+    merged: bool,
+    head: BranchRef,
+    base: BranchRef,
+}
+
+#[derive(serde::Deserialize)]
+struct BranchRef {
+    r#ref: String,
+}
+
+#[derive(serde::Deserialize)]
+struct RepoBody {
+    default_branch: String,
 }

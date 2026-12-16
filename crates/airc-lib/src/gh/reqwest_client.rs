@@ -13,7 +13,7 @@ use super::client::{
     map_spawn_error, parse_issue_view, BranchCheckRollupArgs, GhCheck, GhClient, GhError,
     IssueCreateArgs, IssueCreated, IssueView, IssueViewArgs, MergeReceipt, PrCommentArgs,
     PrCommented, PrCreateArgs, PrCreated, PrDiffArgs, PrEditBaseArgs, PrForBranchArgs, PrMergeArgs,
-    PrSummary, PrView, PrViewArgs,
+    PrRefs, PrRefsArgs, PrState, PrSummary, PrView, PrViewArgs, RepoArgs,
 };
 use super::governor::GhClass;
 use super::meter::GhMeter;
