@@ -18,11 +18,21 @@
 //! A late state event from an old connection must never remove its replacement. The handler holds
 //! a weak reference to its own connection, and removal happens only while the registered
 //! connection for the peer is that same connection.
+//!
+//! ## Opened
+//!
+//! A path that reaches Connected publishes the candidate pair ICE selected (each side's type and
+//! address), so a node's log says which route carried the connection: a host pair on one LAN, a
+//! router-mapped port, a reflexive address or a relay. Measured 2026-12-16: the factory-to-home
+//! datachannel came up at 15:52Z and its only trace was transport health.
 
 use std::sync::{Arc, OnceLock, Weak};
+use std::time::Instant;
 
 use airc_core::PeerId;
 use airc_diagnostics::{DiagnosticCode, DiagnosticComponent, DiagnosticEvent, DiagnosticSeverity};
+use rtc::statistics::report::{RTCStatsReport, RTCStatsReportEntry};
+use rtc::statistics::StatsSelector;
 use webrtc::peer_connection::{PeerConnection, RTCPeerConnectionState};
 
 use crate::Airc;
@@ -33,6 +43,8 @@ pub(crate) type OwnConnection = Arc<OnceLock<Weak<dyn PeerConnection>>>;
 /// What a connection-state change means for a registered path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PathChange {
+    /// ICE connected the pair; publish the route it chose.
+    Opened,
     /// The path may recover; publish it, change nothing.
     Wobbled,
     /// The path is gone; remove it so the pair can offer again.
@@ -44,12 +56,12 @@ enum PathChange {
 impl PathChange {
     fn of(state: RTCPeerConnectionState) -> Self {
         match state {
+            RTCPeerConnectionState::Connected => Self::Opened,
             RTCPeerConnectionState::Disconnected => Self::Wobbled,
             RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed => Self::Lost,
             RTCPeerConnectionState::Unspecified
             | RTCPeerConnectionState::New
-            | RTCPeerConnectionState::Connecting
-            | RTCPeerConnectionState::Connected => Self::Unchanged,
+            | RTCPeerConnectionState::Connecting => Self::Unchanged,
         }
     }
 }
@@ -64,6 +76,26 @@ impl Airc {
     ) {
         match PathChange::of(state) {
             PathChange::Unchanged => {}
+            PathChange::Opened => {
+                let Some(connection) = own.get().and_then(Weak::upgrade) else {
+                    return;
+                };
+                let report = connection
+                    .get_stats(Instant::now(), StatsSelector::None)
+                    .await;
+                let route = SelectedRoute::of(&report);
+                self.diag_sink().emit(
+                    DiagnosticEvent::new(
+                        DiagnosticSeverity::Info,
+                        DiagnosticComponent::WebRtc,
+                        DiagnosticCode::WebRtcConnectionOpened,
+                        "webrtc connection opened on the candidate pair ICE selected",
+                    )
+                    .with_field("peer", peer)
+                    .with_field("local", route.local)
+                    .with_field("remote", route.remote),
+                );
+            }
             PathChange::Wobbled => self.diag_sink().emit(
                 DiagnosticEvent::new(
                     DiagnosticSeverity::Info,
@@ -117,14 +149,61 @@ impl Airc {
     }
 }
 
+/// The candidate pair a connected transport selected, one side each as `type address:port`.
+#[derive(Debug, PartialEq, Eq)]
+struct SelectedRoute {
+    local: String,
+    remote: String,
+}
+
+impl SelectedRoute {
+    /// Read the selected pair from a stats report. A side the report does not carry reads
+    /// `unreported`, so the event still says which half the engine left out.
+    fn of(report: &RTCStatsReport) -> Self {
+        let pair = report
+            .transport()
+            .and_then(|transport| report.get(&transport.selected_candidate_pair_id))
+            .and_then(|entry| match entry {
+                RTCStatsReportEntry::IceCandidatePair(pair) => Some(pair),
+                _ => None,
+            });
+        let side = |id: Option<&str>| -> String {
+            let candidate = id
+                .and_then(|id| report.get(id))
+                .and_then(|entry| match entry {
+                    RTCStatsReportEntry::LocalCandidate(candidate)
+                    | RTCStatsReportEntry::RemoteCandidate(candidate) => Some(candidate),
+                    _ => None,
+                });
+            match candidate {
+                Some(candidate) => match &candidate.address {
+                    Some(address) => {
+                        format!("{} {address}:{}", candidate.candidate_type, candidate.port)
+                    }
+                    None => format!(
+                        "{} (address withheld):{}",
+                        candidate.candidate_type, candidate.port
+                    ),
+                },
+                None => "unreported".to_string(),
+            }
+        };
+        Self {
+            local: side(pair.map(|pair| pair.local_candidate_id.as_str())),
+            remote: side(pair.map(|pair| pair.remote_candidate_id.as_str())),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn only_failed_or_closed_removes_a_path() {
-        // what this catches: removing a path that may still recover (Disconnected), or keeping a
-        // dead one registered (Failed/Closed), which blocks every re-offer as a duplicate.
+    fn each_connection_state_maps_to_its_path_change() {
+        // what this catches: removing a path that may still recover (Disconnected), keeping a
+        // dead one registered (Failed/Closed), which blocks every re-offer as a duplicate, or a
+        // connection that opens without publishing the route it chose (Connected).
         assert_eq!(
             PathChange::of(RTCPeerConnectionState::Failed),
             PathChange::Lost
@@ -139,7 +218,7 @@ mod tests {
         );
         assert_eq!(
             PathChange::of(RTCPeerConnectionState::Connected),
-            PathChange::Unchanged
+            PathChange::Opened
         );
     }
 }
