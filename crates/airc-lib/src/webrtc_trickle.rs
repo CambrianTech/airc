@@ -18,9 +18,10 @@ use webrtc::peer_connection::{PeerConnection, RTCIceCandidateInit};
 
 use crate::error::AircError;
 use crate::stream::EventStream;
-use crate::webrtc::{ice_outcome, parse_signaling_event, IceOutcome};
+use crate::webrtc::parse_signaling_event;
 use crate::webrtc_gist_signal::SignedSignal;
 use crate::webrtc_signaling::SignalingMessage;
+use crate::webrtc_verdict::Verdict;
 use crate::Airc;
 
 /// Where a handshake hears its peer's setup messages.
@@ -204,15 +205,15 @@ impl Trickle {
     }
 
     /// Wait for ICE's verdict while sending local candidates and adding the peer's.
-    pub(crate) async fn until_outcome(
+    pub(crate) async fn until_connected(
         &mut self,
         pc: &Arc<dyn PeerConnection>,
-        outcome_rx: &mut webrtc::runtime::Receiver<IceOutcome>,
+        verdict: &Verdict,
         side: &str,
     ) -> Result<(), AircError> {
         loop {
             tokio::select! {
-                outcome = ice_outcome(outcome_rx, side) => return outcome,
+                connected = verdict.connected(side) => return connected,
                 message = self.next() => {
                     if let Some(init) = self.candidate_of(&message?) {
                         add_remote_candidate(pc, init).await;

@@ -92,6 +92,7 @@ pub mod webrtc_media;
 mod webrtc_path;
 pub mod webrtc_signaling;
 mod webrtc_trickle;
+mod webrtc_verdict;
 pub mod work;
 pub(crate) mod work_board_cache;
 pub mod work_manager;

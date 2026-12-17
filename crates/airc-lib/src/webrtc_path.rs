@@ -127,7 +127,11 @@ impl Airc {
 
     /// Remove `peer`'s channel, connection and subscriber when its registered connection is
     /// `connection`; whether anything was removed.
-    async fn remove_webrtc_path(&self, peer: PeerId, connection: &Arc<dyn PeerConnection>) -> bool {
+    pub(crate) async fn remove_webrtc_path(
+        &self,
+        peer: PeerId,
+        connection: &Arc<dyn PeerConnection>,
+    ) -> bool {
         let removed = {
             let mut channels = self.inner.webrtc_channels.lock().await;
             let mut connections = self.inner.webrtc_peer_connections.lock().await;
