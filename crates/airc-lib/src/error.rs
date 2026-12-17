@@ -144,11 +144,13 @@ pub enum AircError {
     },
 
     /// Caller attempted to mutate a work card from a room whose work
-    /// projection does not contain that card. Work cards are
+    /// projection does not contain that card. Only that is known here: the
+    /// card may be on another room's board, or no card may have this id
+    /// (a mistyped id was told to switch rooms, 2026-12-17). Work cards are
     /// room-scoped coordination state; transitions from another room
     /// would create false projections.
     #[error(
-        "work card {card_id} is not in current room {room_name} ({room_id}); switch to the card's room before mutating it"
+        "no work card {card_id} on the board of room {room_name} ({room_id}): check the full card id against the board, or act from the room whose board has it"
     )]
     WorkCardNotInCurrentRoom {
         card_id: airc_work::WorkCardId,
