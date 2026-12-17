@@ -6,12 +6,12 @@
 //! event frames over that channel. Audio/video media is out of scope.
 
 mod adapter;
+mod connection;
 mod error;
-mod runtime;
 
 pub use adapter::WebRtcDataChannelAdapter;
+pub use connection::peer_connection_builder;
 pub use error::WebRtcDataChannelError;
-pub use runtime::airc_webrtc_runtime;
 
 #[cfg(test)]
 mod tests;

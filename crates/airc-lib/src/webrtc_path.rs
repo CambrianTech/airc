@@ -110,17 +110,15 @@ impl Airc {
                     return;
                 };
                 if self.remove_webrtc_path(peer, &connection).await {
-                    let closed = connection.close().await;
-                    let mut event = DiagnosticEvent::warn(
+                    // Removed from the tables, it ends when this last reference drops. Never `close()`
+                    // here: this runs on the connection's own event loop, which close waits for.
+                    let event = DiagnosticEvent::warn(
                         DiagnosticComponent::WebRtc,
                         DiagnosticCode::WebRtcConnectionLost,
                         "a connected webrtc path ended; its channel is removed so the pair can offer again",
                     )
                     .with_field("peer", peer)
                     .with_field("state", format!("{state:?}"));
-                    if let Err(error) = closed {
-                        event = event.with_field("close_error", error);
-                    }
                     self.diag_sink().emit(event);
                 }
             }

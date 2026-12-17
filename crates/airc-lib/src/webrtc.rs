@@ -37,7 +37,7 @@ use airc_diagnostics::{
     DiagnosticCode, DiagnosticComponent, DiagnosticEvent, DiagnosticSink, StderrJsonDiagnosticSink,
 };
 use airc_protocol::FrameKind;
-use airc_transport::webrtc_datachannel::WebRtcDataChannelAdapter;
+use airc_transport::webrtc_datachannel::{peer_connection_builder, WebRtcDataChannelAdapter};
 use futures::StreamExt;
 use rtc::peer_connection::configuration::media_engine::MediaEngine;
 use rtc::peer_connection::configuration::setting_engine::SettingEngine;
@@ -47,8 +47,8 @@ use webrtc::data_channel::DataChannel;
 use webrtc::media_stream::track_local::TrackLocal;
 use webrtc::media_stream::track_remote::TrackRemote;
 use webrtc::peer_connection::{
-    PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceCandidateInit,
-    RTCPeerConnectionIceEvent, RTCPeerConnectionState, RTCSdpType, RTCSessionDescription,
+    PeerConnection, PeerConnectionEventHandler, RTCIceCandidateInit, RTCPeerConnectionIceEvent,
+    RTCPeerConnectionState, RTCSdpType, RTCSessionDescription,
 };
 use webrtc::runtime::{channel as rtc_channel, Sender as RtcSender};
 
@@ -151,7 +151,6 @@ impl Airc {
         let opened = prepared_tracks.opened();
 
         let session_id = Uuid::new_v4();
-        let runtime = airc_transport::webrtc_datachannel::airc_webrtc_runtime();
         let (candidate_tx, candidate_rx) = mpsc::unbounded_channel::<RTCIceCandidateInit>();
         let (connected_tx, mut connected_rx) = rtc_channel::<IceOutcome>(1);
         let ice = self.ice_config();
@@ -163,7 +162,7 @@ impl Airc {
         })?;
         let own: OwnConnection = Arc::new(OnceLock::new());
         let pc: Arc<dyn PeerConnection> = Arc::new(
-            PeerConnectionBuilder::new()
+            peer_connection_builder()
                 .with_configuration(ice.rtc_configuration())
                 .with_media_engine(default_media_engine()?)
                 .with_handler(Arc::new(OffererHandler {
@@ -173,8 +172,7 @@ impl Airc {
                     candidate_tx,
                     connected_tx,
                 }))
-                .with_runtime(runtime)
-                .with_udp_addrs(vec![udp_bind.as_str()])
+                .with_udp_addrs(vec![udp_bind])
                 .build()
                 .await
                 .map_err(|error| AircError::Transport(format!("webrtc build: {error}")))?,
@@ -359,7 +357,6 @@ impl Airc {
             }
         }
 
-        let runtime = airc_transport::webrtc_datachannel::airc_webrtc_runtime();
         let (candidate_tx, candidate_rx) = mpsc::unbounded_channel::<RTCIceCandidateInit>();
         let (connected_tx, mut connected_rx) = rtc_channel::<IceOutcome>(1);
         let (channel_tx, mut channel_rx) = mpsc::channel::<Arc<dyn DataChannel>>(1);
@@ -378,7 +375,7 @@ impl Airc {
             setting_engine.set_ice_timeouts(None, Some(ANSWERER_ICE_FAILED_TIMEOUT), None);
         }
         let pc: Arc<dyn PeerConnection> = Arc::new(
-            PeerConnectionBuilder::new()
+            peer_connection_builder()
                 .with_setting_engine(setting_engine)
                 .with_configuration(ice.rtc_configuration())
                 .with_media_engine(default_media_engine()?)
@@ -390,8 +387,7 @@ impl Airc {
                     connected_tx,
                     channel_tx,
                 }))
-                .with_runtime(runtime)
-                .with_udp_addrs(vec![udp_bind.as_str()])
+                .with_udp_addrs(vec![udp_bind])
                 .build()
                 .await
                 .map_err(|error| AircError::Transport(format!("webrtc build: {error}")))?,

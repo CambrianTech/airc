@@ -31,6 +31,10 @@ use rtc::rtp_transceiver::rtp_sender::RtpCodecKind;
 use rtc_media::Sample;
 use webrtc::media_stream::Track;
 
+/// Payload types of Opus and VP8 in the library's default codec table.
+const AUDIO_PT: u8 = 111;
+const VIDEO_PT: u8 = 96;
+
 static CRYPTO_INIT: LazyLock<Mutex<bool>> = LazyLock::new(|| Mutex::new(false));
 
 fn ensure_crypto_provider() {
@@ -85,6 +89,7 @@ async fn write_fixture_media_samples(opened: &OpenedWebRtcConnection) {
     opened.outgoing_audio[0]
         .write_sample(
             audio_ssrc,
+            AUDIO_PT,
             &Sample {
                 data: Bytes::from_static(&[0xf8, 0xff, 0xfe]),
                 duration: Duration::from_millis(20),
@@ -103,6 +108,7 @@ async fn write_fixture_media_samples(opened: &OpenedWebRtcConnection) {
     opened.outgoing_video[0]
         .write_sample(
             video_ssrc,
+            VIDEO_PT,
             &Sample {
                 data: Bytes::from_static(&[
                     0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x01, 0x00, 0x01, 0x00,

@@ -28,7 +28,7 @@ ed25519-dalek = { version = "2", features = ["pkcs8"] }
 uuid = "1"
 x509-parser = "0.18"
 bytes = "1"  # the datachannel send API takes BytesMut
-webrtc = { version = "0.20.0-alpha.1", default-features = false, features = ["runtime-tokio"] }
+webrtc = { version = "0.20.5", default-features = false, features = ["runtime-tokio"] }
 
 [dev-dependencies]
 tempfile = "3"

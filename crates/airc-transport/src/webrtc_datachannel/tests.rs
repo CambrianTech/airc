@@ -7,13 +7,12 @@ use futures::StreamExt;
 use tokio::sync::mpsc;
 use webrtc::data_channel::DataChannel;
 use webrtc::peer_connection::{
-    PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState,
-    RTCPeerConnectionState,
+    PeerConnection, PeerConnectionEventHandler, RTCIceGatheringState, RTCPeerConnectionState,
 };
-use webrtc::runtime::{channel, timeout as rtc_timeout, Sender};
+use webrtc::runtime::{channel, Sender};
 
 use crate::transport::Transport;
-use crate::webrtc_datachannel::WebRtcDataChannelAdapter;
+use crate::webrtc_datachannel::{peer_connection_builder, WebRtcDataChannelAdapter};
 
 struct OffererHandler {
     gather_complete_tx: Sender<()>,
@@ -100,8 +99,6 @@ async fn established_adapters() -> (
     Arc<dyn webrtc::peer_connection::PeerConnection>,
     Arc<dyn webrtc::peer_connection::PeerConnection>,
 ) {
-    let runtime = super::airc_webrtc_runtime();
-
     let (offerer_gather_tx, mut offerer_gather_rx) = channel::<()>(1);
     let (offerer_connected_tx, mut offerer_connected_rx) = channel::<()>(1);
     let (answerer_gather_tx, mut answerer_gather_rx) = channel::<()>(1);
@@ -109,12 +106,11 @@ async fn established_adapters() -> (
     let (answer_adapter_tx, mut answer_adapter_rx) = mpsc::channel(1);
 
     let offerer_pc = Arc::new(
-        PeerConnectionBuilder::new()
+        peer_connection_builder()
             .with_handler(Arc::new(OffererHandler {
                 gather_complete_tx: offerer_gather_tx,
                 connected_tx: offerer_connected_tx,
             }))
-            .with_runtime(runtime.clone())
             .with_udp_addrs(vec!["127.0.0.1:0"])
             .build()
             .await
@@ -132,20 +128,19 @@ async fn established_adapters() -> (
         .set_local_description(offer)
         .await
         .expect("set offer local description");
-    let _ = rtc_timeout(Duration::from_secs(5), offerer_gather_rx.recv()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), offerer_gather_rx.recv()).await;
     let offer_sdp = offerer_pc
         .local_description()
         .await
         .expect("offerer local description");
 
     let answerer_pc = Arc::new(
-        PeerConnectionBuilder::new()
+        peer_connection_builder()
             .with_handler(Arc::new(AnswererHandler {
                 gather_complete_tx: answerer_gather_tx,
                 connected_tx: answerer_connected_tx,
                 adapter_tx: answer_adapter_tx,
             }))
-            .with_runtime(runtime.clone())
             .with_udp_addrs(vec!["127.0.0.1:0"])
             .build()
             .await
@@ -161,7 +156,7 @@ async fn established_adapters() -> (
         .set_local_description(answer)
         .await
         .expect("answerer local description");
-    let _ = rtc_timeout(Duration::from_secs(5), answerer_gather_rx.recv()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), answerer_gather_rx.recv()).await;
     let answer_sdp = answerer_pc
         .local_description()
         .await
@@ -172,11 +167,11 @@ async fn established_adapters() -> (
         .await
         .expect("offerer remote answer");
 
-    rtc_timeout(Duration::from_secs(15), offerer_connected_rx.recv())
+    tokio::time::timeout(Duration::from_secs(15), offerer_connected_rx.recv())
         .await
         .expect("offerer connected timeout")
         .expect("offerer connected channel");
-    rtc_timeout(Duration::from_secs(5), answerer_connected_rx.recv())
+    tokio::time::timeout(Duration::from_secs(5), answerer_connected_rx.recv())
         .await
         .expect("answerer connected timeout")
         .expect("answerer connected channel");
@@ -273,15 +268,13 @@ impl PeerConnectionEventHandler for StateProbe {
 // peer is unreachable. The answerer vanishes right after answering; the offerer must still be told Failed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unreachable_peer_ends_in_a_failed_connection_state() {
-    let runtime = super::airc_webrtc_runtime();
     let (offerer_gather_tx, mut offerer_gather_rx) = channel::<()>(1);
     let (states_tx, mut states_rx) = mpsc::unbounded_channel();
-    let offerer_pc = PeerConnectionBuilder::new()
+    let offerer_pc = peer_connection_builder()
         .with_handler(Arc::new(StateProbe {
             gather_complete_tx: offerer_gather_tx,
             states: states_tx,
         }))
-        .with_runtime(runtime.clone())
         .with_udp_addrs(vec!["127.0.0.1:0"])
         .build()
         .await
@@ -295,17 +288,16 @@ async fn an_unreachable_peer_ends_in_a_failed_connection_state() {
         .set_local_description(offer)
         .await
         .expect("offer local description");
-    let _ = rtc_timeout(Duration::from_secs(5), offerer_gather_rx.recv()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), offerer_gather_rx.recv()).await;
     let offer_sdp = offerer_pc.local_description().await.expect("offer sdp");
 
     let (answerer_gather_tx, mut answerer_gather_rx) = channel::<()>(1);
     let (answerer_states_tx, _answerer_states_rx) = mpsc::unbounded_channel();
-    let answerer_pc = PeerConnectionBuilder::new()
+    let answerer_pc = peer_connection_builder()
         .with_handler(Arc::new(StateProbe {
             gather_complete_tx: answerer_gather_tx,
             states: answerer_states_tx,
         }))
-        .with_runtime(runtime)
         .with_udp_addrs(vec!["127.0.0.1:0"])
         .build()
         .await
@@ -319,7 +311,7 @@ async fn an_unreachable_peer_ends_in_a_failed_connection_state() {
         .set_local_description(answer)
         .await
         .expect("answer local description");
-    let _ = rtc_timeout(Duration::from_secs(5), answerer_gather_rx.recv()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), answerer_gather_rx.recv()).await;
     let answer_sdp = answerer_pc.local_description().await.expect("answer sdp");
     bounded("answerer close", answerer_pc.close())
         .await
@@ -364,4 +356,43 @@ async fn bounded<T>(step: &str, future: impl std::future::Future<Output = T>) ->
         }
         Err(_) => panic!("step {step} did not finish within 60 s"),
     }
+}
+
+// what this catches: a handshake that ends in an error drops its connection, and the connection's event
+// loop must end with it. On webrtc 0.20.0-alpha.1 each dropped connection left its loop running and
+// spinning: the airc daemon reached 480% CPU ten minutes after start with no peer connected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_connection_ends_its_event_loop() {
+    let (gather_tx, _gather_rx) = channel::<()>(1);
+    let (states_tx, _states_rx) = mpsc::unbounded_channel();
+    let handler = Arc::new(StateProbe {
+        gather_complete_tx: gather_tx,
+        states: states_tx,
+    });
+    let held_by_the_loop = Arc::downgrade(&handler);
+    let connection = peer_connection_builder()
+        .with_handler(handler)
+        .with_udp_addrs(vec!["127.0.0.1:0"])
+        .build()
+        .await
+        .expect("peer connection");
+    let channel = connection
+        .create_data_channel("airc", None)
+        .await
+        .expect("datachannel");
+    let offer = connection.create_offer(None).await.expect("offer");
+    connection
+        .set_local_description(offer)
+        .await
+        .expect("offer local description");
+    drop(channel);
+    drop(connection);
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while held_by_the_loop.strong_count() > 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the event loop outlived its connection");
 }
