@@ -426,9 +426,15 @@ impl Airc {
             }
         });
 
-        // The one wildcard listener's port is shared by both rungs. If
-        // neither rung is advertised, no listener is bound yet.
-        let Some(port) = current_lan.or(current_tailscale).map(|addr| addr.port()) else {
+        // Both rungs share the one listener's port. Ask the listener itself: a machine between
+        // networks advertises nothing while it is still bound.
+        let Some(port) = self
+            .lan_adapter()
+            .await?
+            .bound_addr()
+            .await
+            .map(|addr| addr.port())
+        else {
             if lan_ip.is_some() || tailscale_ip.is_some() {
                 let advertised = self.listen_lan_advertising(lan_ip, tailscale_ip).await?;
                 return Ok(!advertised.is_empty());
@@ -743,6 +749,20 @@ mod tests {
         (dir, airc)
     }
 
+    /// A real (loopback) listener, advertised as `ip`; the port it is bound to.
+    async fn listening_as(airc: &Airc, ip: Ipv4Addr) -> u16 {
+        airc.listen_lan_advertising_for_test(None, None)
+            .await
+            .unwrap();
+        let bound = airc.lan_adapter().await.unwrap().bound_addr().await;
+        let port = bound.expect("just bound").port();
+        airc.upsert_route_endpoint(RouteEndpoint::LanTcp {
+            addr: SocketAddr::from((ip, port)),
+        })
+        .unwrap();
+        port
+    }
+
     fn lan_addr(endpoints: &[RouteEndpoint]) -> Option<SocketAddr> {
         endpoints.iter().find_map(|e| match e {
             RouteEndpoint::LanTcp { addr } => Some(*addr),
@@ -763,10 +783,7 @@ mod tests {
     async fn lan_ip_change_readvertises_same_port_and_reports_changed() {
         let (_dir, airc) = test_airc().await;
         // Seed an already-advertised LAN endpoint on a known port.
-        airc.upsert_route_endpoint(RouteEndpoint::LanTcp {
-            addr: SocketAddr::from((Ipv4Addr::new(10, 0, 1, 16), 7777)),
-        })
-        .unwrap();
+        let port = listening_as(&airc, Ipv4Addr::new(10, 0, 1, 16)).await;
 
         let changed = airc
             .refresh_advertised_endpoints(Some(Ipv4Addr::new(192, 168, 1, 232)), None)
@@ -777,8 +794,30 @@ mod tests {
         let endpoints = airc.route_endpoints().unwrap();
         assert_eq!(
             lan_addr(&endpoints),
-            Some(SocketAddr::from((Ipv4Addr::new(192, 168, 1, 232), 7777))),
+            Some(SocketAddr::from((Ipv4Addr::new(192, 168, 1, 232), port))),
             "new IP must be advertised on the SAME bound port (no rebind)"
+        );
+    }
+
+    // what this catches: a laptop that lost its network and joined another stayed unreachable until
+    // restart. With nothing advertised the tick bound a second listener and failed every time
+    // (572 "already has a bound listener" on the M5, 2026-12-16).
+    #[tokio::test]
+    async fn a_node_between_networks_advertises_the_next_one_on_the_same_port() {
+        let (_dir, airc) = test_airc().await;
+        let port = listening_as(&airc, Ipv4Addr::new(10, 0, 1, 16)).await;
+
+        assert!(airc.refresh_advertised_endpoints(None, None).await.unwrap());
+        assert_eq!(lan_addr(&airc.route_endpoints().unwrap()), None);
+
+        let next = Ipv4Addr::new(192, 168, 1, 232);
+        assert!(airc
+            .refresh_advertised_endpoints(Some(next), None)
+            .await
+            .unwrap());
+        assert_eq!(
+            lan_addr(&airc.route_endpoints().unwrap()),
+            Some(SocketAddr::from((next, port)))
         );
     }
 
@@ -787,10 +826,7 @@ mod tests {
     #[tokio::test]
     async fn unchanged_ip_reports_no_change() {
         let (_dir, airc) = test_airc().await;
-        airc.upsert_route_endpoint(RouteEndpoint::LanTcp {
-            addr: SocketAddr::from((Ipv4Addr::new(10, 0, 1, 16), 7777)),
-        })
-        .unwrap();
+        listening_as(&airc, Ipv4Addr::new(10, 0, 1, 16)).await;
 
         let changed = airc
             .refresh_advertised_endpoints(Some(Ipv4Addr::new(10, 0, 1, 16)), None)
@@ -851,10 +887,7 @@ mod tests {
     async fn refresh_withdraws_a_poisoned_advertised_bridge_ip() {
         let (_dir, airc) = test_airc().await;
         // A pre-hygiene daemon advertised its docker bridge address.
-        airc.upsert_route_endpoint(RouteEndpoint::LanTcp {
-            addr: SocketAddr::from((Ipv4Addr::new(172, 18, 0, 5), 7777)),
-        })
-        .unwrap();
+        listening_as(&airc, Ipv4Addr::new(172, 18, 0, 5)).await;
 
         // The tick re-detects the same poisoned IP — hygiene must refuse
         // it and withdraw the rung instead of keeping the ghost alive.
@@ -881,13 +914,14 @@ mod tests {
     #[tokio::test]
     async fn refresh_refuses_to_advertise_a_known_peers_address() {
         let (_dir, airc) = test_airc().await;
-        // A known peer's stored endpoint at (192.168.1.50, 7777).
+        let port = listening_as(&airc, Ipv4Addr::new(192, 168, 1, 232)).await;
+        // A known peer's stored endpoint at (192.168.1.50, port): our own port.
         let other = PeerId::from_u128(0x07e6_0000_0001);
         airc_trust::add(airc.wire_root(), other, [7u8; 32])
             .await
             .unwrap();
         let json = crate::route::endpoints_to_json(&[RouteEndpoint::LanTcp {
-            addr: SocketAddr::from((Ipv4Addr::new(192, 168, 1, 50), 7777)),
+            addr: SocketAddr::from((Ipv4Addr::new(192, 168, 1, 50), port)),
         }])
         .unwrap();
         airc_trust::set_endpoints_json(airc.wire_root(), other, Some(json), 1_000, None)
@@ -895,12 +929,7 @@ mod tests {
             .unwrap()
             .expect("other peer enrolled");
 
-        // Our currently-advertised rung shares port 7777; the tick then
-        // "detects" the other peer's IP (the corrupted-chain shape).
-        airc.upsert_route_endpoint(RouteEndpoint::LanTcp {
-            addr: SocketAddr::from((Ipv4Addr::new(192, 168, 1, 232), 7777)),
-        })
-        .unwrap();
+        // The tick then "detects" the other peer's IP (the corrupted-chain shape).
         let changed = airc
             .refresh_advertised_endpoints(Some(Ipv4Addr::new(192, 168, 1, 50)), None)
             .await
@@ -919,10 +948,7 @@ mod tests {
     #[tokio::test]
     async fn tailscale_toggle_adds_then_withdraws() {
         let (_dir, airc) = test_airc().await;
-        airc.upsert_route_endpoint(RouteEndpoint::LanTcp {
-            addr: SocketAddr::from((Ipv4Addr::new(192, 168, 1, 232), 7777)),
-        })
-        .unwrap();
+        let port = listening_as(&airc, Ipv4Addr::new(192, 168, 1, 232)).await;
 
         // Tailscale comes up.
         let changed = airc
@@ -936,7 +962,7 @@ mod tests {
         let endpoints = airc.route_endpoints().unwrap();
         assert_eq!(
             tailscale_addr(&endpoints),
-            Some(SocketAddr::from((Ipv4Addr::new(100, 79, 156, 3), 7777))),
+            Some(SocketAddr::from((Ipv4Addr::new(100, 79, 156, 3), port))),
             "Tailscale rung shares the one wildcard port"
         );
 
