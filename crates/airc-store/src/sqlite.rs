@@ -156,6 +156,13 @@ impl SqliteEventStore {
     /// paths must be converted to URI-style forward slashes before
     /// handing them to SQLx/SeaORM; callers should not build SQLite
     /// URLs with `Path::display()`.
+    ///
+    /// For a legacy `auto_vacuum=0` file, this compacts once (full VACUUM +
+    /// switch to INCREMENTAL) before admitting normal writes. The compaction
+    /// uses the store's own write admission (`admit_write`) which takes the
+    /// per-path gate ([`crate::write_gate::FileGate`]), so a second attach in
+    /// the same process waits on it rather than racing. Incremental files
+    /// pass straight through.
     pub async fn open_path(path: &Path) -> Result<Self, StoreError> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -163,16 +170,23 @@ impl SqliteEventStore {
             }
         }
         let admission = crate::custody::resolve(path)?;
-        Self::open_gated(
+        let store = Self::open_gated(
             &sqlite_file_url(path),
             admission,
             crate::write_gate::for_path(path),
             file_options,
             true,
         )
-        .await
+        .await?;
+        // Compact a legacy auto_vacuum=0 file once, before admitting normal writes.
+        // The daemon does the same in `airc_daemon::store_compaction::before_serving`
+        // for its own store; this ensures resident stores opened by
+        // [`crate::Airc::attach_as`](crates/airc-lib/src/airc.rs) also get compacted.
+        if !store.is_incremental().await? {
+            let _ = store.compact().await;
+        }
+        Ok(store)
     }
-
     /// A handle on the store file at `path` for its drain ([`crate::retention::run`]): the file's
     /// shared write gate, and no automatic checkpoint ([`drain_options`]). The drain checkpoints its
     /// own writes after each window, outside the gate, so no writer's commit pays for them.

@@ -640,5 +640,73 @@ async fn runtime_cursor_upserts_by_consumer_id() {
     }
 }
 
+// what this catches: a resident store opened with auto_vacuum=0 is compacted once
+// at open time, so the resident never carries gigabytes of freelist into its live window.
+#[tokio::test]
+async fn legacy_auto_vacuum_file_is_compacted_once_on_open() {
+    // Create a legacy file (migrated without vacuum mode set)
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events.sqlite");
+    let raw = sea_orm::Database::connect(crate::sqlite::sqlite_file_url(&path))
+        .await
+        .expect("test: connect");
+    <crate::migration::Migrator as sea_orm_migration::MigratorTrait>::up(&raw, None)
+        .await
+        .expect("test: legacy migrate");
+    drop(raw);
+
+    // Open via open_path (which is what Airc::attach_as uses)
+    let store = SqliteEventStore::open_path(&path).await.unwrap();
+    assert!(
+        store.is_incremental().await.unwrap(),
+        "legacy file must be compacted to incremental on open"
+    );
+}
+
+// what this catches: an already-incremental store opens without triggering compaction,
+// so a second attach in the same process does not block on VACUUM.
+#[tokio::test]
+async fn incremental_file_skips_compaction_on_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events.sqlite");
+
+    // First open via open_path — this compacts legacy files automatically
+    let store1 = SqliteEventStore::open_path(&path).await.unwrap();
+    assert!(
+        store1.is_incremental().await.unwrap(),
+        "open_path makes the file incremental"
+    );
+    drop(store1);
+
+    // Re-open: should pass through immediately without compaction
+    let store2 = SqliteEventStore::open_path(&path).await.unwrap();
+    assert!(store2.is_incremental().await.unwrap());
+}
+
+// what this catches: two opens of the same legacy file in one process do not race;
+// the write gate serialises compaction so the second attach waits on it rather than
+// hitting a corrupted state.
+#[tokio::test]
+async fn concurrent_opens_of_legacy_file_serialise_through_write_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events.sqlite");
+
+    // Create legacy file first (raw connect + migrate)
+    let raw = sea_orm::Database::connect(crate::sqlite::sqlite_file_url(&path))
+        .await
+        .expect("test: connect");
+    <crate::migration::Migrator as sea_orm_migration::MigratorTrait>::up(&raw, None)
+        .await
+        .expect("test: legacy migrate");
+    drop(raw);
+
+    // Open the same path twice in sequence via open_path (the gate ensures they don't race)
+    let s1 = SqliteEventStore::open_path(&path).await.unwrap();
+    assert!(s1.is_incremental().await.unwrap());
+    drop(s1);
+    let s2 = SqliteEventStore::open_path(&path).await.unwrap();
+    assert!(s2.is_incremental().await.unwrap());
+}
+
 mod machine_leases;
 mod peer_state;

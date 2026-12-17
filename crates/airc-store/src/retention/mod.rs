@@ -572,9 +572,12 @@ impl SqliteEventStore {
 
     /// The one rebuild a legacy `auto_vacuum=0` file needs: a full VACUUM that also makes it
     /// incremental, then a TRUNCATE checkpoint. It holds every write for the whole rebuild (6.8 s
-    /// on a 2.9 GB file), so it runs only in a lifecycle stop window where nothing writes: the
-    /// daemon before it serves its file, and `airc store compact` for a store a process opens
-    /// itself, while that process is down. An incremental file is returned as it is.
+    /// on a 2.9 GB file), so it runs only in a lifecycle stop window where nothing writes:
+    /// `SqliteEventStore::open_path` calls it automatically for legacy resident stores before
+    /// admitting normal writes; the daemon calls it via
+    /// [`airc_daemon::store_compaction::before_serving`](crates/airc-daemon/src/store_compaction.rs)
+    /// for its own store before binding, and `airc store compact` re-invokes it for a process
+    /// whose resident cannot start until the file shrinks. An incremental file is returned as it is.
     pub async fn compact(&self) -> Result<StoreFootprint, StoreError> {
         if self.is_incremental().await? {
             return self.footprint().await;
