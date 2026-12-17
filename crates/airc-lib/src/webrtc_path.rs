@@ -155,7 +155,7 @@ struct SelectedRoute {
 }
 
 impl SelectedRoute {
-    /// Read the selected pair from a stats report. The engine (rtc 0.20.0-alpha.1,
+    /// Read the selected pair from a stats report. The engine (rtc 0.20.5,
     /// `handler/ice.rs`) records the pair's candidate ids raw, but registers each candidate under
     /// `RTCLocalIceCandidate_<id>` / `RTCRemoteIceCandidate_<id>` (`peer_connection/internal.rs`),
     /// so a side is looked up by that registered id. A side the report does not carry reads
@@ -164,9 +164,12 @@ impl SelectedRoute {
         let pair = report
             .transport()
             .and_then(|transport| report.get(&transport.selected_candidate_pair_id))
-            .and_then(|entry| match entry {
-                RTCStatsReportEntry::IceCandidatePair(pair) => Some(pair),
-                _ => None,
+            .and_then(|entry| {
+                if let RTCStatsReportEntry::IceCandidatePair(pair) = entry {
+                    Some(pair)
+                } else {
+                    None
+                }
             });
         let Some(pair) = pair else {
             return Self {
