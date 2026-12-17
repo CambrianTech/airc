@@ -398,6 +398,7 @@ async fn webrtc_orchestration_round_trip_over_mesh_signaling() {
 // STUN-reflexive candidates remained, and nothing crossed a symmetric NAT (the M5 at a factory
 // network, 2026-12-16). With the production bind and no STUN at all, two peers on this host
 // must connect on host candidates alone. Fails on the wildcard bind.
+#[ignore = "binds this host's real IPv4 address and may ask its router for a port; run with --ignored"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn host_candidates_carry_the_route_source_address_and_connect_without_stun() {
     ensure_crypto_provider();
