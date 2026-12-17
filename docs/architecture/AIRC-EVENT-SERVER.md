@@ -108,6 +108,7 @@ memory as a structure. The one parse belongs to the consumer that needs the stru
 | stored | body parsed again, to find a leading `@name`; one text row per header | `airc-bus/src/addressing.rs`, `bus_event_headers` |
 | fan-out | header names and values compared as strings | `airc-bus/src/subscriber_index.rs`, `airc-core/src/headers.rs` |
 | each client | body parsed again for every event it receives, wanted or not; headers cloned again | `airc-lib/src/daemon.rs` `project` |
+| event kind | body opened on every `Event` to see whether it is an identity card | same function |
 
 So the body is parsed three times and written twice before its consumer looks at it, and once more per further client.
 
@@ -125,7 +126,8 @@ events. `airc.channel_name` repeats a name the channel id already identifies.
 3. *A peer frame is the bus's own FlatBuffer.* The signature covers the sender's bytes as received. Checking it needs no
    second encoding, and the bytes that were checked are the bytes that are stored and forwarded.
 4. *A client hands out the body as bytes.* `TranscriptEvent` decodes it when the consumer asks, and filters are applied in
-   the daemon, so an unwanted event costs its client nothing.
+   the daemon, so an unwanted event costs its client nothing. An identity card is named by its kind, never
+   recognized by opening a body.
 
 Each step is a format change where it touches the wire or the store: the version goes up, every node updates, and the old
 form is deleted in the same change. Order: 4 (no format change), 2, 1, 3.
