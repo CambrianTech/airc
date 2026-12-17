@@ -287,6 +287,54 @@ async fn attach_ok(daemon: &TestDaemon, request: AttachRequest) -> airc_ipc::tra
     }
 }
 
+// what this catches: the filter reaching the store. A page holds the newest
+// events the consumer asked for, however many others are newer, and its summary
+// counts only those; a room with more unread than the store counts says "at
+// least"; a bookmark at the tip gets no page at all.
+#[tokio::test]
+async fn a_filtered_attach_pages_and_counts_only_what_it_asked_for() {
+    let daemon = start_daemon().await;
+    let channel = RoomId::new();
+    let cursors = publish_n(&daemon, channel, 1_200).await;
+    let tip = *cursors.last().expect("published");
+    let events_only = AttachRequest::new(channel, AttachStart::FromTranscriptStart)
+        .with_kinds(vec![IpcKind::Event]);
+    let mut stream = attach_ok(&daemon, events_only).await;
+    let live = publish_live_at(&daemon, channel, b"a message").await;
+    let quiet = tokio::time::timeout(
+        Duration::from_millis(300),
+        read_frame::<_, Response>(&mut stream),
+    );
+    assert!(quiet.await.is_err(), "no event matches, so nothing is sent");
+
+    let everything = AttachRequest::new(channel, AttachStart::FromTranscriptStart);
+    let mut stream = attach_ok(&daemon, everything).await;
+    read_events(&mut stream, PAGE, "everything").await;
+    match next_frame(&mut stream, "everything: summary").await {
+        Response::AttachCursorAdvanced {
+            skipped,
+            skipped_at_least,
+            ..
+        } => assert_eq!(
+            (skipped, skipped_at_least),
+            (airc_core::HISTORY_COUNT_CAP - PAGE as u64, true)
+        ),
+        other => panic!("expected the summary, got {other:?}"),
+    }
+
+    let after_tip = AttachRequest::new(channel, AttachStart::After(tip));
+    let mut stream = attach_ok(&daemon, after_tip).await;
+    assert_eq!(
+        read_events(&mut stream, 1, "one unread").await,
+        ["a message"]
+    );
+    let current = AttachRequest::new(channel, AttachStart::After(live));
+    let mut stream = attach_ok(&daemon, current).await;
+    publish_live_at(&daemon, channel, b"next").await;
+    assert_eq!(read_events(&mut stream, 1, "current").await, ["next"]);
+    daemon.stop().await;
+}
+
 // what this catches (Joel, 2026-10-06: replaying history down a stream
 // "should be impossible"; attach "anchors at NOW and pages BACKWARD"): every
 // start in the past, whatever flags it carries, streams at most one page of

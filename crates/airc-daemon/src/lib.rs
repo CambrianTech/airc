@@ -35,6 +35,7 @@
 mod addressed_connection;
 pub use addressed_connection::AddressedAdmissionError;
 pub mod addressed_switch;
+mod attach_page;
 pub mod auto_update;
 #[cfg(unix)]
 mod file_capacity;

@@ -2,24 +2,16 @@
 //! sink and for a store's unsettled read, which loads its newest span by rowid and matches it
 //! here, from each envelope, needing no derived data or index.
 
-use airc_core::{HeaderFilter, HistoryCount, HistoryMatch, RoomId, RuntimeSelf};
+use airc_core::{HeaderFilter, HistoryCount, HistoryMatch, RuntimeSelf};
 
-use crate::envelope::{Cursor, Envelope};
+use crate::envelope::Envelope;
+use crate::history_range::HistoryRange;
 
-fn in_range(e: &Envelope, channel: RoomId, after: &Cursor, through: &Cursor) -> bool {
-    e.channel == channel
-        && e.delivery.is_durable()
-        && e.cursor().is_after(after)
-        && !e.cursor().is_after(through)
-}
-
-/// The durable envelopes of `channel` in `(after, through]` matching `rule`: the first `limit`
+/// The envelopes of `range` matching `rule`: the first `limit`
 /// in cursor order (the last `limit` for `tail`).
 pub fn page<'a>(
     events: impl IntoIterator<Item = &'a Envelope>,
-    channel: RoomId,
-    after: Cursor,
-    through: Cursor,
+    range: HistoryRange<'_>,
     rule: HistoryMatch<'_>,
     limit: usize,
     tail: bool,
@@ -27,27 +19,25 @@ pub fn page<'a>(
     airc_core::bounded_selection::select(
         events
             .into_iter()
-            .filter(|e| in_range(e, channel, &after, &through) && e.matches_history(rule)),
+            .filter(|e| range.admits(e) && e.matches_history(rule)),
         |e| (e.seq, e.event_id.0),
         limit,
         tail,
     )
 }
 
-/// How many durable envelopes of `channel` in `(after, through]` match `headers`, without
+/// How many envelopes of `range` match `headers`, without
 /// `exclude`'s own sends: newest first, stopping past the cap like every store's count.
 pub fn count<'a>(
     events: impl IntoIterator<Item = &'a Envelope>,
-    channel: RoomId,
-    after: Cursor,
-    through: Cursor,
+    range: HistoryRange<'_>,
     headers: &HeaderFilter,
     exclude: Option<&RuntimeSelf>,
 ) -> HistoryCount {
     let mut matched: Vec<&Envelope> = events
         .into_iter()
         .filter(|e| {
-            in_range(e, channel, &after, &through)
+            range.admits(e)
                 && headers.matches(&e.headers)
                 && !exclude.is_some_and(|rule| rule.is_self(&e.headers, e.from.1))
         })

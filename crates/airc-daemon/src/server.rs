@@ -32,6 +32,7 @@ use airc_ipc::request::{AttachRequest, AttachStart, Request};
 use airc_ipc::response::Response;
 use airc_ipc::transport::{IpcAcceptError, IpcListener, IpcStream};
 
+use crate::attach_page::AttachPage;
 use crate::handlers::dispatch;
 use crate::state::DaemonState;
 
@@ -605,7 +606,7 @@ where
     // written twice.
     let mut seen_through: Option<Cursor> = None;
     if let Some(bookmark) = past_start {
-        let page = attach_page(&state, channel, &filter, bookmark)
+        let page = AttachPage::read(&state, channel, &filter, bookmark)
             .await
             .map_err(|error| DaemonError::Io(std::io::Error::other(error)))?;
         for env in &page.events {
@@ -946,7 +947,7 @@ where
     // its room. The room's resume point moves to its page's tip, so a later
     // lag re-reads from there, never from the old bookmark.
     for (room, bookmark) in pages {
-        let page = attach_page(&state, room, &filter_for(room), bookmark)
+        let page = AttachPage::read(&state, room, &filter_for(room), bookmark)
             .await
             .map_err(|error| DaemonError::Io(std::io::Error::other(error)))?;
         for env in &page.events {
@@ -1030,25 +1031,6 @@ async fn client_hung_up<R: AsyncReadExt + Unpin>(mut reader: R) {
     }
 }
 
-/// The most history one attach streams: its newest page. Every start in the
-/// past, a bookmark or the transcript start, gets at most this many events,
-/// whatever the request asks (Joel, 2026-10-06: replaying more down a stream
-/// "should be impossible"). Older history is paged backward on demand with
-/// `Inbox { before }`.
-pub(crate) const ATTACH_PAGE: usize = 10;
-
-/// How many unread events beyond its page an attach counts before it reports
-/// "at least this many". Counting is a bounded store read, never a stream.
-const UNREAD_COUNT_CAP: u64 = 10_000;
-
-/// How many durable rows one attach's backward walk reads, matched or not.
-/// The match cap alone let a rarely-matching filter scan the whole store
-/// (Fable on #1543); past this the count is reported as "at least".
-const PAGE_SCAN_ROWS_CAP: u64 = 50_000;
-
-/// Durable rows read per backward step of the page-and-count walk.
-const PAGE_SCAN_STEP: usize = 256;
-
 /// `None` = the live edge only; `Some(None)` = the transcript start;
 /// `Some(Some(c))` = a bookmark. The last two are both "a start in the past"
 /// and are served the same way: one page, then live.
@@ -1058,101 +1040,6 @@ fn past_start_of(start: AttachStart) -> Option<Option<Cursor>> {
         AttachStart::FromTranscriptStart => Some(None),
         AttachStart::After(c) => Some(Some(Cursor::new(Seq::new(c.epoch, c.counter), c.event_id))),
     }
-}
-
-/// One attach's page: the newest events the consumer's filter admits, after
-/// its bookmark, oldest first; how many more it left out; and the tip the
-/// page was read at, so the live stream never writes an event twice.
-struct AttachPage {
-    events: Vec<Arc<Envelope>>,
-    skipped: u64,
-    /// The walk stopped at a cap before reaching the bookmark or the start:
-    /// `skipped` is a lower bound, not a count.
-    skipped_at_least: bool,
-    through: Option<Cursor>,
-}
-
-impl AttachPage {
-    /// The summary frame: written whenever the page left something out (the
-    /// consumer must know there is more to page back), or when the consumer
-    /// persists cursors and the page delivered anything. `channel` names the
-    /// room on a set attach, where one stream carries several.
-    fn summary(&self, heartbeat: bool, channel: Option<airc_core::RoomId>) -> Option<Response> {
-        let through = self.through?;
-        (self.skipped > 0 || (heartbeat && !self.events.is_empty())).then_some(
-            Response::AttachCursorAdvanced {
-                skipped: self.skipped,
-                advanced_to: airc_ipc::request::IpcCursor {
-                    epoch: through.seq.epoch,
-                    counter: through.seq.counter,
-                    event_id: through.event_id,
-                },
-                channel,
-                skipped_at_least: self.skipped_at_least,
-            },
-        )
-    }
-}
-
-/// Read one attach's page BACKWARD from the tip: the newest `ATTACH_PAGE`
-/// durable events after `bookmark` that `filter` admits, and a count of the
-/// older ones it left out (capped at `UNREAD_COUNT_CAP`). Work is bounded by
-/// the count cap, never by how deep the room is or how old the bookmark.
-async fn attach_page(
-    state: &DaemonState,
-    channel: airc_core::RoomId,
-    filter: &Filter,
-    bookmark: Option<Cursor>,
-) -> Result<AttachPage, String> {
-    let mut newest_first: Vec<Arc<Envelope>> = Vec::new();
-    let mut skipped: u64 = 0;
-    let mut skipped_at_least = false;
-    let mut scanned: u64 = 0;
-    let mut through: Option<Cursor> = None;
-    let mut before: Option<Cursor> = None;
-    'walk: loop {
-        let rows = state
-            .router
-            .durable_tail_before(channel, before, PAGE_SCAN_STEP)
-            .await
-            .map_err(|error| format!("attach page: {error}"))?;
-        let exhausted = rows.len() < PAGE_SCAN_STEP;
-        for env in rows.iter().rev() {
-            let cursor = env.cursor();
-            through.get_or_insert(cursor);
-            if bookmark.is_some_and(|b| !cursor.is_after(&b)) {
-                break 'walk; // reached what the consumer had already read
-            }
-            scanned += 1;
-            if scanned > PAGE_SCAN_ROWS_CAP {
-                skipped_at_least = true;
-                break 'walk;
-            }
-            if !filter.matches(env) {
-                continue;
-            }
-            if newest_first.len() < ATTACH_PAGE {
-                newest_first.push(env.clone());
-            } else {
-                skipped += 1;
-                if skipped >= UNREAD_COUNT_CAP {
-                    skipped_at_least = true;
-                    break 'walk;
-                }
-            }
-        }
-        match rows.first() {
-            Some(oldest) if !exhausted => before = Some(oldest.cursor()),
-            _ => break,
-        }
-    }
-    newest_first.reverse();
-    Ok(AttachPage {
-        events: newest_first,
-        skipped,
-        skipped_at_least,
-        through,
-    })
 }
 
 async fn write_response<W>(writer: &mut W, response: &Response) -> Result<(), DaemonError>

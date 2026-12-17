@@ -606,9 +606,7 @@ async fn handle_scan_inbox(
     let page = match state
         .router
         .matching_history(
-            request.channel,
-            after,
-            through,
+            airc_bus::HistoryRange::new(request.channel, after, through),
             airc_core::HistoryMatch {
                 headers: &request.headers,
                 addressed_to: request.addressed_to,
@@ -643,9 +641,7 @@ async fn handle_count_inbox(
     match state
         .router
         .count_matching(
-            request.channel,
-            after,
-            through,
+            airc_bus::HistoryRange::new(request.channel, after, through),
             &request.headers,
             request.exclude_self.as_ref(),
         )

@@ -573,9 +573,7 @@ async fn cold_header_filtered_page_and_count_keep_system_events_and_cursor_ties(
     let origin = Cursor::new(Seq::new(0, 0), EventId::from_u128(0));
     let page = sink
         .page_matching(
-            ch,
-            origin,
-            second.cursor(),
+            airc_bus::HistoryRange::new(ch, origin, second.cursor()),
             airc_core::HistoryMatch::headers(&filter),
             1,
             false,
@@ -585,9 +583,7 @@ async fn cold_header_filtered_page_and_count_keep_system_events_and_cursor_ties(
     assert_eq!(page.rows[0].event_id, first.event_id);
     let next = sink
         .page_matching(
-            ch,
-            first.cursor(),
-            second.cursor(),
+            airc_bus::HistoryRange::new(ch, first.cursor(), second.cursor()),
             airc_core::HistoryMatch::headers(&filter),
             1,
             false,
@@ -598,15 +594,17 @@ async fn cold_header_filtered_page_and_count_keep_system_events_and_cursor_ties(
     assert_eq!(sink.page(ch, None, 600).await.unwrap().len(), 514);
     // The count is the same range, counted in the store: it agrees with the page.
     let routed = sink
-        .count_matching(ch, origin, second.cursor(), &filter, None)
+        .count_matching(
+            airc_bus::HistoryRange::new(ch, origin, second.cursor()),
+            &filter,
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(routed.count, 2);
     let all = sink
         .count_matching(
-            ch,
-            origin,
-            second.cursor(),
+            airc_bus::HistoryRange::new(ch, origin, second.cursor()),
             &airc_core::HeaderFilter::Any,
             None,
         )
@@ -615,7 +613,11 @@ async fn cold_header_filtered_page_and_count_keep_system_events_and_cursor_ties(
     assert_eq!(all.count, 514);
     assert!(all.oldest_ms <= all.newest_ms);
     let empty = sink
-        .count_matching(ch, second.cursor(), second.cursor(), &filter, None)
+        .count_matching(
+            airc_bus::HistoryRange::new(ch, second.cursor(), second.cursor()),
+            &filter,
+            None,
+        )
         .await
         .unwrap();
     // Reopened with its indexes and every row derived (this binary wrote them all): settled at
@@ -657,14 +659,24 @@ async fn addressee_scan_returns_only_candidates_through_an_ambient_flood() {
         addressed_to: Some(airc_core::AddresseeFilter { peer: me }),
     };
     let page = sink
-        .page_matching(ch, origin, through, rule, 10, true)
+        .page_matching(
+            airc_bus::HistoryRange::new(ch, origin, through),
+            rule,
+            10,
+            true,
+        )
         .await
         .unwrap();
     let ids: Vec<_> = page.rows.iter().map(|e| e.event_id).collect();
     assert_eq!(ids, [typed.event_id, led.event_id]);
     // Index evidence: each branch SEARCHes its own addressing index (rows
     // touched are candidates), never walks the room in cursor order.
-    let branches = page_rows(ch, origin, through, rule, 10, true);
+    let branches = page_rows(
+        airc_bus::HistoryRange::new(ch, origin, through),
+        rule,
+        10,
+        true,
+    );
     let indexes = [
         "idx_bus_events_room_addressed_peer",
         "idx_bus_events_room_leading_mention",
@@ -730,8 +742,16 @@ async fn a_feed_scan_has_no_delivery_predicate() {
         key: "airc.stream.id".into(),
     }));
     let rule = airc_core::HistoryMatch::headers(&scope);
-    let mut statements = page_rows(ch, origin, through, rule, 65, true);
-    statements.push(matching_rows(ch, origin, through, &scope));
+    let mut statements = page_rows(
+        airc_bus::HistoryRange::new(ch, origin, through),
+        rule,
+        65,
+        true,
+    );
+    statements.push(matching_rows(
+        airc_bus::HistoryRange::new(ch, origin, through),
+        &scope,
+    ));
     for query in &statements {
         let built = sea_orm::QueryTrait::build(query, sea_orm::DbBackend::Sqlite);
         // The column list names `delivery`; only the predicate matters.
@@ -759,7 +779,8 @@ async fn a_cursor_range_seeks_the_order_index_on_both_bounds() {
     let resume = bus_event::Entity::find()
         .filter(bus_event::Column::RoomId.eq(ch.as_uuid()))
         .filter(crate::cursor_range::bus_after(after));
-    let ranged = bus_event::Entity::find().filter(in_range(ch, after, through));
+    let ranged =
+        bus_event::Entity::find().filter(in_range(airc_bus::HistoryRange::new(ch, after, through)));
     let older = bus_event::Entity::find()
         .filter(bus_event::Column::RoomId.eq(ch.as_uuid()))
         .filter(crate::cursor_range::bus_before(after));
@@ -787,4 +808,85 @@ async fn a_cursor_range_seeks_the_order_index_on_both_bounds() {
             );
         }
     }
+}
+
+// what this catches: the SQL range and the in-memory matcher disagreeing about a page or a count.
+// Both answer one `HistoryRange`, so for every choice of kinds and headers, from the room's start
+// and from a bookmark, the store returns what `matched` selects from the same envelopes.
+#[tokio::test]
+async fn the_store_and_the_matcher_select_the_same_range() {
+    use airc_bus::{matched, HistoryRange};
+    use airc_core::{HeaderFilter, HistoryMatch};
+    let sink = SqliteDurableSink::in_memory().await.unwrap();
+    let ch = RoomId::from_u128(0x4a4e);
+    let rows: Vec<Envelope> = (1..120)
+        .map(|n| {
+            let kind = [Kind::Event, Kind::Message, Kind::Command][(n % 3) as usize];
+            let e = durable_kind_at(ch, kind, 1, n);
+            if n % 4 == 0 {
+                e.with_header("airc.stream.id", "s")
+            } else {
+                e
+            }
+        })
+        .collect();
+    sink.append_batch(&rows.iter().collect::<Vec<_>>())
+        .await
+        .unwrap();
+    let tip = rows[rows.len() - 2].cursor(); // the newest row is past the range
+    let unstreamed = HeaderFilter::Not(Box::new(HeaderFilter::Has {
+        key: "airc.stream.id".into(),
+    }));
+    let kinds: [Option<&[Kind]>; 4] = [
+        None,
+        Some(&[Kind::Message]),
+        Some(&[Kind::Message, Kind::Command]),
+        Some(&[Kind::Signal]),
+    ];
+    for range in [
+        HistoryRange::from_start(ch, tip),
+        HistoryRange::new(ch, rows[90].cursor(), tip),
+    ] {
+        for kinds in kinds {
+            let range = range.of_kinds(kinds);
+            for headers in [&HeaderFilter::Any, &unstreamed] {
+                let rule = HistoryMatch::headers(headers);
+                let ids = |page: &[Envelope]| page.iter().map(|e| e.event_id).collect::<Vec<_>>();
+                let page = sink.page_matching(range, rule, 10, true).await.unwrap();
+                assert_eq!(
+                    ids(&page.rows),
+                    ids(&matched::page(&rows, range, rule, 10, true)),
+                    "page {kinds:?}"
+                );
+                let count = sink.count_matching(range, headers, None).await.unwrap();
+                assert_eq!(
+                    count.count,
+                    matched::count(&rows, range, headers, None).count,
+                    "count {kinds:?}"
+                );
+            }
+        }
+    }
+}
+
+// what this catches: a tip read that fetches the newest row, payload and all, for a cursor its
+// index already holds. Every attach and every count asks for a room's tip.
+#[tokio::test]
+async fn a_rooms_tip_is_read_from_the_index_alone() {
+    let sink = SqliteDurableSink::in_memory().await.unwrap();
+    let ch = RoomId::from_u128(0x71b);
+    assert_eq!(sink.head_cursor(ch).await.unwrap(), None);
+    let newest = durable_at(ch, 2, 1);
+    sink.append_batch(&[&newest, &durable_at(ch, 1, 900)])
+        .await
+        .unwrap();
+    assert_eq!(sink.head_cursor(ch).await.unwrap(), Some(newest.cursor()));
+    let built = sea_orm::QueryTrait::build(&tip_row(ch), sea_orm::DbBackend::Sqlite);
+    let plan = crate::sqlite_only::query_plan(&sink.readers, built)
+        .await
+        .unwrap();
+    assert!(
+        plan.iter().all(|step| step.contains("COVERING INDEX")),
+        "{plan:?}"
+    );
 }
