@@ -809,6 +809,51 @@ async fn joining_a_room_keeps_the_position_and_delivers_the_new_room() {
     assert_eq!(live, [3]);
     next.acknowledge(1, true).await.unwrap();
 }
+// what this catches: joining a room with a past replaying that past as live. Its events from
+// before the session's position stay history; its next event is live.
+#[tokio::test]
+async fn a_joined_room_with_older_events_does_not_replay_them() {
+    let (dir, airc, room) = fixture().await;
+    append(&airc, room, 10).await;
+    let first = airc.prepare_agent_delivery("same", 8, 8).await.unwrap();
+    first.acknowledge(0, true).await.unwrap();
+    let added = join(&airc, dir.path(), "older-room").await;
+    append(&airc, added, 3).await;
+    let joined = airc.prepare_agent_delivery("same", 8, 8).await.unwrap();
+    assert!(joined.live_events().is_empty());
+    joined.acknowledge(0, true).await.unwrap();
+    append(&airc, added, 11).await;
+    let next = airc.prepare_agent_delivery("same", 8, 8).await.unwrap();
+    assert_eq!(next.live_events().len(), 1);
+    assert_eq!(next.live_events()[0].lamport, 11);
+}
+// what this catches: a session that leaves its last room and rejoins owing the room's whole
+// past. It continues from the agent's read marker: only what came while away is history.
+#[tokio::test]
+async fn leaving_the_last_room_and_rejoining_continues_from_the_marker() {
+    let (dir, airc, room) = fixture().await;
+    append(&airc, room, 1).await;
+    let first = airc.prepare_agent_delivery("same", 64, 8).await.unwrap();
+    first.acknowledge(0, true).await.unwrap();
+    append(&airc, room, 2).await;
+    let read = airc.prepare_agent_delivery("same", 64, 8).await.unwrap();
+    read.acknowledge(1, true).await.unwrap();
+    let mut set = airc.subscription_set().await.unwrap();
+    set.unsubscribe(&ChannelName::new("delivery-test").unwrap())
+        .unwrap();
+    subscriptions::save(airc.coordinator_store_for_test(), &set)
+        .await
+        .unwrap();
+    let away = airc.prepare_agent_delivery("same", 64, 8).await.unwrap();
+    away.acknowledge(0, true).await.unwrap();
+    append(&airc, room, 3).await;
+    assert_eq!(join(&airc, dir.path(), "delivery-test").await, room);
+    let mut back = airc.prepare_agent_delivery("same", 64, 8).await.unwrap();
+    let shown = summary(&mut back, &airc)
+        .await
+        .expect("what came while away");
+    assert_eq!(shown.counted.unwrap().count, 1);
+}
 // what this catches: a session first seen before it had any room (the multisort tab, refused
 // for three days), or one that then owes the room's whole past. It starts as a new reader.
 #[tokio::test]
