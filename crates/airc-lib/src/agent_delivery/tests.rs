@@ -737,7 +737,7 @@ async fn unacknowledged_output_replays() {
     assert_eq!(second.live_events()[0].lamport, 2);
 }
 #[tokio::test]
-async fn aliases_share_ownership_a_concurrent_prepare_waits_and_new_scope_refuses() {
+async fn aliases_share_ownership_and_a_concurrent_prepare_waits() {
     let (dir, airc, room) = fixture().await;
     append(&airc, room, 1).await;
     let turn = airc.prepare_agent_delivery("same", 8, 8).await.unwrap();
@@ -774,17 +774,65 @@ async fn aliases_share_ownership_a_concurrent_prepare_waits_and_new_scope_refuse
         .unwrap()
         .expect("the waiting turn runs once the first ends");
     assert!(try_lock(dir.path(), "same").is_ok());
+}
+async fn join(airc: &Airc, dir: &std::path::Path, name: &str) -> RoomId {
     let mut set = airc.subscription_set().await.unwrap();
-    set.subscribe_with_wire_root(
-        dir.path(),
-        &MeshIdentity::new("test"),
-        ChannelName::new("added-room").unwrap(),
-    )
-    .unwrap();
+    let room = set
+        .subscribe_with_wire_root(
+            dir,
+            &MeshIdentity::new("test"),
+            ChannelName::new(name).unwrap(),
+        )
+        .unwrap()
+        .room_id;
     subscriptions::save(airc.coordinator_store_for_test(), &set)
         .await
         .unwrap();
-    assert!(airc.prepare_agent_delivery("same", 8, 8).await.is_err());
+    room
+}
+// what this catches: a session that joins a room refused on every hook call from then on. It
+// keeps its position: nothing read is replayed, and the new room's next event is live.
+#[tokio::test]
+async fn joining_a_room_keeps_the_position_and_delivers_the_new_room() {
+    let (dir, airc, room) = fixture().await;
+    append(&airc, room, 1).await;
+    let first = airc.prepare_agent_delivery("same", 8, 8).await.unwrap();
+    first.acknowledge(0, true).await.unwrap();
+    append(&airc, room, 2).await;
+    let read = airc.prepare_agent_delivery("same", 8, 8).await.unwrap();
+    assert_eq!(read.live_events().len(), 1);
+    read.acknowledge(1, true).await.unwrap();
+    let added = join(&airc, dir.path(), "added-room").await;
+    append(&airc, added, 3).await;
+    let next = airc.prepare_agent_delivery("same", 8, 8).await.unwrap();
+    let live: Vec<u64> = next.live_events().iter().map(|e| e.lamport).collect();
+    assert_eq!(live, [3]);
+    next.acknowledge(1, true).await.unwrap();
+}
+// what this catches: a session first seen before it had any room (the multisort tab, refused
+// for three days), or one that then owes the room's whole past. It starts as a new reader.
+#[tokio::test]
+async fn a_session_seen_before_its_first_room_starts_as_a_new_reader() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let airc = Airc::open_with_wire_root_for_test(dir.path(), dir.path())
+        .await
+        .unwrap();
+    let empty = airc.prepare_agent_delivery("early", 64, 8).await.unwrap();
+    empty.acknowledge(0, true).await.unwrap();
+    let room = join(&airc, dir.path(), "first-room").await;
+    for n in 1..=50 {
+        append(&airc, room, n).await;
+    }
+    let mut first = airc.prepare_agent_delivery("early", 64, 8).await.unwrap();
+    assert!(first.live_events().is_empty());
+    let shown = summary(&mut first, &airc)
+        .await
+        .expect("one page of history");
+    assert_eq!(shown.counted.unwrap().count, 50);
+    first.acknowledge(0, true).await.unwrap();
+    append(&airc, room, 51).await;
+    let next = airc.prepare_agent_delivery("early", 64, 8).await.unwrap();
+    assert_eq!(next.live_events()[0].lamport, 51);
 }
 #[cfg(unix)]
 #[tokio::test]

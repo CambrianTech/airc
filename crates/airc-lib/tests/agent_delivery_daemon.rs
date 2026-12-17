@@ -79,7 +79,7 @@ async fn switching_cursor_authority_refuses_existing_delivery_state() {
         .err()
         .unwrap()
         .to_string()
-        .contains("changed delivery scope/state"));
+        .contains("changed cursor source"));
     // Refusal preserves the daemon partition; a fresh daemon turn still opens.
     drop(
         daemon
