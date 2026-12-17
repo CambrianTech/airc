@@ -25,8 +25,9 @@ use airc_store::SqliteEventStore;
 
 use crate::account_registry::AccountRegistryStore;
 use crate::account_registry_fs::FsAccountRegistryStore;
-use crate::gh::account_registry::{writer_filename, GhAccountRegistryStore, GhTokenOverride};
+use crate::gh::account_registry::{writer_filename, GhAccountRegistryStore};
 use crate::registry_refresh::RegistryRefreshGate;
+use airc_transport::GistClient;
 
 /// Env var naming a shared-folder rendezvous directory (iCloud Drive /
 /// Syncthing / NFS mount). Its PRESENCE selects the folder door; absent →
@@ -98,19 +99,16 @@ impl RendezvousChoice {
     }
 }
 
-/// The gh-specific inputs the gist door needs. Supplied unconditionally by
-/// the caller; ignored by the folder door (which needs no auth, no token,
-/// no local event store).
+/// The inputs the gist door needs. Supplied unconditionally by the caller;
+/// ignored by the folder door (which needs no GitHub and no local event store).
 pub struct GistRendezvous {
     /// Local cache store the gh adapter records "what we last sent/received"
     /// into.
     pub event_store: Arc<SqliteEventStore>,
-    /// Scope home the gh-auth gate probes and the store publishes under.
+    /// Scope home the hermetic gate checks and the store publishes under.
     pub scope_home: PathBuf,
-    /// Explicit `gh` binary path (a detached daemon can't rely on PATH).
-    pub gh_bin: Option<PathBuf>,
-    /// Stale-token recovery slot shared by store + gate (card 1f2cbffa).
-    pub token_override: GhTokenOverride,
+    /// The account's gists: in production the metered GitHub client.
+    pub gists: Arc<dyn GistClient>,
 }
 
 /// Pick the store for `choice` and pair it with the gate that MATCHES it.
@@ -118,25 +116,17 @@ pub struct GistRendezvous {
 /// Returning a `Box<dyn AccountRegistryStore>` (which itself impls the
 /// trait — see the delegating impl in `account_registry`) lets the two
 /// doors flow through `run_loop`'s generic `S: AccountRegistryStore` bound
-/// unchanged. The gate is the load-bearing pairing: gist → `GhAuth`
-/// (hermetic + `gh auth status` probe), folder → `Always` (no external
-/// auth to gate on).
+/// unchanged. The gate is the load-bearing pairing: gist → `Hermetic` (a
+/// test scope never touches the account's gists), folder → `Always`.
 pub fn resolve_account_registry_store(
     choice: RendezvousChoice,
     gist: GistRendezvous,
 ) -> (Box<dyn AccountRegistryStore>, RegistryRefreshGate) {
     match choice {
         RendezvousChoice::Gist => {
-            let store = match &gist.gh_bin {
-                Some(bin) => GhAccountRegistryStore::new(gist.event_store, &gist.scope_home)
-                    .with_bin(bin.clone()),
-                None => GhAccountRegistryStore::new(gist.event_store, &gist.scope_home),
-            }
-            .with_token_override(gist.token_override.clone());
-            let gate = RegistryRefreshGate::GhAuth {
-                gh_bin: gist.gh_bin,
+            let store = GhAccountRegistryStore::new(gist.event_store, &gist.scope_home, gist.gists);
+            let gate = RegistryRefreshGate::Hermetic {
                 scope_home: gist.scope_home,
-                token_override: Some(gist.token_override),
             };
             (Box::new(store), gate)
         }
@@ -210,8 +200,7 @@ mod tests {
             GistRendezvous {
                 event_store,
                 scope_home: PathBuf::from("/unused/for/folder"),
-                gh_bin: None,
-                token_override: GhTokenOverride::new(),
+                gists: Arc::new(airc_transport::MemoryGists::default()),
             },
         );
         assert!(
@@ -238,11 +227,11 @@ mod tests {
         assert_eq!(entries.len(), 1, "exactly one writer file published");
     }
 
-    // what this catches: the gist door pairs the gh-auth gate carrying the
-    // SAME scope_home it was given — the coupling that lets stale-token
-    // recovery re-probe the right home.
+    // what this catches: the gist door pairs the hermetic gate carrying the
+    // SAME scope_home its store publishes under, so a temp-rooted test scope
+    // is refused before any gist is touched.
     #[tokio::test]
-    async fn gist_choice_pairs_ghauth_gate_with_the_scope_home() {
+    async fn gist_choice_pairs_the_hermetic_gate_with_the_scope_home() {
         let (_home, event_store) = temp_event_store().await;
         let scope_home = PathBuf::from("/scope/home/gist");
         let (_store, gate) = resolve_account_registry_store(
@@ -250,16 +239,14 @@ mod tests {
             GistRendezvous {
                 event_store,
                 scope_home: scope_home.clone(),
-                gh_bin: None,
-                token_override: GhTokenOverride::new(),
+                gists: Arc::new(airc_transport::MemoryGists::default()),
             },
         );
         match gate {
-            RegistryRefreshGate::GhAuth {
+            RegistryRefreshGate::Hermetic {
                 scope_home: gated_home,
-                ..
             } => assert_eq!(gated_home, scope_home),
-            other => panic!("gist door must pair a GhAuth gate, got {other:?}"),
+            other => panic!("gist door must pair the hermetic gate, got {other:?}"),
         }
     }
 }

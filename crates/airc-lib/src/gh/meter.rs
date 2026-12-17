@@ -47,6 +47,15 @@ impl GhMeter {
         }
     }
 
+    /// How long the account's shared backoff holds every request, in whole seconds (zero when
+    /// none is armed): the wait a caller sleeps out after GitHub refused for its limit.
+    pub fn held_for_secs(&self) -> u64 {
+        self.budget
+            .backoff_wait_secs(now_seconds())
+            .max(0)
+            .unsigned_abs()
+    }
+
     /// Give GitHub's answer (its rate-limit headers, or gh's failure text) to the budget, so the
     /// next reservation follows GitHub's own count.
     pub fn note(&self, response_text: &str) {

@@ -949,55 +949,6 @@ fn resolve_gh_token_with(override_bin: Option<std::path::PathBuf>) -> Option<Str
     None
 }
 
-/// The gh executable the daemon should use. `AIRC_GH_BIN` wins
-/// unconditionally when set (#1145 audit item 3: this used to be
-/// ignored here, and `run_daemon` then clobbered the store's
-/// env-honoring default via `.with_bin(...)`). Otherwise: the first
-/// candidate that actually responds (`gh --version` exits zero),
-/// trying PATH then known install locations. The daemon hands this
-/// explicit path to its account-registry gate + store so a
-/// bash-format / install-dir-less PATH can't make `Command::new("gh")`
-/// silently fail. Returns `None` if gh isn't installed — the daemon then
-/// degrades to bare `gh` (and the rendezvous skips cleanly if that too
-/// can't resolve).
-fn resolve_gh_bin() -> Option<std::path::PathBuf> {
-    resolve_gh_bin_with(gh_bin_override())
-}
-
-/// Env-free body of [`resolve_gh_bin`] — `override_bin` is the
-/// operator's `AIRC_GH_BIN`, parameterized so tests can pin the
-/// override contract without racy process-env mutation.
-///
-/// The override is returned EVEN IF nothing exists at that path —
-/// with a loud stderr line, never a silent fallback to a PATH-resolved
-/// gh: an operator override that quietly stops applying is the worst
-/// failure shape (every subsequent gh spawn then fails loudly per
-/// tick, which is diagnosable; a wrong-but-working gh is not).
-fn resolve_gh_bin_with(override_bin: Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
-    if let Some(bin) = override_bin {
-        if !bin.exists() {
-            eprintln!(
-                "airc: AIRC_GH_BIN is set to {} but no file exists there — honoring the \
-                 override anyway (no silent fallback to a PATH-resolved gh); gh calls will \
-                 fail loudly until the path is fixed or the override unset",
-                bin.display()
-            );
-        }
-        return Some(bin);
-    }
-    for bin in default_gh_candidates() {
-        if let Ok(output) = airc_core::process::background(&bin)
-            .arg("--version")
-            .output()
-        {
-            if output.status.success() {
-                return Some(bin);
-            }
-        }
-    }
-    None
-}
-
 #[cfg(unix)]
 fn detach_daemon(command: &mut Command) {
     use std::os::unix::process::CommandExt;
@@ -2001,33 +1952,14 @@ pub async fn run_daemon(
                 return;
             }
         };
-        // Resolve gh's full path for the daemon's own use. The gate +
-        // store default to bare `gh`, but a DETACHED daemon descended
-        // from a bash launcher has a PATH `Command::new("gh")` can't
-        // resolve on Windows (unix-format / missing the install dir), so
-        // every tick failed `gh auth status` and the rendezvous never
-        // published — the real cross-machine blocker. An explicit path
-        // makes gh invocable regardless of PATH shape (GH_TOKEN handles
-        // the auth half via inject_gh_token).
-        let gh_bin = resolve_gh_bin();
-        if let Some(bin) = &gh_bin {
-            eprintln!(
-                "airc daemon: account-registry using gh at {}",
-                bin.display()
-            );
-        }
         // Rendezvous SELECTION (#113): which door the mesh converges
         // through is a data choice, not a hardcode. `AIRC_RENDEZVOUS_DIR`
         // set → the no-GitHub shared-folder door (on-prem / behind
         // firewall); unset → the default gist door. The resolver pairs the
-        // chosen store with the gate that matches it (gist → gh-auth,
-        // folder → Always), so this loop never learns which door won.
-        //
-        // Stale-token recovery slot (card 1f2cbffa) rides the gist door:
-        // the SAME slot goes to the gate (which re-resolves on auth
-        // failure) and the store (whose gh spawns then carry the recovered
-        // token), so a mid-session token rotation no longer bricks the
-        // rendezvous until daemon restart. The folder door ignores it.
+        // chosen store with the gate that matches it (gist → hermetic,
+        // folder → Always), so this loop never learns which door won. The
+        // gist door reads and writes through the metered GitHub client,
+        // which refreshes a rotated token once on a 401.
         let choice = match airc_lib::RendezvousChoice::from_env() {
             Ok(choice) => choice,
             Err(error) => {
@@ -2041,13 +1973,21 @@ pub async fn run_daemon(
                 dir.display()
             );
         }
+        let gists = match airc_lib::account_gists() {
+            Ok(gists) => gists,
+            Err(error) => {
+                eprintln!(
+                    "airc daemon: account-registry loop disabled — no GitHub client: {error}"
+                );
+                return;
+            }
+        };
         let (store, gate) = airc_lib::resolve_account_registry_store(
             choice,
             airc_lib::GistRendezvous {
                 event_store,
                 scope_home: registry_home.clone(),
-                gh_bin: gh_bin.clone(),
-                token_override: airc_lib::GhTokenOverride::new(),
+                gists,
             },
         );
         let store: Arc<dyn airc_lib::AccountRegistryStore> = Arc::from(store);
@@ -3015,10 +2955,8 @@ pub async fn run_peer_prune(
     // document (READ-ONLY — `live_registry_peer_ids` does not enrol).
     let db_path = airc_lib::machine_account_home(home).join("events.sqlite");
     let event_store = Arc::new(SqliteEventStore::open_path(&db_path).await?);
-    let store = match resolve_gh_bin() {
-        Some(bin) => airc_lib::GhAccountRegistryStore::new(event_store, home).with_bin(bin),
-        None => airc_lib::GhAccountRegistryStore::new(event_store, home),
-    };
+    let store =
+        airc_lib::GhAccountRegistryStore::new(event_store, home, airc_lib::account_gists()?);
     let airc = Airc::open(home).await?;
     let live_ids = match airc.live_registry_peer_ids(&store).await {
         Ok(Some(ids)) if !ids.is_empty() => ids,
@@ -3903,40 +3841,6 @@ mod tests {
     #[test]
     fn daemon_status_without_metadata_is_stale() {
         assert!(!daemon_status_is_current(&status(None, None)));
-    }
-
-    // Card 1f2cbffa item 3 (#1145 audit): AIRC_GH_BIN is the
-    // operator's authoritative gh override. `resolve_gh_bin` used to
-    // ignore it entirely, and `run_daemon` then clobbered the store's
-    // env-honoring default via `.with_bin(...)`. These pins drive the
-    // env-free `_with` body so no racy process-env mutation is needed.
-    #[test]
-    fn resolve_gh_bin_honors_airc_gh_bin_override() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let custom = dir.path().join("custom-gh");
-        std::fs::write(&custom, "").expect("write stub");
-        assert_eq!(
-            resolve_gh_bin_with(Some(custom.clone())),
-            Some(custom),
-            "an existing AIRC_GH_BIN must be returned verbatim, not a PATH-resolved gh"
-        );
-    }
-
-    // A broken override must surface loudly downstream (every gh
-    // spawn fails per tick), NEVER silently swap to a PATH gh the
-    // operator deliberately overrode away from. Mutation check:
-    // re-adding a PATH fallback for a missing override makes this
-    // return a real gh on any gh-installed machine and the assert
-    // fails.
-    #[test]
-    fn resolve_gh_bin_broken_override_never_falls_back_to_path() {
-        let missing = std::path::PathBuf::from("/nonexistent/airc-gh-override-pin-1f2cbffa/gh");
-        assert_eq!(
-            resolve_gh_bin_with(Some(missing.clone())),
-            Some(missing),
-            "a missing AIRC_GH_BIN must still be honored (loud failure downstream), \
-             never silently replaced by a PATH-resolved gh"
-        );
     }
 
     // Token extraction goes through the SAME override: with
