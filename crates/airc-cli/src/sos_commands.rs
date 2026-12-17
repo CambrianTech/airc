@@ -356,27 +356,27 @@ fn fetch_comments(gist_id: &str) -> Result<Vec<SosComment>, Box<dyn Error>> {
     parse_comments(&stdout)
 }
 
-/// Parse the gh JSON array of gist comments into [`SosComment`]s.
+/// Parse `gh api --paginate`'s output into [`SosComment`]s, oldest first. `--paginate` prints one
+/// JSON array per page, back to back, so a gist past one page (100 comments) is a sequence of
+/// arrays, not one document: read as one, the account's 302-comment SOS gist failed with "trailing
+/// characters" and the channel of last resort could not be read (2026-12-15).
 /// Comments missing an integer `id` or string `body` are skipped rather
 /// than aborting the whole read.
 fn parse_comments(raw: &str) -> Result<Vec<SosComment>, Box<dyn Error>> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(Vec::new());
-    }
-    let value: Value = serde_json::from_str(trimmed)
-        .map_err(|error| format!("airc sos: gist comments were not valid JSON: {error}"))?;
-    let Some(items) = value.as_array() else {
-        return Err("airc sos: expected a JSON array of gist comments".into());
-    };
-    Ok(items
-        .iter()
-        .filter_map(|item| {
+    let mut comments = Vec::new();
+    for page in serde_json::Deserializer::from_str(raw).into_iter::<Value>() {
+        let page =
+            page.map_err(|error| format!("airc sos: gist comments were not valid JSON: {error}"))?;
+        let Some(items) = page.as_array() else {
+            return Err("airc sos: expected a JSON array of gist comments".into());
+        };
+        comments.extend(items.iter().filter_map(|item| {
             let id = item.get("id").and_then(Value::as_u64)?;
             let body = item.get("body").and_then(Value::as_str)?.to_string();
             Some(SosComment { id, body })
-        })
-        .collect())
+        }));
+    }
+    Ok(comments)
 }
 
 /// One poll: fetch comments, print any past the cursor that are NOT our
@@ -785,6 +785,18 @@ mod tests {
         assert_eq!(parse_comments("").unwrap().len(), 0);
         assert_eq!(parse_comments("[]").unwrap().len(), 0);
         assert!(parse_comments(r#"{"message":"Not Found"}"#).is_err());
+    }
+
+    // what this catches: a gist past one page read as one document. `gh api --paginate` prints
+    // one array per page back to back; the 302-comment SOS gist failed to parse and the channel of
+    // last resort went unread (2026-12-15). Every page is read, in order.
+    #[test]
+    fn parse_comments_reads_every_paginated_page_in_order() {
+        let raw =
+            "[{\"id\":1,\"body\":\"a\"},{\"id\":2,\"body\":\"b\"}]\n[{\"id\":3,\"body\":\"c\"}]\n";
+        let ids: Vec<u64> = parse_comments(raw).unwrap().iter().map(|c| c.id).collect();
+        assert_eq!(ids, vec![1, 2, 3]);
+        assert!(parse_comments("[]\n{\"message\":\"Not Found\"}").is_err());
     }
 
     #[test]
