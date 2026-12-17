@@ -37,7 +37,7 @@ use airc_diagnostics::{
     DiagnosticCode, DiagnosticComponent, DiagnosticEvent, DiagnosticSink, StderrJsonDiagnosticSink,
 };
 use airc_protocol::FrameKind;
-use airc_transport::webrtc_datachannel::WebRtcDataChannelAdapter;
+use airc_transport::webrtc_datachannel::{peer_connection_builder, WebRtcDataChannelAdapter};
 use futures::StreamExt;
 use rtc::peer_connection::configuration::media_engine::MediaEngine;
 use rtc::peer_connection::configuration::setting_engine::SettingEngine;
@@ -47,13 +47,13 @@ use webrtc::data_channel::DataChannel;
 use webrtc::media_stream::track_local::TrackLocal;
 use webrtc::media_stream::track_remote::TrackRemote;
 use webrtc::peer_connection::{
-    PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceCandidateInit,
-    RTCPeerConnectionIceEvent, RTCPeerConnectionState, RTCSdpType, RTCSessionDescription,
+    PeerConnection, PeerConnectionEventHandler, RTCIceCandidateInit, RTCPeerConnectionIceEvent,
+    RTCPeerConnectionState, RTCSdpType, RTCSessionDescription,
 };
-use webrtc::runtime::{channel as rtc_channel, Sender as RtcSender};
 
 use crate::webrtc_path::OwnConnection;
 use crate::webrtc_trickle::{add_remote_candidate, RemoteSignals, Trickle};
+use crate::webrtc_verdict::Verdict;
 
 use crate::error::AircError;
 use crate::webrtc_gist_signal::{SignedSignal, ANSWERER_ICE_FAILED_TIMEOUT, GIST_ANSWER_DEADLINE};
@@ -69,38 +69,11 @@ use crate::Airc;
 /// How long an offerer waits for an answer carried by a live LAN session (the mesh): a frame round trip.
 pub(crate) const MESH_ANSWER_DEADLINE: Duration = Duration::from_secs(15);
 
-/// What ICE concluded, from the connection's own state events. A handshake ends on this, never on a
-/// timer of ours: ICE's own consent and failure timers (RFC 8445 sec. 16) decide.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum IceOutcome {
-    Connected,
-    Failed,
-}
-
-impl IceOutcome {
-    fn of(state: RTCPeerConnectionState) -> Option<Self> {
-        match state {
-            RTCPeerConnectionState::Connected => Some(Self::Connected),
-            RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed => Some(Self::Failed),
-            // Not a verdict yet: a disconnected pair may recover, and ICE reports Failed if not.
-            RTCPeerConnectionState::Unspecified
-            | RTCPeerConnectionState::New
-            | RTCPeerConnectionState::Connecting
-            | RTCPeerConnectionState::Disconnected => None,
-        }
-    }
-}
-
-/// Wait for ICE's verdict on this handshake.
-pub(crate) async fn ice_outcome(
-    outcome_rx: &mut webrtc::runtime::Receiver<IceOutcome>,
-    side: &str,
-) -> Result<(), AircError> {
-    match outcome_rx.recv().await {
-        Some(IceOutcome::Connected) => Ok(()),
-        Some(IceOutcome::Failed) | None => Err(AircError::Transport(format!(
-            "webrtc ICE failed ({side}): no candidate pair connected"
-        ))),
+/// Give the handshake the first channel its peer opens. The connection's event loop calls this inline, so
+/// it never waits; a later channel is refused, since a handshake has one.
+fn hand_over<T>(first: &mpsc::Sender<T>, channel: T) {
+    if first.try_send(channel).is_err() {
+        tracing::warn!("webrtc: the peer opened another channel on a connection that has one");
     }
 }
 
@@ -151,13 +124,18 @@ impl Airc {
         let opened = prepared_tracks.opened();
 
         let session_id = Uuid::new_v4();
-        let runtime = airc_transport::webrtc_datachannel::airc_webrtc_runtime();
         let (candidate_tx, candidate_rx) = mpsc::unbounded_channel::<RTCIceCandidateInit>();
-        let (connected_tx, mut connected_rx) = rtc_channel::<IceOutcome>(1);
+        let verdict = Verdict::new();
         let ice = self.ice_config();
+        let udp_bind = ice.udp_bind().ok_or_else(|| {
+            AircError::Transport(
+                "webrtc: this host has no network route, so there is no interface to gather on"
+                    .into(),
+            )
+        })?;
         let own: OwnConnection = Arc::new(OnceLock::new());
         let pc: Arc<dyn PeerConnection> = Arc::new(
-            PeerConnectionBuilder::new()
+            peer_connection_builder()
                 .with_configuration(ice.rtc_configuration())
                 .with_media_engine(default_media_engine()?)
                 .with_handler(Arc::new(OffererHandler {
@@ -165,10 +143,9 @@ impl Airc {
                     remote_peer: peer_id,
                     own: own.clone(),
                     candidate_tx,
-                    connected_tx,
+                    verdict: verdict.clone(),
                 }))
-                .with_runtime(runtime)
-                .with_udp_addrs(vec![ice.udp_bind.as_str()])
+                .with_udp_addrs(vec![udp_bind])
                 .build()
                 .await
                 .map_err(|error| AircError::Transport(format!("webrtc build: {error}")))?,
@@ -234,15 +211,17 @@ impl Airc {
             add_remote_candidate(&pc, init).await;
         }
 
-        trickle
-            .until_outcome(&pc, &mut connected_rx, "offerer")
-            .await?;
+        trickle.until_connected(&pc, &verdict, "offerer").await?;
 
         let adapter = WebRtcDataChannelAdapter::new(channel);
-        adapter.opened().await.map_err(|error| {
-            AircError::Transport(format!("webrtc datachannel (offerer): {error}"))
-        })?;
-        self.register_webrtc_adapter(peer_id, adapter, pc).await?;
+        verdict
+            .unless_lost("its channel opened", adapter.opened())
+            .await?
+            .map_err(|error| {
+                AircError::Transport(format!("webrtc datachannel (offerer): {error}"))
+            })?;
+        self.register_webrtc_adapter(peer_id, adapter, pc, &verdict)
+            .await?;
         self.ensure_webrtc_subscriber(peer_id).await?;
         Ok(opened)
     }
@@ -353,11 +332,16 @@ impl Airc {
             }
         }
 
-        let runtime = airc_transport::webrtc_datachannel::airc_webrtc_runtime();
         let (candidate_tx, candidate_rx) = mpsc::unbounded_channel::<RTCIceCandidateInit>();
-        let (connected_tx, mut connected_rx) = rtc_channel::<IceOutcome>(1);
+        let verdict = Verdict::new();
         let (channel_tx, mut channel_rx) = mpsc::channel::<Arc<dyn DataChannel>>(1);
         let ice = self.ice_config();
+        let udp_bind = ice.udp_bind().ok_or_else(|| {
+            AircError::Transport(
+                "webrtc: this host has no network route, so there is no interface to gather on"
+                    .into(),
+            )
+        })?;
         let own: OwnConnection = Arc::new(OnceLock::new());
         let mut setting_engine = SettingEngine::default();
         if !self.lan_route_live(initiator).await {
@@ -366,7 +350,7 @@ impl Airc {
             setting_engine.set_ice_timeouts(None, Some(ANSWERER_ICE_FAILED_TIMEOUT), None);
         }
         let pc: Arc<dyn PeerConnection> = Arc::new(
-            PeerConnectionBuilder::new()
+            peer_connection_builder()
                 .with_setting_engine(setting_engine)
                 .with_configuration(ice.rtc_configuration())
                 .with_media_engine(default_media_engine()?)
@@ -375,11 +359,10 @@ impl Airc {
                     remote_peer: initiator,
                     own: own.clone(),
                     candidate_tx,
-                    connected_tx,
+                    verdict: verdict.clone(),
                     channel_tx,
                 }))
-                .with_runtime(runtime)
-                .with_udp_addrs(vec![ice.udp_bind.as_str()])
+                .with_udp_addrs(vec![udp_bind])
                 .build()
                 .await
                 .map_err(|error| AircError::Transport(format!("webrtc build: {error}")))?,
@@ -423,26 +406,22 @@ impl Airc {
         )
         .await?;
 
-        trickle
-            .until_outcome(&pc, &mut connected_rx, "answerer")
-            .await?;
+        trickle.until_connected(&pc, &verdict, "answerer").await?;
 
-        // The offerer's channel is announced by its own event; a connection that fails first ends the wait.
-        let channel = tokio::select! {
-            channel = channel_rx.recv() => channel
-                .ok_or_else(|| AircError::Transport("webrtc data_channel channel closed".into()))?,
-            outcome = connected_rx.recv() => {
-                return Err(AircError::Transport(format!(
-                    "webrtc connection ended before the offerer's channel arrived: {outcome:?}"
-                )));
-            }
-        };
+        let channel = verdict
+            .unless_lost("the offerer's channel arrived", channel_rx.recv())
+            .await?
+            .ok_or_else(|| AircError::Transport("webrtc data_channel channel closed".into()))?;
 
         let adapter = WebRtcDataChannelAdapter::new(channel);
-        adapter.opened().await.map_err(|error| {
-            AircError::Transport(format!("webrtc datachannel (answerer): {error}"))
-        })?;
-        self.register_webrtc_adapter(initiator, adapter, pc).await?;
+        verdict
+            .unless_lost("its channel opened", adapter.opened())
+            .await?
+            .map_err(|error| {
+                AircError::Transport(format!("webrtc datachannel (answerer): {error}"))
+            })?;
+        self.register_webrtc_adapter(initiator, adapter, pc, &verdict)
+            .await?;
         self.ensure_webrtc_subscriber(initiator).await?;
         Ok(())
     }
@@ -560,11 +539,22 @@ impl Airc {
         peer_id: PeerId,
         adapter: WebRtcDataChannelAdapter,
         pc: Arc<dyn PeerConnection>,
+        verdict: &Verdict,
     ) -> Result<(), AircError> {
-        let mut guard = self.inner.webrtc_channels.lock().await;
-        guard.insert(peer_id, adapter);
-        let mut pc_guard = self.inner.webrtc_peer_connections.lock().await;
-        pc_guard.insert(peer_id, pc);
+        {
+            let mut channels = self.inner.webrtc_channels.lock().await;
+            let mut connections = self.inner.webrtc_peer_connections.lock().await;
+            channels.insert(peer_id, adapter);
+            connections.insert(peer_id, pc.clone());
+        }
+        // A loss said before the insert found nothing to remove, so it is read here; one said after it is
+        // removed by the handler (`observe_webrtc_path`).
+        if verdict.is_lost() {
+            self.remove_webrtc_path(peer_id, &pc).await;
+            return Err(AircError::Transport(
+                "webrtc connection ended before its path was registered".into(),
+            ));
+        }
         // The setup messages for this peer are spent: publish now so the
         // beacon drops them and the registry loop leaves its fast cadence.
         self.inner.gist_signals.wake_publish();
@@ -612,7 +602,7 @@ struct OffererHandler {
     remote_peer: PeerId,
     own: OwnConnection,
     candidate_tx: mpsc::UnboundedSender<RTCIceCandidateInit>,
-    connected_tx: RtcSender<IceOutcome>,
+    verdict: Verdict,
 }
 
 #[async_trait::async_trait]
@@ -622,9 +612,8 @@ impl PeerConnectionEventHandler for OffererHandler {
     }
 
     async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
-        if let Some(outcome) = IceOutcome::of(state) {
-            let _ = self.connected_tx.try_send(outcome);
-        }
+        // Said before the registered path is looked for: `register_webrtc_adapter` relies on this order.
+        self.verdict.said(state);
         self.airc
             .observe_webrtc_path(self.remote_peer, &self.own, state)
             .await;
@@ -642,7 +631,7 @@ struct AnswererHandler {
     remote_peer: PeerId,
     own: OwnConnection,
     candidate_tx: mpsc::UnboundedSender<RTCIceCandidateInit>,
-    connected_tx: RtcSender<IceOutcome>,
+    verdict: Verdict,
     channel_tx: mpsc::Sender<Arc<dyn DataChannel>>,
 }
 
@@ -653,21 +642,37 @@ impl PeerConnectionEventHandler for AnswererHandler {
     }
 
     async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
-        if let Some(outcome) = IceOutcome::of(state) {
-            let _ = self.connected_tx.try_send(outcome);
-        }
+        // Said before the registered path is looked for: `register_webrtc_adapter` relies on this order.
+        self.verdict.said(state);
         self.airc
             .observe_webrtc_path(self.remote_peer, &self.own, state)
             .await;
     }
 
     async fn on_data_channel(&self, channel: Arc<dyn DataChannel>) {
-        let _ = self.channel_tx.send(channel).await;
+        hand_over(&self.channel_tx, channel);
     }
 
     async fn on_track(&self, track: Arc<dyn TrackRemote>) {
         self.airc
             .handle_incoming_webrtc_track(self.remote_peer, track)
             .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // what this catches: a peer's second channel parking the connection's event loop, which stopped the first
+    // from opening: the hand-over waited on a queue of one that its handshake reads once
+    #[tokio::test]
+    async fn a_second_channel_is_refused_and_never_waited_on() {
+        let (first, mut handshake) = mpsc::channel(1);
+        for channel in 1..=3 {
+            hand_over(&first, channel);
+        }
+        assert_eq!(handshake.recv().await, Some(1));
+        assert!(handshake.try_recv().is_err());
     }
 }
