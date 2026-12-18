@@ -14,9 +14,8 @@
 //!   - `forge.hermes.command_id` — correlates command → result
 //!   - `forge.hermes.tool`       — tool/capability name (on invocations)
 
-use airc_lib::{Body, EventFilter, HeaderFilter, Headers};
+use airc_lib::{Addressed, Body, EventFilter, HeaderFilter, Headers, Kinds, Rooms};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashSet};
 
 pub const BODY_HINT_FORGE_HERMES_EVENT: &str = "forge.hermes.event.v1";
 
@@ -169,30 +168,20 @@ pub fn decode_hermes_event(
 }
 
 pub fn any_hermes_event_filter() -> EventFilter {
-    EventFilter {
-        // #1271 added EventFilter.self_echo; consumers see everything (None).
-        self_echo: None,
-        channel: None,
-        channels: HashSet::new(),
-        kinds: BTreeSet::new(),
-        headers_filter: HeaderFilter::Exact {
+    EventFilter::new(Rooms::Every, Kinds::Every, Addressed::Anyone).with_headers(
+        HeaderFilter::Exact {
             key: HEADER_FORGE_BODY_HINT.to_string(),
             value: BODY_HINT_FORGE_HERMES_EVENT.to_string(),
         },
-    }
+    )
 }
 
 /// Subscribe to one agent's command + result stream. The combination
 /// of body-hint + agent_id is the routing primitive — body content
 /// is opaque to the substrate.
 pub fn agent_event_filter(agent_id: &str) -> EventFilter {
-    EventFilter {
-        // #1271 added EventFilter.self_echo; consumers see everything (None).
-        self_echo: None,
-        channel: None,
-        channels: HashSet::new(),
-        kinds: BTreeSet::new(),
-        headers_filter: HeaderFilter::All(vec![
+    EventFilter::new(Rooms::Every, Kinds::Every, Addressed::Anyone).with_headers(HeaderFilter::All(
+        vec![
             HeaderFilter::Exact {
                 key: HEADER_FORGE_BODY_HINT.to_string(),
                 value: BODY_HINT_FORGE_HERMES_EVENT.to_string(),
@@ -201,6 +190,6 @@ pub fn agent_event_filter(agent_id: &str) -> EventFilter {
                 key: HEADER_FORGE_HERMES_AGENT_ID.to_string(),
                 value: agent_id.to_string(),
             },
-        ]),
-    }
+        ],
+    ))
 }
