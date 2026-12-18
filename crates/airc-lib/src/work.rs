@@ -1332,7 +1332,7 @@ impl Airc {
     ) -> Result<WorkQueueStatus, AircError> {
         let board = self.work_board_complete(query.event_limit).await?;
         let now_ms = now_ms()?;
-        let stale_claims = board.stale_claims(now_ms);
+        let stale_claims = board.stale_claims(now_ms, |_| false);
         let snapshot = board.snapshot();
         let peer_id = self.peer_id();
 

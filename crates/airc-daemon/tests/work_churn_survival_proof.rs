@@ -372,7 +372,7 @@ async fn dead_holder_lease_expires_and_a_different_peer_reclaims() {
     };
     for who in ["observer A", "observer B"] {
         let proj = project(pre_reclaim.clone());
-        let stale = proj.stale_claims(bob_claim_at);
+        let stale = proj.stale_claims(bob_claim_at, |_| false);
         assert_eq!(
             stale.len(),
             1,
@@ -389,7 +389,7 @@ async fn dead_holder_lease_expires_and_a_different_peer_reclaims() {
         // arbitration draws between "Alice still owns this" and
         // "anyone can take it".
         assert!(
-            proj.stale_claims(alice_expires_at - 1).is_empty(),
+            proj.stale_claims(alice_expires_at - 1, |_| false).is_empty(),
             "{who}: claim must not surface stale while lease is live"
         );
     }
@@ -417,7 +417,7 @@ async fn dead_holder_lease_expires_and_a_different_peer_reclaims() {
             "{who}: creation attribution preserved (Alice authored the card)"
         );
         assert!(
-            proj.stale_claims(u64::MAX).is_empty(),
+            proj.stale_claims(u64::MAX, |_| false).is_empty(),
             "{who}: no claim left in any expired state"
         );
     }

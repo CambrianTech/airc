@@ -1,3 +1,5 @@
+use airc_core::PeerId;
+
 use crate::event::{
     AgentAvailabilityReported, CardCreated, CardStateChanged, CardUpdated, ClaimHeartbeat,
     ClaimReleased, GitBranchMoved, GitCommitObserved, GitDirtyStateChanged, HygieneReportRecorded,
@@ -9,7 +11,6 @@ use crate::event::{
 };
 use crate::ids::{WorkCardId, WorkspaceId};
 use crate::model::{CardState, WorkCard, WorkspaceLease, WorkspaceStatus};
-
 /// From this instant on, a takeover is on the record: a BARE claim by anyone else
 /// while the holder's claim stands is dropped, lapsed lease or not. Anyone may take
 /// a card at any time (Joel, 2026-10-06), and the SDK gate does it as a
@@ -231,19 +232,26 @@ impl WorkBoardProjection {
             .filter(move |card| card.reviews == Some(parent_id))
     }
 
-    pub fn stale_claims(&self, now_ms: u64) -> Vec<StaleClaim> {
+    pub fn stale_claims<F>(&self, now_ms: u64, mut is_alive: F) -> Vec<StaleClaim>
+    where
+        F: FnMut(&PeerId) -> bool,
+    {
         self.cards
             .values()
             .filter(|card| !matches!(card.state, CardState::Merged | CardState::Closed))
             .filter_map(|card| {
                 let (owner, claim_id, expires_at_ms) =
                     (card.owner?, card.claim_id?, card.claim_expires_at_ms?);
-                (expires_at_ms <= now_ms).then_some(StaleClaim {
-                    card_id: card.card_id,
-                    claim_id,
-                    owner,
-                    expired_at_ms: expires_at_ms,
-                })
+                if expires_at_ms <= now_ms && !is_alive(&owner) {
+                    Some(StaleClaim {
+                        card_id: card.card_id,
+                        claim_id,
+                        owner,
+                        expired_at_ms: expires_at_ms,
+                    })
+                } else {
+                    None
+                }
             })
             .collect()
     }

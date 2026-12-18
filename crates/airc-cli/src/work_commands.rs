@@ -1769,7 +1769,7 @@ pub async fn run_board(
             }
         }
     }
-    for claim in board.stale_claims(now) {
+    for claim in board.stale_claims(now, |_| false) {
         if claim.owner != me {
             owner_peers.insert(claim.owner);
         }
@@ -1953,7 +1953,7 @@ fn print_board(
         println!("(no work cards)");
         return;
     }
-    let stale_claims = board.stale_claims(now_ms());
+    let stale_claims = board.stale_claims(now_ms(), |_| false);
 
     let now = now_ms();
     let mut visible: Vec<&airc_work::WorkCard> = snapshot
