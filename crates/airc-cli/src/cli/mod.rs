@@ -535,7 +535,9 @@ pub enum Command {
         /// Its published platform artifact must pass the normal verification.
         #[arg(long, conflicts_with = "adopt_installed")]
         revision: Option<String>,
-        #[arg(long)]
+        /// Start and verify an already-installed binary, or replace a stale
+        /// daemon through the maintenance handoff, without rebuilding.
+        #[arg(long, conflicts_with = "auto")]
         adopt_installed: bool,
         /// Take a deploy hold on this build SHA: prevents auto-update
         /// from replacing it until released or expired. Pass the exact
@@ -690,6 +692,26 @@ mod tests {
         let broadcast = Cli::try_parse_from(["airc", "msg", "@Cormac hello"]).expect("body label");
         assert!(matches!(broadcast.command, Command::Msg { to: None, .. }));
         assert!(Cli::try_parse_from(["airc", "msg", "--to", "Cormac", "hello"]).is_err());
+    }
+    #[test]
+    fn auto_and_adopt_installed_conflict_at_parse_time() {
+        use super::Cli;
+        use clap::Parser;
+        // Card 1f57c758: #1713's flag insertion left adopt_installed as a bare
+        // #[arg(long)], so `--auto --adopt-installed` was accepted where clap
+        // previously refused it and dispatch silently preferred adopt. The
+        // restored conflicts_with pins the refusal in both orders; each single
+        // flag remains valid on its own. (clap kebab-cases field names: the
+        // wire flags are --adopt-installed / --hold-build.)
+        assert!(Cli::try_parse_from(["airc", "update", "--auto", "--adopt-installed"]).is_err());
+        assert!(Cli::try_parse_from(["airc", "update", "--adopt-installed", "--auto"]).is_err());
+        assert!(Cli::try_parse_from(["airc", "update", "--auto"]).is_ok());
+        let solo = Cli::try_parse_from(["airc", "update", "--adopt-installed"]);
+        assert!(
+            solo.is_ok(),
+            "solo --adopt-installed must parse: {}",
+            solo.unwrap_err()
+        );
     }
     #[test]
     fn home_and_here_conflict_at_parse_time() {
