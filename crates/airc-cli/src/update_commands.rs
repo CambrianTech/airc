@@ -110,12 +110,26 @@ pub fn run_update(
         println!("Already at {after} on channel {channel}; installed and daemon state verified.");
         return Ok(());
     }
-    // Check for an active deploy hold on the target build before proceeding.
-    if let Some(hold_path) = airc_deploy_hold::default_hold_path() {
-        if airc_deploy_hold::check_hold_blocking(&hold_path, &after)? {
-            println!("Update blocked by active deploy hold — {after} is under test");
-            return Ok(());
+    // The hold protects the build under test on the side that would actually be
+    // replaced: ask the installed binary what it is (None = unknown — an old or
+    // broken binary being exactly when a hold matters), fall back to the
+    // channel's memory of `before`. A target-only comparison let the channel
+    // move replace the held build anyway — the 2026-12-01 incident (card
+    // 84b6fb9d review).
+    let replaced = installed_binary_sha(&airc_exe).unwrap_or(before.clone());
+    let hold_path = airc_deploy_hold::hold_path_in(home);
+    if let Some(block) = airc_deploy_hold::check_hold_blocking(&hold_path, &replaced, &after)? {
+        match block.side {
+            airc_deploy_hold::HeldSide::InstalledBuild => println!(
+                "Update blocked by active deploy hold — {} is installed and under test (held by {}); this update would replace it",
+                block.hold.build, block.hold.holder
+            ),
+            airc_deploy_hold::HeldSide::TargetBuild => println!(
+                "Update blocked by active deploy hold — {after} is under test (held by {})",
+                block.hold.holder
+            ),
         }
+        return Ok(());
     }
 
     let prepared = crate::update_artifact::PreparedInstall::prepare(
@@ -388,12 +402,25 @@ pub fn run_update_auto(
             "Source is at {after} on channel {channel} but the installed binary does not report it — reinstalling."
         );
     }
-    // Check for an active deploy hold on the target build before proceeding.
-    if let Some(hold_path) = airc_deploy_hold::default_hold_path() {
-        if airc_deploy_hold::check_hold_blocking(&hold_path, &after)? {
-            println!("Auto-update blocked by active deploy hold — {after} is under test");
-            return Ok(());
+    // The hold protects the build under test on the side that would actually be
+    // replaced: ask the installed binary what it is (None = unknown), fall back
+    // to the channel's memory of `before`. Target-only comparison let the
+    // channel move replace the held build anyway — the incident this crate
+    // exists for (card 84b6fb9d review).
+    let replaced = installed_binary_sha(&airc_exe).unwrap_or(before.clone());
+    let hold_path = airc_deploy_hold::hold_path_in(home);
+    if let Some(block) = airc_deploy_hold::check_hold_blocking(&hold_path, &replaced, &after)? {
+        match block.side {
+            airc_deploy_hold::HeldSide::InstalledBuild => println!(
+                "Auto-update blocked by active deploy hold — {} is installed and under test (held by {}); this update would replace it",
+                block.hold.build, block.hold.holder
+            ),
+            airc_deploy_hold::HeldSide::TargetBuild => println!(
+                "Auto-update blocked by active deploy hold — {after} is under test (held by {})",
+                block.hold.holder
+            ),
         }
+        return Ok(());
     }
 
     let prepared = crate::update_artifact::PreparedInstall::prepare(
@@ -906,28 +933,41 @@ fn command_error(label: &str, output: &Output) -> String {
     format!("{label} failed: {detail}")
 }
 
-/// Take a deploy hold on the given build SHA. Writes the hold file at
-/// `~/.airc/deploy-hold` with a default duration of 24 hours.
+/// Take a deploy hold on the given build SHA. Writes the hold file inside the
+/// given airc home with a default duration of 24 hours — and says where, so an
+/// operator never believes a hold was taken when none was (review item 1).
 pub fn take_deploy_hold(home: &Path, build: &str) -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(hold_path) = airc_deploy_hold::default_hold_path() {
-        // Try to get the current identity name from the home directory
-        let identity_name = resolve_identity_name(home).unwrap_or_else(|| "unknown".to_string());
-        airc_deploy_hold::take_hold(
-            &hold_path,
-            build.to_string(),
-            identity_name,
-            24 * 3600, // 24 hours default
-        )?;
-        println!("Deploy hold taken: {build} (expires in 24h)");
-    }
+    let hold_path = airc_deploy_hold::hold_path_in(home);
+    // Try to get the current identity name from the home directory
+    let identity_name = resolve_identity_name(home).unwrap_or_else(|| "unknown".to_string());
+    airc_deploy_hold::take_hold(&hold_path, build.to_string(), identity_name, 24 * 3600)?;
+    println!(
+        "Deploy hold taken: {build} (expires in 24h) at {}",
+        hold_path.display()
+    );
     Ok(())
 }
 
-/// Release any active deploy hold by deleting the hold file.
-pub fn release_deploy_hold(_home: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(hold_path) = airc_deploy_hold::default_hold_path() {
-        airc_deploy_hold::release_hold(&hold_path)?;
-        println!("Deploy hold released");
+/// Release any active deploy hold by deleting the hold file — and say what was
+/// released, or that there was nothing to release. An unreadable hold is still
+/// a file the operator wants gone: it is removed and named as corrupt (review
+/// item 2), not surfaced as an error.
+pub fn release_deploy_hold(home: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let hold_path = airc_deploy_hold::hold_path_in(home);
+    match airc_deploy_hold::read_hold(&hold_path) {
+        Ok(Some(hold)) => {
+            airc_deploy_hold::release_hold(&hold_path)?;
+            println!("Deploy hold released: {} (held by {})", hold.build, hold.holder);
+        }
+        Ok(None) => println!("No active deploy hold to release at {}", hold_path.display()),
+        Err(airc_deploy_hold::HoldError::InvalidFormat(reason)) => {
+            airc_deploy_hold::release_hold(&hold_path)?;
+            println!(
+                "Removed an unreadable deploy hold at {} ({reason})",
+                hold_path.display()
+            );
+        }
+        Err(other) => return Err(other.into()),
     }
     Ok(())
 }

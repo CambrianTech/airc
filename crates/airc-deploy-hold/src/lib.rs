@@ -2,16 +2,23 @@
 //!
 //! A node operator or agent takes a hold naming the build SHA they are testing.
 //! The updater (both `run_update` and `run_update_auto`) checks for an active
-//! hold before replacing the installed binary — if one exists and matches the
-//! target, the update is skipped with a message explaining why.
+//! hold on BOTH sides of the transition before installing: a hold naming the
+//! build that is installed blocks because this update would replace it; a hold
+//! naming the target blocks moving onto a build under test. Either way the
+//! update is skipped with a message explaining why. A target-only comparison
+//! let the channel move replace the held build anyway — the 2026-12-01
+//! incident this crate exists for (card 84b6fb9d).
 //!
 //! The hold file lives at `~/.airc/deploy-hold` (a durable JSON file). It stores:
 //! - `build`: the 40-character SHA of the build under test
 //! - `holder`: who took the hold (identity string)
 //! - `expires_at`: when the hold expires (Unix timestamp in seconds since epoch)
 //!
-//! An active hold is one that exists, has not expired, and matches the build the
-//! updater would install. A stale or mismatched hold does NOT block updates.
+//! An active hold is one that exists and has not expired; it blocks when it names
+//! either side of the update (the installed build, or the target). A stale or
+//! mismatched hold does NOT block updates — nor does an unreadable one: a corrupt
+//! hold file prints which file and why, then counts as no hold rather than turning
+//! every future update into an error.
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -121,26 +128,78 @@ pub fn delete_hold(path: &Path) -> Result<(), HoldError> {
     Ok(())
 }
 
-/// Resolve the default deploy-hold file path from the airc home directory.
-/// Returns `None` if HOME is not set or ~/.airc cannot be determined.
-pub fn default_hold_path() -> Option<PathBuf> {
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .ok()?;
-    Some(
-        PathBuf::from(home)
-            .join(".airc")
-            .join(DEFAULT_HOLD_FILENAME),
-    )
+/// Resolve the deploy-hold file inside an airc home directory. Every seam in
+/// this verb resolves through the same `home` it was given and never re-reads
+/// the environment, so two homes can never disagree about where the hold is —
+/// and there is no "HOME unset" path on which taking a hold could silently do
+/// nothing (card 84b6fb9d review item 1).
+pub fn hold_path_in(home: &Path) -> PathBuf {
+    home.join(DEFAULT_HOLD_FILENAME)
 }
 
-/// Check if there is an active hold blocking the given target build.
-/// Returns `Ok(true)` if a hold exists and blocks, `Ok(false)` if no hold or it's expired/mismatched.
-/// Returns `Err` only on IO errors reading the file.
-pub fn check_hold_blocking(path: &Path, target_build: &str) -> Result<bool, HoldError> {
-    match read_hold(path)? {
-        Some(hold) => Ok(hold.is_active() && hold.build == target_build),
-        None => Ok(false),
+/// Which side of an update an active hold names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldSide {
+    /// The held build is what is installed — this update would REPLACE it.
+    InstalledBuild,
+    /// The held build is the update's target.
+    TargetBuild,
+}
+
+/// An active hold that blocks an update: the hold itself plus which side of
+/// the transition it names, so callers can say precisely why they stopped.
+#[derive(Debug, Clone)]
+pub struct HoldBlock {
+    pub hold: Hold,
+    pub side: HeldSide,
+}
+
+/// SHA equality by prefix in either direction — the convention the updater's
+/// smoke test already uses (`smoke_sha_matches`): a hold names the full 40-char
+/// build while `rev-parse --short` and version banners give short forms.
+fn sha_eq(a: &str, b: &str) -> bool {
+    !a.is_empty() && !b.is_empty() && (a.starts_with(b) || b.starts_with(a))
+}
+
+/// Pure decision core, testable without a file: an active hold blocks when it
+/// names the build that would be replaced (`replaced` — empty means nothing is
+/// installed yet, so only the target can match) or the update's target.
+fn held_side(hold: &Hold, replaced: &str, target: &str) -> Option<HeldSide> {
+    if !hold.is_active() {
+        return None;
+    }
+    if !replaced.is_empty() && sha_eq(&hold.build, replaced) {
+        Some(HeldSide::InstalledBuild)
+    } else if sha_eq(&hold.build, target) {
+        Some(HeldSide::TargetBuild)
+    } else {
+        None
+    }
+}
+
+/// Check for an active deploy hold blocking this update: `replaced` is the build
+/// that would be replaced (what the installed binary reports, or the channel's
+/// memory of it), `target` what the update moves onto. Returns the block — hold
+/// plus named side — when one applies; expired, mismatched, missing and corrupt
+/// holds do not block. A corrupt file prints which file and why, then counts as
+/// no hold (one malformed JSON must not fail every future update); IO errors
+/// other than the parse still propagate.
+pub fn check_hold_blocking(
+    path: &Path,
+    replaced: &str,
+    target: &str,
+) -> Result<Option<HoldBlock>, HoldError> {
+    match read_hold(path) {
+        Ok(Some(hold)) => Ok(held_side(&hold, replaced, target).map(|side| HoldBlock { hold, side })),
+        Ok(None) => Ok(None),
+        Err(HoldError::InvalidFormat(reason)) => {
+            eprintln!(
+                "deploy hold at {} is unreadable ({reason}); treating it as no active hold",
+                path.display()
+            );
+            Ok(None)
+        }
+        Err(other) => Err(other),
     }
 }
 
@@ -208,8 +267,13 @@ mod tests {
         )
         .unwrap();
 
-        let blocking = check_hold_blocking(&p, "abcdef1234567890abcdef1234567890abcdef12").unwrap();
-        assert!(!blocking, "expired hold should not block updates");
+        let block = check_hold_blocking(
+            &p,
+            "abcdef1234567890abcdef1234567890abcdef12",
+            "ffffffffffffffffffffffffffffffffffffffff",
+        )
+        .unwrap();
+        assert!(block.is_none(), "expired hold should not block updates");
 
         fs::remove_file(&p).ok();
     }
@@ -227,8 +291,13 @@ mod tests {
         )
         .unwrap();
 
-        let blocking = check_hold_blocking(&p, "abcdef1234567890abcdef1234567890abcdef12").unwrap();
-        assert!(!blocking, "mismatched build should not block updates");
+        let block = check_hold_blocking(
+            &p,
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "ffffffffffffffffffffffffffffffffffffffff",
+        )
+        .unwrap();
+        assert!(block.is_none(), "a hold naming neither side should not block updates");
 
         fs::remove_file(&p).ok();
     }
@@ -246,8 +315,17 @@ mod tests {
         )
         .unwrap();
 
-        let blocking = check_hold_blocking(&p, "abcdef1234567890abcdef1234567890abcdef12").unwrap();
-        assert!(blocking, "active matching hold should block updates");
+        let block = check_hold_blocking(
+            &p,
+            "abcdef1234567890abcdef1234567890abcdef12",
+            "ffffffffffffffffffffffffffffffffffffffff",
+        )
+        .unwrap();
+        assert_eq!(
+            block.map(|b| b.side),
+            Some(HeldSide::InstalledBuild),
+            "an active hold on the installed build blocks — this update would replace it"
+        );
 
         fs::remove_file(&p).ok();
     }
@@ -255,8 +333,8 @@ mod tests {
     #[test]
     fn test_no_hold_file() {
         let p = unique_temp_path().join("nonexistent.json");
-        let blocking = check_hold_blocking(&p, "anything").unwrap();
-        assert!(!blocking, "missing hold file means no block");
+        let block = check_hold_blocking(&p, "anything", "anything-else").unwrap();
+        assert!(block.is_none(), "missing hold file means no block");
     }
 
     #[test]
@@ -277,5 +355,80 @@ mod tests {
 
         // Verify hold is gone
         assert!(read_hold(&p).unwrap().is_none());
+    }
+
+    /// The incident this crate exists for (card 84b6fb9d): a build installed
+    /// live for testing, a hold taken on it, then the channel moves elsewhere.
+    /// The update must refuse — naming the held build — not replace X; after
+    /// release the next update proceeds.
+    #[test]
+    fn test_incident_hold_on_installed_build_blocks_channel_move() {
+        let p = unique_temp_path();
+        let installed = "abcdef1234567890abcdef1234567890abcdef12";
+        write_hold(
+            &p,
+            &Hold {
+                build: installed.to_string(),
+                holder: "test-user".to_string(),
+                expires_at: (Utc::now().timestamp() as u64).saturating_add(3600),
+            },
+        )
+        .unwrap();
+
+        // The channel moved to a newer SHA; the update would replace X.
+        let block = check_hold_blocking(&p, installed, "1111111111111111111111111111111111111111")
+            .unwrap()
+            .expect("an active hold on the installed build must block");
+        assert_eq!(block.side, HeldSide::InstalledBuild);
+
+        // Short forms match too: holds name full SHAs, git reports short ones.
+        let short = check_hold_blocking(&p, "abcdef1", "1111111").unwrap();
+        assert_eq!(short.map(|b| b.side), Some(HeldSide::InstalledBuild));
+
+        // Release ends the hold; the next update proceeds.
+        release_hold(&p).unwrap();
+        assert!(read_hold(&p).unwrap().is_none());
+        let after = check_hold_blocking(&p, installed, "1111111111111111111111111111111111111111")
+            .unwrap();
+        assert!(after.is_none(), "the next update proceeds after release");
+    }
+
+    /// A hold naming the TARGET blocks moving onto a build under test —
+    /// the original semantics, kept alongside the installed side.
+    #[test]
+    fn test_active_hold_blocks_target_build() {
+        let p = unique_temp_path();
+        write_hold(
+            &p,
+            &Hold {
+                build: "2222222222222222222222222222222222222222".to_string(),
+                holder: "test-user".to_string(),
+                expires_at: (Utc::now().timestamp() as u64).saturating_add(3600),
+            },
+        )
+        .unwrap();
+        let block = check_hold_blocking(
+            &p,
+            "3333333333333333333333333333333333333333",
+            "2222222222222222222222222222222222222222",
+        )
+        .unwrap();
+        assert_eq!(block.map(|b| b.side), Some(HeldSide::TargetBuild));
+    }
+
+    /// One malformed JSON must not turn every future update into an error:
+    /// a corrupt hold file counts as no hold (the check prints which file and
+    /// why) instead of propagating InvalidFormat.
+    #[test]
+    fn test_corrupt_hold_file_does_not_block() {
+        let p = unique_temp_path();
+        fs::write(&p, "{not json at all").unwrap();
+        let block = check_hold_blocking(
+            &p,
+            "4444444444444444444444444444444444444444",
+            "5555555555555555555555555555555555555555",
+        )
+        .unwrap();
+        assert!(block.is_none(), "a corrupt hold file must not block, and must not error");
     }
 }
