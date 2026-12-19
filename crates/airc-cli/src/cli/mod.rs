@@ -535,10 +535,16 @@ pub enum Command {
         /// Its published platform artifact must pass the normal verification.
         #[arg(long, conflicts_with = "adopt_installed")]
         revision: Option<String>,
-        /// Start and verify an already-installed binary, or replace a stale
-        /// daemon through the maintenance handoff, without rebuilding.
-        #[arg(long, conflicts_with = "auto")]
+        #[arg(long)]
         adopt_installed: bool,
+        /// Take a deploy hold on this build SHA: prevents auto-update
+        /// from replacing it until released or expired. Pass the exact
+        /// 40-character commit SHA you are testing.
+        #[arg(long)]
+        hold_build: Option<String>,
+        /// Release any active deploy hold, allowing updates to proceed.
+        #[arg(long, conflicts_with = "hold_build")]
+        release_hold: bool,
     },
 
     /// Give an event store file's freelist back to the filesystem: the one full rebuild a legacy

@@ -221,6 +221,7 @@ dependencies = [
  "airc-bus",
  "airc-core",
  "airc-daemon",
+ "airc-deploy-hold",
  "airc-diagnostics",
  "airc-identity",
  "airc-ipc",
@@ -299,6 +300,16 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "uuid",
+]
+
+[[package]]
+name = "airc-deploy-hold"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
