@@ -957,9 +957,15 @@ pub fn release_deploy_hold(home: &Path) -> Result<(), Box<dyn std::error::Error>
     match airc_deploy_hold::read_hold(&hold_path) {
         Ok(Some(hold)) => {
             airc_deploy_hold::release_hold(&hold_path)?;
-            println!("Deploy hold released: {} (held by {})", hold.build, hold.holder);
+            println!(
+                "Deploy hold released: {} (held by {})",
+                hold.build, hold.holder
+            );
         }
-        Ok(None) => println!("No active deploy hold to release at {}", hold_path.display()),
+        Ok(None) => println!(
+            "No active deploy hold to release at {}",
+            hold_path.display()
+        ),
         Err(airc_deploy_hold::HoldError::InvalidFormat(reason)) => {
             airc_deploy_hold::release_hold(&hold_path)?;
             println!(

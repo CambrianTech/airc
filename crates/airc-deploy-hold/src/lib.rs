@@ -190,7 +190,9 @@ pub fn check_hold_blocking(
     target: &str,
 ) -> Result<Option<HoldBlock>, HoldError> {
     match read_hold(path) {
-        Ok(Some(hold)) => Ok(held_side(&hold, replaced, target).map(|side| HoldBlock { hold, side })),
+        Ok(Some(hold)) => {
+            Ok(held_side(&hold, replaced, target).map(|side| HoldBlock { hold, side }))
+        }
         Ok(None) => Ok(None),
         Err(HoldError::InvalidFormat(reason)) => {
             eprintln!(
@@ -297,7 +299,10 @@ mod tests {
             "ffffffffffffffffffffffffffffffffffffffff",
         )
         .unwrap();
-        assert!(block.is_none(), "a hold naming neither side should not block updates");
+        assert!(
+            block.is_none(),
+            "a hold naming neither side should not block updates"
+        );
 
         fs::remove_file(&p).ok();
     }
@@ -388,8 +393,8 @@ mod tests {
         // Release ends the hold; the next update proceeds.
         release_hold(&p).unwrap();
         assert!(read_hold(&p).unwrap().is_none());
-        let after = check_hold_blocking(&p, installed, "1111111111111111111111111111111111111111")
-            .unwrap();
+        let after =
+            check_hold_blocking(&p, installed, "1111111111111111111111111111111111111111").unwrap();
         assert!(after.is_none(), "the next update proceeds after release");
     }
 
@@ -429,6 +434,9 @@ mod tests {
             "5555555555555555555555555555555555555555",
         )
         .unwrap();
-        assert!(block.is_none(), "a corrupt hold file must not block, and must not error");
+        assert!(
+            block.is_none(),
+            "a corrupt hold file must not block, and must not error"
+        );
     }
 }
