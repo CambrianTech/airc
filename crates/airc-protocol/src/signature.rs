@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use airc_core::PeerId;
 
-use crate::canonical::canonical_signed_bytes;
+use crate::canonical::{canonical_signed_bytes, pubkey_hash_bytes};
 use crate::envelope::{Envelope, Frame};
 use crate::headers_keys::HEADER_AIRC_REPLY_TO;
 
@@ -269,8 +269,10 @@ pub fn verify(
 /// Steps:
 ///   1. Look up `(signer, key_id)` in the registry — `None` →
 ///      `UnknownSigner` (fail-closed).
-///   2. Canonical-encode the envelope (everything except signature).
-///   3. Ed25519-verify the 64-byte signature over those bytes.
+///   2. Derive pubkey_hash from enrolled verifying key (step 1b identity
+///      binding: ensures canonical bytes match what was originally signed).
+///   3. Canonical-encode the envelope with pubkey_hash.
+///   4. Ed25519-verify the 64-byte signature over those bytes.
 fn verify_ed25519(
     envelope: &Envelope,
     signer: PeerId,
@@ -282,8 +284,13 @@ fn verify_ed25519(
         .lookup(signer, key_id)
         .ok_or(VerificationError::UnknownSigner(signer))?;
 
+    // Step 1b identity binding: derive pubkey_hash from enrolled key so the
+    // canonical bytes match exactly what sign_envelope produced. If a
+    // different keypair is used (facet substitution), this fails.
+    let pubkey_hash = pubkey_hash_bytes(&verifying_key.to_bytes());
+
     let canonical =
-        canonical_signed_bytes(envelope).map_err(|_| VerificationError::CanonicalEncodingFailed)?;
+        canonical_signed_bytes(envelope, &pubkey_hash).map_err(|_| VerificationError::CanonicalEncodingFailed)?;
 
     // `Ed25519Sig::from_bytes` cannot fail for a 64-byte array (the
     // newer dalek API is infallible-by-length). Any "this is not a
