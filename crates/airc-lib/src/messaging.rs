@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::error::AircError;
 use crate::route::{RouteClass, RouteDecision, TransportResolver, TransportRoute};
-use crate::stream::{EventFilter, EventScan, EventStream, FilteredEventStream};
+use crate::stream::{EventFilter, EventScan, EventStream, FilteredEventStream, Kinds};
 use crate::time::now_ms;
 use crate::Airc;
 
@@ -340,7 +340,7 @@ impl Airc {
         &self,
         filter: EventFilter,
     ) -> Result<FilteredEventStream, AircError> {
-        let filter = self.scope_filter_to_current_room(filter).await?;
+        let filter = self.subscribed_event_filter(filter).await?;
         Ok(FilteredEventStream {
             inner: self.subscribe().await?,
             filter,
@@ -451,7 +451,7 @@ impl Airc {
         filter: EventFilter,
         limit: usize,
     ) -> Result<Vec<TranscriptEvent>, AircError> {
-        let filter = self.scope_filter_to_current_room(filter).await?;
+        let filter = self.subscribed_event_filter(filter).await?;
         // Route to the DAEMON whenever one is attached — the kinds filter
         // selects WHICH daemon read, it does not decide whether to use one.
         //
@@ -468,10 +468,10 @@ impl Airc {
         // store. Nothing about the signature suggests that a kind-less filter is
         // the unsupported case.
         if self.is_daemon_attached() {
-            if let Some(channel) = filter.channel {
-                if !filter.kinds.is_empty() {
+            if let Some(channel) = filter.rooms.single() {
+                if let Kinds::Only(kinds) = &filter.kinds {
                     return Ok(self
-                        .daemon_page_recent_of_kinds(channel, &filter.kinds, limit)
+                        .daemon_page_recent_of_kinds(channel, kinds, limit)
                         .await?
                         .into_iter()
                         .filter(|event| filter.matches(event))
@@ -506,7 +506,7 @@ impl Airc {
         let raw = self
             .inner
             .store
-            .page_recent(filter.channel, overscan)
+            .page_recent(filter.rooms.single(), overscan)
             .await?;
         let scanned = raw.len();
         let mut matches: Vec<TranscriptEvent> = raw
@@ -549,7 +549,7 @@ impl Airc {
         Ok(self
             .inner
             .store
-            .page_recent(filter.channel, limit)
+            .page_recent(filter.rooms.single(), limit)
             .await?
             .into_iter()
             .filter(|event| filter.matches(event))
@@ -596,11 +596,11 @@ impl Airc {
         filter: EventFilter,
         limit: usize,
     ) -> Result<Vec<TranscriptEvent>, AircError> {
-        let filter = self.scope_filter_to_current_room(filter).await?;
+        let filter = self.subscribed_event_filter(filter).await?;
         Ok(self
             .inner
             .store
-            .resume_from(cursor, filter.channel, limit)
+            .resume_from(cursor, filter.rooms.single(), limit)
             .await?
             .into_iter()
             .filter(|event| filter.matches(event))
@@ -636,7 +636,7 @@ impl Airc {
         } else {
             self.inner
                 .store
-                .resume_from(cursor, filter.channel, limit)
+                .resume_from(cursor, filter.rooms.single(), limit)
                 .await?
         };
         let scanned_through = events.last().map(TranscriptEvent::cursor);
@@ -661,16 +661,6 @@ impl Airc {
     /// Append a `TranscriptEvent` to the durable store directly.
     pub async fn append_event(&self, event: TranscriptEvent) -> Result<(), AircError> {
         Ok(self.inner.store.append(event).await?)
-    }
-
-    async fn scope_filter_to_current_room(
-        &self,
-        mut filter: EventFilter,
-    ) -> Result<EventFilter, AircError> {
-        if filter.channel.is_none() {
-            filter.channel = Some(self.current_room().await?.channel);
-        }
-        Ok(filter)
     }
 }
 

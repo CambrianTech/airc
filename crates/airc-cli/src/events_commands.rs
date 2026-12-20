@@ -3,7 +3,10 @@
 use std::path::Path;
 
 use airc_bus::DurableSink;
-use airc_lib::{Body, EventFilter, HeaderFilter, TranscriptEvent, TranscriptKind};
+use airc_lib::{
+    Addressed, Body, EventFilter, HeaderFilter, KindSet, Kinds, Rooms, TranscriptEvent,
+    TranscriptKind,
+};
 use serde::Serialize;
 
 use crate::events_cli::CliTranscriptKind;
@@ -52,11 +55,12 @@ pub async fn run_list(
     as_json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let airc = crate::commands::attached_airc(home).await?;
-    let filter = EventFilter {
-        kinds: kinds.into_iter().map(TranscriptKind::from).collect(),
-        headers_filter: parse_header_filters(exact_headers, prefix_headers)?,
-        ..EventFilter::default()
+    let kinds = match KindSet::new(kinds.into_iter().map(TranscriptKind::from).collect()) {
+        Some(kinds) => Kinds::Only(kinds),
+        None => Kinds::Every,
     };
+    let filter = EventFilter::new(Rooms::Every, kinds, Addressed::Anyone)
+        .with_headers(parse_header_filters(exact_headers, prefix_headers)?);
     let events = airc.page_recent_subscribed_filtered(filter, limit).await?;
     if as_json {
         print_events_json(&events)?;

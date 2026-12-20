@@ -5,12 +5,11 @@
 //! shelling out to the CLI. It wraps an `Airc` handle the embedder has
 //! attached to the machine's owner-core daemon (`Airc::attach`).
 
-use std::collections::HashSet;
 use std::time::Duration;
 
 use airc_lib::{
-    Airc, AircError, Body, EventFilter, FilteredEventStream, HeaderFilter, Headers, PeerSpec,
-    TranscriptCursor, TranscriptEvent, TranscriptKind,
+    Addressed, Airc, AircError, Body, EventFilter, FilteredEventStream, HeaderFilter, Headers,
+    KindSet, Kinds, PeerSpec, Rooms, TranscriptCursor, TranscriptEvent, TranscriptKind,
 };
 use futures::StreamExt;
 
@@ -77,20 +76,12 @@ impl AgentConsumer {
     }
 
     pub async fn subscribe_prompts(&self) -> Result<AgentInbox, AircError> {
-        let mut kinds = std::collections::BTreeSet::new();
-        kinds.insert(TranscriptKind::Message);
-        let filter = EventFilter {
-            channel: None,
-            channels: HashSet::new(),
-            kinds,
-            headers_filter: HeaderFilter::Exact {
+        let message_only = KindSet::one(TranscriptKind::Message);
+        let filter = EventFilter::new(Rooms::Every, Kinds::Only(message_only), Addressed::Anyone)
+            .with_headers(HeaderFilter::Exact {
                 key: HEADER_AGENT_KIND.to_string(),
                 value: AGENT_KIND_PROMPT.to_string(),
-            },
-            // #1271 added EventFilter.self_echo; consumers want to see
-            // everything (None = no self-echo suppression) — see stream.rs.
-            self_echo: None,
-        };
+            });
         Ok(AgentInbox {
             owner: self.clone(),
             stream: self.airc.subscribe_filtered(filter).await?,
@@ -102,20 +93,12 @@ impl AgentConsumer {
         cursor: &TranscriptCursor,
         limit: usize,
     ) -> Result<Vec<TranscriptEvent>, AircError> {
-        let mut kinds = std::collections::BTreeSet::new();
-        kinds.insert(TranscriptKind::Message);
-        let filter = EventFilter {
-            channel: None,
-            channels: HashSet::new(),
-            kinds,
-            headers_filter: HeaderFilter::Exact {
+        let message_only = KindSet::one(TranscriptKind::Message);
+        let filter = EventFilter::new(Rooms::Every, Kinds::Only(message_only), Addressed::Anyone)
+            .with_headers(HeaderFilter::Exact {
                 key: HEADER_AGENT_KIND.to_string(),
                 value: AGENT_KIND_PROMPT.to_string(),
-            },
-            // #1271 added EventFilter.self_echo; consumers want to see
-            // everything (None = no self-echo suppression) — see stream.rs.
-            self_echo: None,
-        };
+            });
         Ok(self
             .airc
             .resume_from_filtered(cursor, filter, limit)
