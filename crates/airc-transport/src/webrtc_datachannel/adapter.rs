@@ -156,7 +156,8 @@ async fn dispatch_frame(inner: &Arc<Inner>, frame: Frame) {
             | FrameKind::Control
             | FrameKind::Command
             | FrameKind::CommandResult
-            | FrameKind::Addressed => {
+            | FrameKind::Addressed
+            | FrameKind::Receipt => {
                 let _ = tx.send(Ok(frame.clone())).await;
             }
         }
