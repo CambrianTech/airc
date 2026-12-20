@@ -45,6 +45,8 @@ pub enum Response {
     /// daemon answers from its owner-core `scoped_state` index, never by
     /// replaying the room.
     PeerIdentityCard(PeerIdentityCardResponse),
+    /// **airc#1759.** Response to `ReopenBackfill`: where the request stands.
+    ReopenBackfill(ReopenBackfillResponse),
     /// **airc#1341.** Response to `Presence` — the channel's live ephemeral
     /// entries, each an `airc_wire::encode(&Envelope)` buffer (the `Inbox`
     /// encoding, so one client decoder serves both).
@@ -339,6 +341,25 @@ pub struct PresenceResponse {
     pub envelopes: Vec<Vec<u8>>,
 }
 
+/// Where a `ReopenBackfill` request stands with the daemon's recovery owner.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "standing", rename_all = "snake_case")]
+pub enum ReopenBackfillResponse {
+    /// Stored: the record already asks down to the requested floor. `holes`
+    /// is how many stretches of it are still to be walked.
+    Reopened { holes: u64 },
+    /// Handed to the peer's pass owner and NOT yet stored: a daemon restart
+    /// before it is forgets it. Ask again until the answer is `reopened`.
+    /// `link` says whether a route to the peer exists now.
+    Queued { link: bool },
+    /// Nothing is recorded for this peer and room to reopen.
+    NoCoverage,
+    /// The daemon is not bound to the room.
+    UnknownRoom,
+    /// The daemon has no recovery owner or no history to read the record from.
+    NoHistory,
+}
+
 /// Result of a `PeerIdentityCard` resolve: the peer's durable
 /// identity-index row, or `None` (absent on the wire) when the peer has
 /// never published a card. The identity analog of [`RoomTipResponse`] —
@@ -592,6 +613,41 @@ mod tests {
         let encoded = serde_json::to_string(&original).unwrap();
         let decoded: Response = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, original);
+    }
+
+    // what this catches: the wire form of the repair verb's answer drifting
+    // between a CLI and a daemon of different builds (`standing` tag, variant
+    // and field names are literal here).
+    #[test]
+    fn reopen_backfill_response_wire_bytes_are_pinned_per_standing() {
+        for (response, expected) in [
+            (
+                ReopenBackfillResponse::Reopened { holes: 2 },
+                r#"{"kind":"reopen_backfill","standing":"reopened","holes":2}"#,
+            ),
+            (
+                ReopenBackfillResponse::Queued { link: false },
+                r#"{"kind":"reopen_backfill","standing":"queued","link":false}"#,
+            ),
+            (
+                ReopenBackfillResponse::NoCoverage,
+                r#"{"kind":"reopen_backfill","standing":"no_coverage"}"#,
+            ),
+            (
+                ReopenBackfillResponse::UnknownRoom,
+                r#"{"kind":"reopen_backfill","standing":"unknown_room"}"#,
+            ),
+            (
+                ReopenBackfillResponse::NoHistory,
+                r#"{"kind":"reopen_backfill","standing":"no_history"}"#,
+            ),
+        ] {
+            let response = Response::ReopenBackfill(response);
+            let encoded = serde_json::to_string(&response).unwrap();
+            assert_eq!(encoded, expected, "wire bytes of {response:?}");
+            let decoded: Response = serde_json::from_str(expected).unwrap();
+            assert_eq!(decoded, response, "decode of pinned literal");
+        }
     }
 
     /// Card a1562dbc: the EXACT wire bytes of `RoomTip` are pinned per

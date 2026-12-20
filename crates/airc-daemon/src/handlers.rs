@@ -79,6 +79,13 @@ pub async fn dispatch(state: Arc<DaemonState>, request: Request) -> Response {
         Request::RoomTip(tip) => handle_room_tip(state, tip).await,
         Request::Presence(request) => handle_presence(&state, request),
         Request::PeerIdentityCard(req) => handle_peer_identity_card(state, req).await,
+        Request::ReopenBackfill(request) => match state.backfill_repair.get() {
+            Some(owner) => match owner.reopen(request).await {
+                Ok(standing) => Response::ReopenBackfill(standing),
+                Err(message) => Response::Error { message },
+            },
+            None => Response::ReopenBackfill(airc_ipc::ReopenBackfillResponse::NoHistory),
+        },
         Request::Attach(_) => Response::Error {
             message: "attach is a streaming request handled by the server".to_string(),
         },

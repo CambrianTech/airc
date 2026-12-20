@@ -70,6 +70,9 @@ pub struct DaemonState {
     /// endpoints instead of an endpoint-less beacon. Empty = this
     /// daemon is not dialable (no listener bound).
     pub route_endpoints: RwLock<Vec<IpcRouteEndpoint>>,
+    /// The recovery owner's adapter for `Request::ReopenBackfill`, set once by
+    /// the process that installs the routed forwarder. Unset: no owner.
+    pub backfill_repair: std::sync::OnceLock<Arc<dyn crate::BackfillRepair>>,
     /// Remote peers (by route: LAN, datachannel) the daemon's routing handle
     /// currently holds a live connection to — the set room broadcast actually fans
     /// out to. Reported via `Status` so a client can tell whether a room
@@ -180,6 +183,7 @@ impl DaemonState {
             shutdown: Arc::new(Notify::new()),
             runtime,
             route_endpoints: RwLock::new(Vec::new()),
+            backfill_repair: std::sync::OnceLock::new(),
             live_peers: Arc::new(tokio::sync::watch::channel(airc_ipc::LivePeers::default()).0),
             connections: AtomicUsize::new(0),
             delivery_stats: Arc::new(RwLock::new(DeliveryStatsResponse::default())),

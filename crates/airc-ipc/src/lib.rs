@@ -46,14 +46,14 @@ pub use client::{ClientError, DaemonClient};
 pub use request::{
     AddPeerRequest, AddressedRequest, AttachAddressedRequest, AttachParts, AttachRequest,
     AttachStart, ChannelAttach, InboxRequest, IpcCursor, IpcDelivery, IpcKind, IpcTarget,
-    PeerIdentityCardRequest, PresenceRequest, PublishRequest, RemovePeerRequest, Request,
-    RoomTipRequest, SendRequest,
+    PeerIdentityCardRequest, PresenceRequest, PublishRequest, RemovePeerRequest,
+    ReopenBackfillRequest, Request, RoomTipRequest, SendRequest,
 };
 pub use response::{
     DeliveryStatsResponse, InboxResponse, IpcIdentityCard, IpcPeerDeliveryStats, IpcRoomInfo,
     IpcRouteEndpoint, LivePeers, PeerIdentityCardResponse, PeersResponse, PresenceResponse,
-    PublishResponse, Response, RoomTipResponse, RoomsResponse, RouteEndpointsResponse,
-    StatusResponse,
+    PublishResponse, ReopenBackfillResponse, Response, RoomTipResponse, RoomsResponse,
+    RouteEndpointsResponse, StatusResponse,
 };
 pub use sdk_conversions::{COUNTER_BITS, COUNTER_MASK};
 // IpcListener / IpcStream stay under `transport` because only the

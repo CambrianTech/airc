@@ -278,6 +278,19 @@ impl DaemonClient {
         }
     }
 
+    /// Ask the daemon's recovery owner to walk its record of one peer's
+    /// history of one room again. The daemon answers where the request
+    /// stands; it does not wait for the walk.
+    pub async fn reopen_backfill(
+        &self,
+        request: crate::request::ReopenBackfillRequest,
+    ) -> Result<crate::response::ReopenBackfillResponse, ClientError> {
+        match self.call(Request::ReopenBackfill(request)).await? {
+            Response::ReopenBackfill(response) => Ok(response),
+            other => Err(ClientError::UnexpectedResponse(Box::new(other))),
+        }
+    }
+
     pub async fn stop(&self) -> Result<(), ClientError> {
         match self.call(Request::Stop).await? {
             Response::Ok => Ok(()),

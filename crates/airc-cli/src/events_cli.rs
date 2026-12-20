@@ -18,6 +18,23 @@ pub enum EventsAction {
         #[arg(long)]
         json: bool,
     },
+    /// Ask the daemon to fetch a peer's history of a room again, down to a
+    /// time. The daemon's recovery owner does the fetching; this prints where
+    /// the request stands and returns. Safe to repeat.
+    Backfill {
+        /// The peer whose history is asked for again.
+        #[arg(long)]
+        peer: uuid::Uuid,
+        /// The room, by name or id. This scope must be subscribed to it.
+        #[arg(long)]
+        room: String,
+        /// Unix milliseconds to ask down to. Omitted: no floor.
+        #[arg(long = "since-ms")]
+        since_ms: Option<u64>,
+        /// Emit schema_version=1 JSON with peer, channel and standing.
+        #[arg(long)]
+        json: bool,
+    },
     /// List persisted current-room events matching filters.
     List {
         /// Restrict to transcript kind. Repeatable.

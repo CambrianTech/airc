@@ -1655,6 +1655,12 @@ pub async fn run_daemon(
         &state.router,
         airc_lib::RoutedForwarderConfig::default(),
     );
+    // `set` fails only if an owner is already installed; this is the one place.
+    let _ = state
+        .backfill_repair
+        .set(Arc::new(crate::events_commands::ForwarderRepair(
+            routed_forwarder.clone(), // a handle on the one forwarder
+        )));
 
     // Card 7e3c9a1f: ONE daemon LAN handle, shared across the listener,
     // the dialer (route refresh), and the forwarder. Accepted AND dialed
