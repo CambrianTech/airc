@@ -137,10 +137,10 @@ struct ForwarderInner {
     links: tokio::sync::RwLock<Vec<Airc>>,
     /// One bounded recovery pass per peer. A connection arriving during a pass
     /// sets its pending bit, so completion rechecks history without overlap.
-    backfills: std::sync::Mutex<HashMap<PeerId, bool>>,
-    /// Said whenever a pass is requested for a peer that already has one: a
-    /// suspended pass wakes and re-reads its own flag.
-    backfill_requested: tokio::sync::Notify,
+    /// One entry per peer with a pass owner: the count of passes requested of
+    /// it. The owner task holds the receiver, so a request wakes only that
+    /// peer's owner, and dropping the forwarder closes every one of them.
+    backfills: std::sync::Mutex<HashMap<PeerId, tokio::sync::watch::Sender<u64>>>,
     config: RoutedForwarderConfig,
     diag: std::sync::RwLock<Arc<dyn DiagnosticSink>>,
     /// Frames actually flushed to a LAN connection (post `send_to`
@@ -193,7 +193,6 @@ impl RoutedForwarder {
             forward_latest,
             links: tokio::sync::RwLock::new(Vec::new()),
             backfills: std::sync::Mutex::new(HashMap::new()),
-            backfill_requested: tokio::sync::Notify::new(),
             config,
             diag: std::sync::RwLock::new(Arc::new(StderrJsonDiagnosticSink)),
             forwarded: AtomicU64::new(0),
@@ -260,68 +259,53 @@ impl RoutedForwarder {
     }
 }
 
-/// A suspended pass waits here for what can carry it: a transport session
-/// (the connect observer requested a pass) or an addressed session being
-/// installed. It is this peer's one pass owner waiting, never a second task;
-/// `false` when the forwarder or the identity is gone.
+/// A suspended pass waits here for what can carry it: a requested pass (a
+/// transport session came up) or an addressed session being installed. It is
+/// this peer's one pass owner waiting, never a second task, and it holds no
+/// reference to the forwarder: the request signal's sender lives in the
+/// forwarder's map, so dropping the forwarder closes it and ends the wait.
+/// `Some(requests)` to run again; `None` when the forwarder or identity is gone.
 async fn backfill_resumes(
-    weak: &Weak<ForwarderInner>,
     peer: PeerId,
+    requests: &mut tokio::sync::watch::Receiver<u64>,
+    seen: u64,
     link: Option<&Airc>,
     mut established: Option<&mut tokio::sync::watch::Receiver<u64>>,
-) -> bool {
+) -> Option<u64> {
     loop {
-        let Some(inner) = weak.upgrade() else {
-            return false;
-        };
-        let requested = inner.backfill_requested.notified();
-        tokio::pin!(requested);
-        requested.as_mut().enable();
-        {
-            let mut active = inner.backfills.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(pending) = active.get_mut(&peer) {
-                if *pending {
-                    *pending = false;
-                    return true;
-                }
-            }
+        let requested = *requests.borrow_and_update();
+        if requested != seen {
+            return Some(requested);
         }
         if let Some(link) = link {
             if link.has_addressed_session(peer) && link.peer_route(peer).await.is_some() {
-                return true;
+                return Some(seen);
             }
         }
         match established.as_deref_mut() {
             Some(established) => tokio::select! {
-                _ = &mut requested => {}
-                changed = established.changed() => {
-                    if changed.is_err() {
-                        inner
-                            .backfills
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .remove(&peer);
-                        return false;
-                    }
-                }
+                changed = requests.changed() => changed.ok()?,
+                changed = established.changed() => changed.ok()?,
             },
-            None => requested.await,
+            None => requests.changed().await.ok()?,
         }
     }
 }
 
 fn request_backfill(inner: &Arc<ForwarderInner>, peer: PeerId) {
-    {
+    let mut requests = {
         let mut active = inner.backfills.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pending) = active.get_mut(&peer) {
-            *pending = true;
-            inner.backfill_requested.notify_waiters();
+        if let Some(requested) = active.get(&peer) {
+            requested.send_modify(|count| *count += 1);
             return;
         }
-        active.insert(peer, false);
-    }
+        let (requested, requests) = tokio::sync::watch::channel(0u64);
+        active.insert(peer, requested);
+        requests
+    };
     let weak = Arc::downgrade(inner);
     tokio::spawn(async move {
+        let mut seen = 0u64;
         loop {
             let Some(inner) = weak.upgrade() else { return };
             let link = resolve_link(&inner, peer).await.map(|(link, _)| link);
@@ -334,18 +318,28 @@ fn request_backfill(inner: &Arc<ForwarderInner>, peer: PeerId) {
                 None => crate::backfill::PassEnd::Suspended,
             };
             if end == crate::backfill::PassEnd::Suspended {
-                if backfill_resumes(&weak, peer, link.as_ref(), established.as_mut()).await {
-                    continue;
+                match backfill_resumes(
+                    peer,
+                    &mut requests,
+                    seen,
+                    link.as_ref(),
+                    established.as_mut(),
+                )
+                .await
+                {
+                    Some(requested) => {
+                        seen = requested;
+                        continue;
+                    }
+                    None => return,
                 }
-                return;
             }
             let Some(inner) = weak.upgrade() else { return };
             let mut active = inner.backfills.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(pending) = active.get_mut(&peer) {
-                if *pending {
-                    *pending = false;
-                    continue;
-                }
+            let requested = *requests.borrow_and_update();
+            if requested != seen {
+                seen = requested;
+                continue;
             }
             active.remove(&peer);
             drop(active);
