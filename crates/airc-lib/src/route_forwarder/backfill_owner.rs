@@ -21,7 +21,7 @@ async fn backfill_resumes(
     seen: u64,
     link: Option<&Airc>,
     mut established: Option<&mut tokio::sync::watch::Receiver<u64>>,
-    mut ready_is_evidence: bool,
+    silent_since: Option<u64>,
 ) -> Option<u64> {
     loop {
         let requested = *requests.borrow_and_update();
@@ -29,8 +29,11 @@ async fn backfill_resumes(
             return Some(requested);
         }
         // After a silent peer the installed route and session are what failed:
-        // only something new (a request, a session install) lets them count.
-        if let Some(link) = link.filter(|_| ready_is_evidence) {
+        // they count again only once THIS peer has been heard from since. The
+        // watch below wakes on any peer; the count is this peer's own.
+        let heard_since =
+            |link: &Airc| silent_since.is_none_or(|before| link.addressed_evidence(peer) > before);
+        if let Some(link) = link.filter(|link| heard_since(link)) {
             if link.has_addressed_session(peer) && link.peer_route(peer).await.is_some() {
                 return Some(seen);
             }
@@ -38,10 +41,7 @@ async fn backfill_resumes(
         match established.as_deref_mut() {
             Some(established) => tokio::select! {
                 changed = requests.changed() => changed.ok()?,
-                changed = established.changed() => {
-                    changed.ok()?;
-                    ready_is_evidence = true;
-                }
+                changed = established.changed() => changed.ok()?,
             },
             None => requests.changed().await.ok()?,
         }
@@ -87,14 +87,17 @@ pub(super) fn request_backfill(inner: &Arc<ForwarderInner>, peer: PeerId) {
                         .with_field("peer", peer),
                     );
                 }
-                let ready_is_evidence = end == crate::backfill::PassEnd::Suspended;
+                let silent_since = match end {
+                    crate::backfill::PassEnd::Silent { heard_before } => Some(heard_before),
+                    crate::backfill::PassEnd::Suspended | crate::backfill::PassEnd::Walked => None,
+                };
                 match backfill_resumes(
                     peer,
                     &mut requests,
                     seen,
                     link.as_ref(),
                     established.as_mut(),
-                    ready_is_evidence,
+                    silent_since,
                 )
                 .await
                 {
@@ -142,9 +145,9 @@ mod tests {
         let peer = PeerId::from_u128(7);
         let (requested, mut requests) = tokio::sync::watch::channel(0u64);
         let waiting = tokio::spawn(async move {
-            let first = backfill_resumes(peer, &mut requests, 0, None, None, true).await;
+            let first = backfill_resumes(peer, &mut requests, 0, None, None, None).await;
             let second = match first {
-                Some(seen) => backfill_resumes(peer, &mut requests, seen, None, None, true).await,
+                Some(seen) => backfill_resumes(peer, &mut requests, seen, None, None, None).await,
                 None => Some(u64::MAX),
             };
             (first, second)

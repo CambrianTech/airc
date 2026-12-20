@@ -67,7 +67,7 @@ impl Airc {
                 }
                 match state.sessions.on_init(&init) {
                     Ok(resp) => {
-                        state.session_installed();
+                        state.session_installed(from);
                         if let Err(error) = self
                             .send_addressed_wire(
                                 from,
@@ -89,17 +89,21 @@ impl Airc {
                     return refuse(from, "handshake response names a different responder");
                 }
                 match state.sessions.on_resp(&resp) {
-                    Ok(()) => state.session_installed(),
+                    Ok(()) => state.session_installed(from),
                     Err(error) => refuse(from, &error.to_string()),
                 }
             }
             AddressedWire::Sealed(sealed) => {
                 match state.sessions.open_from(from, &aad(from, me), &sealed) {
-                    Ok(plaintext) => match SealedInner::from_plaintext(&plaintext) {
-                        Ok(inner) => self
-                            .deliver_opened(VerifiedAddressed::opened(from, me, inner, deadline)),
-                        Err(error) => refuse(from, &error.to_string()),
-                    },
+                    Ok(plaintext) => {
+                        state.heard_from(from);
+                        match SealedInner::from_plaintext(&plaintext) {
+                            Ok(inner) => self.deliver_opened(VerifiedAddressed::opened(
+                                from, me, inner, deadline,
+                            )),
+                            Err(error) => refuse(from, &error.to_string()),
+                        }
+                    }
                     // This side lost its session (a restart): re-key, so the
                     // sender's retry opens. Its current frame is gone, which
                     // its deadline reports.

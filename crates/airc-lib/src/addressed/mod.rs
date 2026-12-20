@@ -229,6 +229,12 @@ pub(crate) struct AddressedState {
     /// Bumped whenever a session is installed, so senders waiting on a
     /// handshake wake and re-check.
     established: watch::Sender<u64>,
+    /// Per peer, how many times this identity has had authenticated evidence of
+    /// it: a session installed with it, or a sealed frame from it opened. A
+    /// caller that found a peer silent keeps the count it saw before asking and
+    /// treats only a higher one as the peer being back; `established` is the
+    /// wake, this is the fact, so one peer's install is never another's.
+    heard: std::sync::Mutex<std::collections::HashMap<airc_core::PeerId, u64>>,
     /// Refused admissions counted by kind, said at powers of two (card 92cd55d2).
     refusals: std::sync::Mutex<refusals::Refusals>,
 }
@@ -247,12 +253,33 @@ impl AddressedState {
             sessions: SessionManager::new(identity.keypair.clone(), identity.peer_id, registry),
             inbox_tx,
             established: watch::Sender::new(0),
+            heard: Default::default(),
             refusals: Default::default(),
         }
     }
 
-    fn session_installed(&self) {
+    fn session_installed(&self, peer: airc_core::PeerId) {
+        self.heard_from(peer);
+    }
+
+    /// Authenticated evidence of `peer` just arrived.
+    fn heard_from(&self, peer: airc_core::PeerId) {
+        *self
+            .heard
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(peer)
+            .or_default() += 1;
         self.established.send_modify(|generation| *generation += 1);
+    }
+
+    fn heard_count(&self, peer: airc_core::PeerId) -> u64 {
+        self.heard
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&peer)
+            .copied()
+            .unwrap_or_default() // absent = never heard = 0, the count itself
     }
 }
 

@@ -102,9 +102,10 @@ pub(crate) enum PassEnd {
     /// session being installed), which starts the next pass.
     Suspended,
     /// The peer held a route and a session and did not answer a page in time.
-    /// The same flags that said it was ready are still set, so they are not
-    /// evidence: the pass waits for a new session or a new connection.
-    Silent,
+    /// The flags that said it was ready are still set, so they are not
+    /// evidence: the pass waits until this peer is heard from again, past the
+    /// evidence count read immediately before the unanswered page was sent.
+    Silent { heard_before: u64 },
 }
 
 /// One channel's place in the pass.
@@ -389,6 +390,9 @@ impl Airc {
             }
         }
         while let Some(mut progress) = pending.pop_front() {
+            // Read before the page is sent: anything heard from the peer after
+            // this, a late answer included, is newer than the silence.
+            let heard_before = self.addressed_evidence(peer);
             if !self.backfill_session_ready(peer).await {
                 tracing::info!(
                     target: "airc::backfill",
@@ -429,7 +433,7 @@ impl Airc {
                         rooms = pending.len() + 1,
                         "the peer did not answer a page; its rooms wait for a new session"
                     );
-                    return PassEnd::Silent;
+                    return PassEnd::Silent { heard_before };
                 }
                 Err(error) => tracing::warn!(
                     target: "airc::backfill",

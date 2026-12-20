@@ -1727,8 +1727,8 @@ async fn a_silent_peer_costs_one_reply_deadline_and_a_healthy_peer_still_recover
         .expect("control");
     let silent_publisher = silent.attach("publisher").await;
     let room = silent_publisher.join(ROOM).await.expect("project room");
-    silent_publisher
-        .say("history the silent peer never serves")
+    let silent_id = silent_publisher
+        .say("history the silent peer serves only once it is heard from again")
         .await
         .expect("silent history");
     let silent_forwarder =
@@ -1810,6 +1810,7 @@ async fn a_silent_peer_costs_one_reply_deadline_and_a_healthy_peer_still_recover
     assert_eq!(project_reads(), 1, "the silent peer was asked once");
 
     // A healthy peer connecting now recovers its history through its own owner.
+    // Its session install is evidence of IT, not of the silent peer.
     link(&receiving.gateway, &healthy_gateway).await;
     assert_eq!(wait_for_copies(&reader, healthy_id).await, 1);
 
@@ -1825,5 +1826,23 @@ async fn a_silent_peer_costs_one_reply_deadline_and_a_healthy_peer_still_recover
         !said(DiagnosticCode::RoutedBackfillSettled),
         "a suspended owner has not settled"
     );
+
+    // The same peer is heard from again on the unchanged transport: one sealed
+    // frame from it, no reconnect. Its owner resumes and the history arrives.
     drop(release);
+    let _unanswered = silent_gateway
+        .request(
+            airc_core::MentionTarget::Peer(receiving.gateway.peer_id()),
+            Default::default(),
+            Body::text("the silent peer speaks"),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("the silent peer sends one sealed frame");
+    assert_eq!(wait_for_copies(&reader, silent_id).await, 1);
+    assert_eq!(
+        project_reads(),
+        2,
+        "asked again only after it was heard from"
+    );
 }

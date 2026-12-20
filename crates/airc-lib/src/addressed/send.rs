@@ -83,9 +83,17 @@ impl Airc {
         self.inner.addressed.sessions.has_session(peer)
     }
 
-    /// A receiver that changes whenever any addressed session is installed.
-    /// Subscribe before checking [`Self::has_addressed_session`], so an install
-    /// between the check and the wait is not missed.
+    /// How many times this identity has had authenticated evidence of `peer`
+    /// (a session installed, a sealed frame opened). Only a higher count than
+    /// one read earlier says the peer was heard from since.
+    pub(crate) fn addressed_evidence(&self, peer: airc_core::PeerId) -> u64 {
+        self.inner.addressed.heard_count(peer)
+    }
+
+    /// A receiver that changes whenever there is new evidence of ANY peer: a
+    /// wake, never a fact about one peer. Subscribe before reading
+    /// [`Self::has_addressed_session`] or [`Self::addressed_evidence`], so a
+    /// change between the read and the wait is not missed.
     pub(crate) fn addressed_established(&self) -> tokio::sync::watch::Receiver<u64> {
         self.inner.addressed.established.subscribe()
     }
