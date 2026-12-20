@@ -99,9 +99,9 @@ mod pass;
 mod reopen;
 
 pub use coverage::{Coverage, HeadOutcome, Hole, PageFloor, Walked};
-pub(crate) use pass::PassEnd;
+pub(crate) use pass::{PassEnd, ReopenStanding};
 pub use reopen::BackfillReopen;
-pub(crate) use reopen::Reopens;
+pub(crate) use reopen::{Asked, Reopens};
 
 /// Header marking a command-bus request as a backfill ask. Present on the
 /// request; absent on the reply (the reply is correlated by the bus).

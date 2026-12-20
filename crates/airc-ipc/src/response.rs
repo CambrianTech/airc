@@ -358,6 +358,10 @@ pub enum ReopenBackfillResponse {
     UnknownRoom,
     /// The daemon has no recovery owner or no history to read the record from.
     NoHistory,
+    /// An earlier repair of this room was voided because the peer replaced its
+    /// history; this request was not applied either. Ask again to repair the
+    /// new history. Said once per replacement.
+    HistoryReplaced,
 }
 
 /// Result of a `PeerIdentityCard` resolve: the peer's durable
@@ -640,6 +644,10 @@ mod tests {
             (
                 ReopenBackfillResponse::NoHistory,
                 r#"{"kind":"reopen_backfill","standing":"no_history"}"#,
+            ),
+            (
+                ReopenBackfillResponse::HistoryReplaced,
+                r#"{"kind":"reopen_backfill","standing":"history_replaced"}"#,
             ),
         ] {
             let response = Response::ReopenBackfill(response);

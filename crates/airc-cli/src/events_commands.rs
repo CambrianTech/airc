@@ -53,6 +53,7 @@ impl airc_daemon::BackfillRepair for ForwarderRepair {
             BackfillReopen::NoCoverage => Standing::NoCoverage,
             BackfillReopen::UnknownRoom => Standing::UnknownRoom,
             BackfillReopen::NoHistory => Standing::NoHistory,
+            BackfillReopen::HistoryReplaced => Standing::HistoryReplaced,
         })
     }
 }
@@ -110,6 +111,9 @@ async fn run_backfill(
         Standing::NoHistory => {
             println!("backfill of {room} from {peer}: the daemon has no recovery owner")
         }
+        Standing::HistoryReplaced => println!(
+            "backfill of {room} from {peer}: NOT applied; the peer replaced its history since the last repair of this room, which was voided with it. The record restarted as a first contact of the new history: repeat this command to repair that one"
+        ),
     }
     Ok(())
 }

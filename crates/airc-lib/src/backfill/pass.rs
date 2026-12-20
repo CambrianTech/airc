@@ -92,6 +92,21 @@ pub(super) async fn history_generation(
     ))
 }
 
+/// Where a reopen request stands against the stored record.
+pub(crate) enum ReopenStanding {
+    /// Answered from the record as it is.
+    Settled(super::BackfillReopen),
+    /// The record, bound to `history`, does not ask that far yet.
+    Unapplied { history: Option<uuid::Uuid> },
+    /// An earlier repair was voided when the peer's history was replaced by
+    /// `history`. `unapplied`: this request would still lower the new record.
+    RepairVoid {
+        history: Option<uuid::Uuid>,
+        unapplied: bool,
+        holes: usize,
+    },
+}
+
 /// How a pass ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PassEnd {
@@ -218,14 +233,15 @@ impl Airc {
             Ok(bound) => bound,
             Err(error) => {
                 tracing::warn!(target: "airc::backfill", %peer, %error, "reopens deferred: owner room bindings unavailable");
-                for (channel, since_ms) in asked {
+                for (channel, request) in asked {
                     pending.retain(|progress| progress.channel != channel);
-                    reopens.defer(peer, channel, since_ms);
+                    reopens.defer(peer, channel, request);
                 }
                 return;
             }
         };
-        for (channel, since_ms) in asked {
+        for (channel, request) in asked {
+            let since_ms = request.since_ms;
             let held = pending
                 .iter()
                 .position(|progress| progress.channel == channel)
@@ -248,18 +264,29 @@ impl Airc {
                     Ok(_) => continue, // never walked: nothing recorded to reopen
                     Err(error) => {
                         tracing::warn!(target: "airc::backfill", %peer, %channel, %error, "reopen deferred: coverage unreadable");
-                        reopens.defer(peer, channel, since_ms);
+                        reopens.defer(peer, channel, request);
                         continue;
                     }
                 },
             };
-            if progress.map.reopen(since_ms) > 0 {
+            // The grant belongs to the history it was asked against. A map now
+            // bound to another one is not repaired by it: it records that, so
+            // the caller is told to ask again, and walks on as it stands.
+            let changed = if progress.map.history() == request.history {
+                progress.map.reopen(since_ms) > 0
+            } else {
+                tracing::warn!(target: "airc::backfill", %peer, %channel, "reopen not applied: the peer answers from another history generation than the one it was asked against");
+                let told = progress.map.repair_void();
+                progress.map.void_repair();
+                !told
+            };
+            if changed {
                 if let Err(error) = self
                     .store_backfill_coverage(store, peer, &mut progress)
                     .await
                 {
                     tracing::warn!(target: "airc::backfill", %peer, %channel, %error, "reopen deferred: not stored; the room leaves this pass");
-                    reopens.defer(peer, channel, since_ms);
+                    reopens.defer(peer, channel, request);
                     continue;
                 }
             }
@@ -274,29 +301,37 @@ impl Airc {
         responder: PeerId,
         channel: RoomId,
         since_ms: super::reopen::Floor,
-    ) -> Result<Option<super::BackfillReopen>, AircError> {
+    ) -> Result<ReopenStanding, AircError> {
         use super::BackfillReopen;
+        let settled = |standing| Ok(ReopenStanding::Settled(standing));
         let Some(sink) = self.inbound_frame_sink() else {
-            return Ok(Some(BackfillReopen::NoHistory));
+            return settled(BackfillReopen::NoHistory);
         };
         let Ok(store) = history_store(sink.as_ref()) else {
-            return Ok(Some(BackfillReopen::NoHistory));
+            return settled(BackfillReopen::NoHistory);
         };
         let bound = sink.backfill_channels().await.map_err(|error| {
             AircError::Transport(format!("owner room bindings unavailable: {error}"))
         })?;
         if !bound.contains(&channel) {
-            return Ok(Some(BackfillReopen::UnknownRoom));
+            return settled(BackfillReopen::UnknownRoom);
         }
         let (mut map, version) = read_coverage(store.as_ref(), responder, channel).await?;
         if version == 0 {
-            return Ok(Some(BackfillReopen::NoCoverage));
+            return settled(BackfillReopen::NoCoverage);
         }
-        if map.reopen(since_ms) > 0 {
-            return Ok(None); // the stored map does not ask that far yet
-        }
+        let (history, repair_void) = (map.history(), map.repair_void());
+        let unapplied = map.reopen(since_ms) > 0;
         let holes = map.holes().iter().filter(|hole| !hole.dormant).count();
-        Ok(Some(BackfillReopen::Reopened { holes }))
+        Ok(match (repair_void, unapplied) {
+            (true, _) => ReopenStanding::RepairVoid {
+                history,
+                unapplied,
+                holes,
+            },
+            (false, true) => ReopenStanding::Unapplied { history },
+            (false, false) => ReopenStanding::Settled(BackfillReopen::Reopened { holes }),
+        })
     }
 
     /// Whether requests can reach `peer` right now: a transport route and an

@@ -29,18 +29,40 @@ pub enum BackfillReopen {
     UnknownRoom,
     /// No link with an owner history to read the record from.
     NoHistory,
+    /// An earlier repair of this room was granted against a history the peer
+    /// has since replaced. Nothing of it was applied to the new history, whose
+    /// record restarted as a first contact, and THIS request was not applied
+    /// either: ask again to repair the new history. Said once per replacement.
+    HistoryReplaced,
 }
 
-type Rooms = HashMap<RoomId, Floor>;
+/// A repair request: how far down, and the history generation whose record it
+/// was asked against. The grant belongs to that generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Asked {
+    pub since_ms: Floor,
+    pub history: Option<uuid::Uuid>,
+}
 
-/// Keep one entry per room, at the lower floor.
-fn lower(rooms: &mut Rooms, channel: RoomId, since_ms: Floor) {
-    let floor = match rooms.get(&channel) {
-        Some(Some(held)) => since_ms.map(|since| since.min(*held)),
-        Some(None) => None,
-        None => since_ms,
+type Rooms = HashMap<RoomId, Asked>;
+
+/// Keep one entry per room: at the lower floor when both were asked against
+/// the same history, otherwise the newer request alone.
+fn lower(rooms: &mut Rooms, channel: RoomId, asked: Asked) {
+    let since_ms = match rooms.get(&channel) {
+        Some(held) if held.history == asked.history => match held.since_ms {
+            Some(held) => asked.since_ms.map(|since| since.min(held)),
+            None => None,
+        },
+        Some(_) | None => asked.since_ms,
     };
-    rooms.insert(channel, floor);
+    rooms.insert(
+        channel,
+        Asked {
+            since_ms,
+            history: asked.history,
+        },
+    );
 }
 
 #[derive(Default)]
@@ -51,6 +73,9 @@ struct Queues {
     /// running pass's reach, so a failing store cannot feed the pass its own
     /// request again. They return at the owner's next pass.
     deferred: HashMap<PeerId, Rooms>,
+    /// The replaced history a caller was last told about, per room: one entry
+    /// per room, so `HistoryReplaced` is said once per replacement.
+    told: HashMap<(PeerId, RoomId), Option<uuid::Uuid>>,
 }
 
 #[derive(Default)]
@@ -67,16 +92,23 @@ impl Reopens {
 
     /// Ask the owner of `peer` to reopen `channel` down to `since_ms`. Asking
     /// twice keeps one entry per room, at the lower floor.
-    pub(crate) fn ask(&self, peer: PeerId, channel: RoomId, since_ms: Floor) {
-        lower(
-            self.queues().asked.entry(peer).or_default(),
-            channel,
-            since_ms,
-        );
+    pub(crate) fn ask(&self, peer: PeerId, channel: RoomId, asked: Asked) {
+        lower(self.queues().asked.entry(peer).or_default(), channel, asked);
+    }
+
+    /// Whether a caller is being told for the first time that the repair of
+    /// `channel` was voided by the replacement that produced `history`.
+    pub(crate) fn tell_replaced(
+        &self,
+        peer: PeerId,
+        channel: RoomId,
+        history: Option<uuid::Uuid>,
+    ) -> bool {
+        self.queues().told.insert((peer, channel), history) != Some(history)
     }
 
     /// Everything asked of `peer`'s owner, removed: the owner applies it.
-    pub(crate) fn take(&self, peer: PeerId) -> Vec<(RoomId, Floor)> {
+    pub(crate) fn take(&self, peer: PeerId) -> Vec<(RoomId, Asked)> {
         self.queues()
             .asked
             .remove(&peer)
@@ -86,11 +118,11 @@ impl Reopens {
 
     /// The owner could not apply this one now. It is held where `take` does
     /// not see it until the owner's next pass begins.
-    pub(crate) fn defer(&self, peer: PeerId, channel: RoomId, since_ms: Floor) {
+    pub(crate) fn defer(&self, peer: PeerId, channel: RoomId, asked: Asked) {
         lower(
             self.queues().deferred.entry(peer).or_default(),
             channel,
-            since_ms,
+            asked,
         );
     }
 
@@ -102,8 +134,8 @@ impl Reopens {
             return;
         };
         let asked = queues.asked.entry(peer).or_default();
-        for (channel, since_ms) in deferred {
-            lower(asked, channel, since_ms);
+        for (channel, request) in deferred {
+            lower(asked, channel, request);
         }
     }
 }
@@ -112,22 +144,56 @@ impl Reopens {
 mod tests {
     use super::*;
 
+    const HISTORY: uuid::Uuid = uuid::Uuid::from_u128(7);
+
+    fn at(since_ms: Floor) -> Asked {
+        Asked {
+            since_ms,
+            history: Some(HISTORY),
+        }
+    }
+
+    // what this catches: a deep request granted against one history widening a
+    // later request against the history that replaced it (an unlimited fetch of
+    // a transcript nobody asked that of), and the replacement being announced
+    // on every call instead of once.
+    #[test]
+    fn a_request_against_another_history_replaces_the_held_one_and_is_told_once() {
+        let (peer, room) = (PeerId::from_u128(1), RoomId::from_u128(2));
+        let reopens = Reopens::default();
+        reopens.ask(peer, room, at(None));
+        let newer = Asked {
+            since_ms: Some(400),
+            history: Some(uuid::Uuid::from_u128(8)),
+        };
+        reopens.ask(peer, room, newer);
+        assert_eq!(reopens.take(peer), vec![(room, newer)]);
+
+        assert!(reopens.tell_replaced(peer, room, newer.history));
+        assert!(!reopens.tell_replaced(peer, room, newer.history));
+        assert!(reopens.tell_replaced(peer, room, Some(uuid::Uuid::from_u128(9))));
+    }
+
     // what this catches: a repeated repair request growing the queue, or a
     // later, shallower request hiding an earlier, deeper one.
     #[test]
     fn repeated_requests_keep_one_entry_per_room_at_the_lowest_floor() {
         let (peer, room) = (PeerId::from_u128(1), RoomId::from_u128(2));
         let reopens = Reopens::default();
-        reopens.ask(peer, room, Some(500));
-        reopens.ask(peer, room, Some(900));
-        reopens.ask(peer, room, Some(200));
-        assert_eq!(reopens.take(peer), vec![(room, Some(200))]);
+        reopens.ask(peer, room, at(Some(500)));
+        reopens.ask(peer, room, at(Some(900)));
+        reopens.ask(peer, room, at(Some(200)));
+        assert_eq!(reopens.take(peer), vec![(room, at(Some(200)))]);
         assert!(reopens.take(peer).is_empty(), "taken once");
 
-        reopens.ask(peer, room, Some(200));
-        reopens.ask(peer, room, None);
-        reopens.ask(peer, room, Some(100));
-        assert_eq!(reopens.take(peer), vec![(room, None)], "no floor is lowest");
+        reopens.ask(peer, room, at(Some(200)));
+        reopens.ask(peer, room, at(None));
+        reopens.ask(peer, room, at(Some(100)));
+        assert_eq!(
+            reopens.take(peer),
+            vec![(room, at(None))],
+            "no floor is lowest"
+        );
     }
 
     // what this catches: a request the owner could not store being handed back
@@ -138,20 +204,20 @@ mod tests {
     fn a_deferred_request_is_out_of_the_running_pass_and_returns_with_the_next() {
         let (peer, room) = (PeerId::from_u128(1), RoomId::from_u128(2));
         let reopens = Reopens::default();
-        reopens.ask(peer, room, Some(300));
+        reopens.ask(peer, room, at(Some(300)));
         assert_eq!(reopens.take(peer).len(), 1);
-        reopens.defer(peer, room, Some(300));
+        reopens.defer(peer, room, at(Some(300)));
         for _ in 0..3 {
             assert!(
                 reopens.take(peer).is_empty(),
                 "the pass that deferred it is not offered it again"
             );
         }
-        reopens.ask(peer, room, Some(100));
+        reopens.ask(peer, room, at(Some(100)));
         reopens.pass_begins(peer);
         assert_eq!(
             reopens.take(peer),
-            vec![(room, Some(100))],
+            vec![(room, at(Some(100)))],
             "one entry at the lower floor, once"
         );
         reopens.pass_begins(peer);

@@ -74,13 +74,32 @@ impl super::RoutedForwarder {
         let Some(reader) = reader else {
             return Ok(BackfillReopen::NoHistory);
         };
-        if let Some(standing) = reader
+        use crate::backfill::ReopenStanding;
+        let history = match reader
             .backfill_reopen_standing(peer, channel, since_ms)
             .await?
         {
-            return Ok(standing);
-        }
-        self.inner.reopens.ask(peer, channel, since_ms);
+            ReopenStanding::Settled(standing) => return Ok(standing),
+            ReopenStanding::Unapplied { history } => history,
+            ReopenStanding::RepairVoid {
+                history,
+                unapplied,
+                holes,
+            } => {
+                // Said once, and this request is not applied with it: the
+                // caller decides again, knowing the history is another one.
+                if self.inner.reopens.tell_replaced(peer, channel, history) {
+                    return Ok(BackfillReopen::HistoryReplaced);
+                }
+                if !unapplied {
+                    return Ok(BackfillReopen::Reopened { holes });
+                }
+                history
+            }
+        };
+        self.inner
+            .reopens
+            .ask(peer, channel, crate::backfill::Asked { since_ms, history });
         request_backfill(&self.inner, peer);
         Ok(BackfillReopen::Queued {
             link: routed.is_some(),

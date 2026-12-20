@@ -92,6 +92,10 @@ pub struct Coverage {
     /// link that drops after one hole page per connection would otherwise ask
     /// the newest hole every time and never reach the oldest.
     oldest_next: bool,
+    /// A repair lowered a floor of this map: a grant that belongs to `history`.
+    repaired: bool,
+    /// See [`Coverage::repair_void`].
+    repair_void: bool,
 }
 
 /// The exclusive position directly above every envelope stamped with
@@ -104,6 +108,24 @@ fn just_after(position: Cursor) -> Cursor {
 }
 
 impl Coverage {
+    /// The history generation this map describes.
+    pub fn history(&self) -> Option<uuid::Uuid> {
+        self.history
+    }
+
+    /// A repair was granted against a history that has since been replaced:
+    /// the positions it asked about are gone and nothing of it was applied to
+    /// the new history. It stands until a repair is asked again.
+    pub fn repair_void(&self) -> bool {
+        self.repair_void
+    }
+
+    /// A repair asked against another history generation reached this map: it
+    /// is not applied, and the map says so.
+    pub fn void_repair(&mut self) {
+        self.repair_void = true;
+    }
+
     /// Bind the map to the history generation a page was answered from. A map
     /// bound to another generation describes a transcript that no longer
     /// exists: it is dropped, and `true` says the page must not be recorded
@@ -111,7 +133,10 @@ impl Coverage {
     pub fn bind(&mut self, history: uuid::Uuid) -> bool {
         let replaced = self.history.is_some_and(|bound| bound != history);
         if replaced {
+            // The grant to revisit recorded coverage belonged to that history.
+            let repair_void = self.repaired || self.repair_void;
             *self = Self::default();
+            self.repair_void = repair_void;
         }
         self.history = Some(history);
         replaced
@@ -261,6 +286,10 @@ impl Coverage {
             hole.dormant = false;
             hole.floor_ms = since_ms;
             reopened += 1;
+        }
+        if reopened > 0 {
+            self.repaired = true;
+            self.repair_void = false;
         }
         reopened
     }
@@ -617,6 +646,51 @@ mod tests {
         assert_eq!(map.head(), None);
         assert!(map.holes().is_empty());
         assert!(!map.bind(second));
+    }
+
+    // what this catches: a repair granted against one history silently lost, or
+    // silently carried, when the responder replaces its history (Codex's ruling
+    // on #1759: the grant belongs to that generation). The new map starts with
+    // no positions and no lowered floor, says the repair is void until one is
+    // asked again, and a map that was never repaired says nothing.
+    #[test]
+    fn a_repair_is_void_on_the_history_that_replaces_the_one_it_was_granted_on() {
+        let (first, second, third) = (
+            uuid::Uuid::from_u128(1),
+            uuid::Uuid::from_u128(2),
+            uuid::Uuid::from_u128(3),
+        );
+        let mut map = Coverage::default();
+        map.bind(first);
+        map.head_walked(&crossed(300, Some(240)), FLOOR);
+        assert_eq!(map.reopen(None), 1);
+        assert!(!map.repair_void());
+
+        assert!(map.bind(second));
+        assert!(
+            map.repair_void(),
+            "the repair did not move to the new history"
+        );
+        assert_eq!((map.head(), map.holes().len()), (None, 0));
+        // the new history is walked as a first contact, under the default floor
+        map.head_walked(&crossed(90, Some(70)), FLOOR);
+        assert_eq!(map.holes()[0].floor_ms, Some(FLOOR));
+        assert!(map.repair_void(), "walking does not clear it");
+        // it survives the stored form, and a further replacement
+        let stored = serde_json::to_string(&map).unwrap();
+        map = serde_json::from_str(&stored).unwrap();
+        assert!(map.bind(third));
+        assert!(map.repair_void());
+        // asking again is the new grant
+        map.head_walked(&crossed(90, Some(70)), FLOOR);
+        assert_eq!(map.reopen(None), 1);
+        assert!(!map.repair_void());
+
+        let mut never_repaired = Coverage::default();
+        never_repaired.bind(first);
+        never_repaired.head_walked(&crossed(300, Some(240)), FLOOR);
+        assert!(never_repaired.bind(second));
+        assert!(!never_repaired.repair_void());
     }
 
     // what this catches: the map not surviving a daemon restart. It is written
