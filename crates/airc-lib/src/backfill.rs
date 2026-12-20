@@ -140,6 +140,10 @@ pub struct BackfillRequest {
     /// Never put the requester's local transcript cursor here.
     #[serde(default)]
     pub before: Option<airc_bus::Cursor>,
+    /// The responder position the asker already holds up to: nothing at or
+    /// below it is sent, and a page that reaches it is the last one above it.
+    #[serde(default)]
+    pub after: Option<airc_bus::Cursor>,
     /// The asker keeps a [`Coverage`] map and needs each page's newest position.
     /// Missing on older requests, which are refused: a page without it cannot
     /// be recorded, so answering would present unrecorded history as recovered.
@@ -194,6 +198,17 @@ pub struct BackfillResponse {
 /// (an owner whose wall clock stepped back keeps those reachable by a deeper
 /// ask). `asked_before` is the request's own upper bound, which stands when the
 /// page consumed nothing.
+/// Index in `raw` (the owner's order, oldest first) of the first envelope
+/// strictly after `after`: what lies before it the asker already holds.
+pub fn held_through(
+    raw: &[std::sync::Arc<airc_bus::Envelope>],
+    after: Option<airc_bus::Cursor>,
+) -> usize {
+    after.map_or(0, |after| {
+        raw.partition_point(|env| !env.cursor().is_after(&after))
+    })
+}
+
 pub fn consume_above_floor(
     raw: &[std::sync::Arc<airc_bus::Envelope>],
     since_ms: Option<u64>,
@@ -305,6 +320,9 @@ fn decode_page(
             (Some(resume), Some(asked)) => !asked.is_before(&resume),
             (None, Some(_)) => false,
             (_, None) => true,
+        } && match (resume_before, request.after) {
+            (Some(resume), Some(held)) => held.is_before(&resume),
+            _ => true,
         };
         if request.since_ms.is_none() || response.truncated || !inside {
             return Err(AircError::Transport(
@@ -369,6 +387,7 @@ impl Airc {
             until_ms,
             cursor_paging: true,
             before: None,
+            after: None,
             coverage: true,
         };
         self.request_backfill_page(peer, &room, request, deadline)
@@ -498,9 +517,13 @@ impl Airc {
         if more {
             raw.drain(..raw.len() - limit);
         }
-        let (consumed_from, floor) = consume_above_floor(&raw, request.since_ms, request.before);
-        // A page that met its floor ends the walk there: it is not "more above".
-        let truncated = more && floor == PageFloor::Above;
+        let held = held_through(&raw, request.after);
+        let (above_floor, floor) =
+            consume_above_floor(&raw[held..], request.since_ms, request.before);
+        let consumed_from = held + above_floor;
+        // A page that met its floor, or reached what the asker holds, ends the
+        // walk there: it is not "more above".
+        let truncated = more && floor == PageFloor::Above && held == 0;
         let next_before = if truncated {
             raw.first().map(|env| env.cursor())
         } else {
@@ -553,6 +576,7 @@ mod tests {
             until_ms: None,
             cursor_paging: true,
             before: None,
+            after: None,
             coverage: true,
         }
     }
@@ -819,6 +843,28 @@ mod tests {
                 }
             ),
             "it stops at the first older envelope; the newer one below it is not sent and not skipped"
+        );
+    }
+
+    // what this catches: a page sending what the asker already holds, or what
+    // lies below a stretch's lower edge (Codex's review of #1759 at ce451da8: a
+    // repeated newest-end page with few new events carried the rows below the
+    // head, old ones included). Only envelopes strictly after `after` are
+    // consumed, and the floor is met only among those.
+    #[test]
+    fn a_page_consumes_nothing_at_or_below_what_the_asker_holds() {
+        let raw = vec![aged(10, 50), aged(11, 60), aged(12, 500), aged(13, 600)];
+        assert_eq!(held_through(&raw, None), 0);
+        assert_eq!(held_through(&raw, Some(raw[1].cursor())), 2);
+        assert_eq!(held_through(&raw, Some(raw[3].cursor())), 4);
+        let below_all = airc_bus::Cursor::new(airc_bus::Seq::new(1, 3), EventId::from_u128(3));
+        assert_eq!(held_through(&raw, Some(below_all)), 0);
+        // above the held position nothing is old: the floor is not met, though
+        // older rows sit in the same raw page
+        let held = held_through(&raw, Some(raw[1].cursor()));
+        assert_eq!(
+            consume_above_floor(&raw[held..], Some(100), None),
+            (0, PageFloor::Above)
         );
     }
 

@@ -326,11 +326,17 @@ impl Airc {
                 None => return Ok(true),
             }
         };
-        let (before, since_ms) = match ask {
-            Ask::Head => (None, None),
+        // The newest end is asked above what is held; with nothing held it is a
+        // first contact and stops at the floor. A stretch is asked between its
+        // own edges, under its own floor (only a first-contact stretch has one).
+        let (before, after, since_ms) = match ask {
+            Ask::Head => {
+                let head = progress.map.head();
+                (None, head, head.is_none().then_some(first_contact_floor_ms))
+            }
             Ask::Hole(index) => {
                 let hole = &progress.map.holes()[index];
-                (Some(hole.before), hole.floor_ms)
+                (hole.before, hole.after, hole.floor_ms)
             }
         };
         if progress.room.is_none() {
@@ -353,6 +359,7 @@ impl Airc {
                     until_ms: None,
                     cursor_paging: true,
                     before,
+                    after,
                     coverage: true,
                 },
                 reply_within,

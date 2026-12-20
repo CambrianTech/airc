@@ -613,7 +613,7 @@ async fn owner_backfill_recovers_history_and_quiet_reconnect_exactly_once() {
         1,
         "one stretch is owed: {mid_walk:?}"
     );
-    assert_eq!(mid_walk.holes()[0].before, second_page_before);
+    assert_eq!(mid_walk.holes()[0].before, Some(second_page_before));
     assert!(!mid_walk.holes()[0].dormant);
     let stored = coordinator_store(&receiving.machine)
         .await
@@ -2321,4 +2321,179 @@ async fn a_queued_reopen_for_a_room_since_unbound_is_neither_fetched_nor_rewritt
                 .all(|hole| hole.floor_ms.is_none()),
         "the kept room's reopen proceeded: {kept_walked:?}"
     );
+}
+
+// what this catches: a first contact whose newest-end page ignored the floor
+// (Codex's review of #1759 at ce451da8: a room shorter than a page was fetched
+// whole, old events included, and recorded no stretch), and a later newest-end
+// page bringing the withheld events back in as "new". Two rooms shorter than a
+// page: one mixed (100 two-day-old events, then 30 recent), one entirely old.
+// First contact holds exactly the 30; a later pass, with new events above the
+// head, still holds none of the old ones; each repair then brings its room's
+// old events exactly once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_first_contact_shorter_than_a_page_stops_at_its_floor_and_later_passes_stay_above_it() {
+    use airc_lib::backfill::BackfillReopen;
+    const OLD: &str = "routed-forward-old-room";
+    let responder = Machine::boot().await;
+    responder.pin_identity("fixture:short-first-contact").await;
+    let probe = Arc::new(HistoryReadProbe::default());
+    let wrap = |inner: Arc<RouterInboundBridge>| -> Arc<dyn InboundFrameSink> {
+        Arc::new(ControlledHistory {
+            inner,
+            fail_reads: false,
+            probe: Some(Arc::clone(&probe)),
+        })
+    };
+    let responder_gateway = boot_gateway(&responder, Some(&wrap)).await;
+    responder_gateway
+        .join("backfill-control")
+        .await
+        .expect("control");
+    let publisher = responder.attach("publisher").await;
+    let mixed = publisher.join(ROOM).await.expect("mixed room");
+    let old_publisher = responder.attach("old-publisher").await;
+    let old = old_publisher.join(OLD).await.expect("old room");
+    let mixed_old = seed_history(&responder, mixed.channel, publisher.peer_id(), 100).await;
+    let mixed_recent = seed_history(&responder, mixed.channel, publisher.peer_id(), 30).await;
+    let all_old = seed_history(&responder, old.channel, old_publisher.peer_id(), 50).await;
+    probe
+        .aged
+        .lock()
+        .expect("aged history")
+        .extend(mixed_old.iter().chain(&all_old).copied());
+
+    let receiving = boot_linked(RoutedForwarderConfig::default()).await;
+    let diag = MemoryDiagnosticSink::default();
+    receiving
+        .forwarder
+        .set_diagnostic_sink(Arc::new(diag.clone()));
+    receiving
+        .machine
+        .pin_identity("fixture:short-first-contact")
+        .await;
+    receiving
+        .gateway
+        .join("backfill-control")
+        .await
+        .expect("control");
+    let reader = receiving.machine.attach("mixed-reader").await;
+    reader
+        .join(ROOM)
+        .await
+        .expect("reader joins the mixed room");
+    let old_reader = receiving.machine.attach("old-reader").await;
+    old_reader
+        .join(OLD)
+        .await
+        .expect("reader joins the old room");
+    let peer = responder_gateway.peer_id();
+    let peer_field = peer.to_string();
+    let settled = || {
+        diag.events()
+            .iter()
+            .filter(|event| {
+                event.code == DiagnosticCode::RoutedBackfillSettled
+                    && event.fields.get("peer") == Some(&peer_field)
+            })
+            .count()
+    };
+    let settles_past = |count: usize| async move {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while settled() <= count {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the pass owner settles");
+    };
+    link(&receiving.gateway, &responder_gateway).await;
+    assert_eq!(wait_for_copies(&reader, mixed_recent[29]).await, 1);
+    settles_past(0).await;
+
+    // First contact: the 30 recent events and nothing else, in either room.
+    assert_eq!(copies_of(&reader, &mixed_recent).await, vec![1; 30]);
+    assert_eq!(copies_of(&reader, &mixed_old).await, vec![0; 100]);
+    assert_eq!(copies_of(&old_reader, &all_old).await, vec![0; 50]);
+    let mixed_map = receiving
+        .gateway
+        .backfill_coverage(peer, mixed.channel)
+        .await
+        .expect("mixed room coverage");
+    assert!(
+        mixed_map.holes().len() == 1
+            && mixed_map.holes()[0].dormant
+            && mixed_map.holes()[0].before.is_some()
+            && mixed_map.holes()[0].after.is_none(),
+        "held down to the floor, unknown below: {mixed_map:?}"
+    );
+    let old_map = receiving
+        .gateway
+        .backfill_coverage(peer, old.channel)
+        .await
+        .expect("old room coverage");
+    assert!(
+        old_map.holes().len() == 1
+            && old_map.holes()[0].dormant
+            && old_map.holes()[0].before.is_none(),
+        "nothing of an all-old room is held: {old_map:?}"
+    );
+
+    // New events above the head, then another pass (started by the old room's
+    // repair): the mixed room's withheld events stay withheld.
+    let newer = seed_history(&responder, mixed.channel, publisher.peer_id(), 5).await;
+    let settled_before = settled();
+    assert_eq!(
+        receiving
+            .forwarder
+            .reopen_backfill(peer, old.channel, None)
+            .await
+            .expect("old room repair"),
+        BackfillReopen::Queued { link: true }
+    );
+    settles_past(settled_before).await;
+    assert_eq!(wait_for_copies(&reader, newer[4]).await, 1);
+    assert_eq!(copies_of(&reader, &newer).await, vec![1; 5]);
+    assert_eq!(copies_of(&reader, &mixed_recent).await, vec![1; 30]);
+    assert_eq!(
+        copies_of(&reader, &mixed_old).await,
+        vec![0; 100],
+        "a later pass brings nothing from below the floor"
+    );
+    assert_eq!(
+        copies_of(&old_reader, &all_old).await,
+        vec![1; 50],
+        "the repair brought the old room, once"
+    );
+    let mixed_after = receiving
+        .gateway
+        .backfill_coverage(peer, mixed.channel)
+        .await
+        .expect("mixed room coverage");
+    assert_eq!(
+        mixed_after.holes(),
+        mixed_map.holes(),
+        "the mixed room's stretch and its floor are untouched by another room's repair"
+    );
+
+    // The mixed room's own repair brings exactly what was withheld.
+    let settled_before = settled();
+    assert_eq!(
+        receiving
+            .forwarder
+            .reopen_backfill(peer, mixed.channel, None)
+            .await
+            .expect("mixed room repair"),
+        BackfillReopen::Queued { link: true }
+    );
+    settles_past(settled_before).await;
+    assert_eq!(copies_of(&reader, &mixed_old).await, vec![1; 100]);
+    assert_eq!(copies_of(&reader, &mixed_recent).await, vec![1; 30]);
+    assert_eq!(copies_of(&reader, &newer).await, vec![1; 5]);
+    let done = receiving
+        .gateway
+        .backfill_coverage(peer, mixed.channel)
+        .await
+        .expect("mixed room coverage");
+    assert!(done.holes().is_empty(), "fully held: {done:?}");
 }
