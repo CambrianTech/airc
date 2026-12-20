@@ -180,12 +180,7 @@ impl Airc {
     /// deadline in turn (the 5090, 2026-12-20: 90 such waits in 15 minutes for
     /// three peers). The next session's readiness starts the next pass.
     async fn backfill_session_ready(&self, peer: PeerId) -> bool {
-        let lan = self.inner.lan_tcp.lock().await.clone(); // cold: one handle clone per page
-        let on_lan = match lan {
-            Some(adapter) => adapter.connected_peers().await.contains(&peer),
-            None => false,
-        };
-        on_lan || self.datachannel_peers().await.contains(&peer)
+        self.peer_route(peer).await.is_some()
     }
 
     /// One page of one channel. `Ok(true)` when the channel has nothing left to

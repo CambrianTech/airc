@@ -220,10 +220,12 @@ impl RoutedForwarder {
         }));
         // Register before the snapshot: handles may already be connected when
         // added, while later sessions are observed directly, without traffic.
-        if let Some(adapter) = link.inner.lan_tcp.lock().await.clone() {
-            for peer in adapter.connected_peers().await {
-                request_backfill(&self.inner, peer);
-            }
+        let lan_peers = match link.inner.lan_tcp.lock().await.clone() {
+            Some(adapter) => adapter.connected_peers().await,
+            None => Vec::new(),
+        };
+        for peer in lan_peers.into_iter().chain(link.datachannel_peers().await) {
+            request_backfill(&self.inner, peer);
         }
     }
 
