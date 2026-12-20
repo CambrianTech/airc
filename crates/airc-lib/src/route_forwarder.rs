@@ -84,6 +84,9 @@ use tokio::sync::mpsc;
 
 use crate::route::delivery_ledger::DeliveryLedger;
 use crate::Airc;
+use backfill_owner::request_backfill;
+
+mod backfill_owner;
 
 /// Tunables for a [`RoutedForwarder`]. Defaults fit the production
 /// daemon; tests shrink the queues/timeouts to make saturation and
@@ -102,6 +105,10 @@ pub struct RoutedForwarderConfig {
     pub max_attempts: u32,
     /// Pause between attempts.
     pub retry_backoff: Duration,
+    /// How long one backfill pass lets the addressed handshake with its peer
+    /// take before every room of that peer waits suspended. The default is the
+    /// deadline of one backfill request, which each room used to spend alone.
+    pub backfill_handshake_within: Duration,
 }
 
 impl Default for RoutedForwarderConfig {
@@ -112,6 +119,7 @@ impl Default for RoutedForwarderConfig {
             ack_timeout: Duration::from_secs(10),
             max_attempts: 3,
             retry_backoff: Duration::from_millis(500),
+            backfill_handshake_within: Duration::from_secs(30),
         }
     }
 }
@@ -257,105 +265,6 @@ impl RoutedForwarder {
     pub fn delivery_ledger(&self) -> Arc<DeliveryLedger> {
         Arc::clone(&self.inner.ledger)
     }
-}
-
-/// A suspended pass waits here for what can carry it: a requested pass (a
-/// transport session came up) or an addressed session being installed. It is
-/// this peer's one pass owner waiting, never a second task, and it holds no
-/// reference to the forwarder: the request signal's sender lives in the
-/// forwarder's map, so dropping the forwarder closes it and ends the wait.
-/// `Some(requests)` to run again; `None` when the forwarder or identity is gone.
-async fn backfill_resumes(
-    peer: PeerId,
-    requests: &mut tokio::sync::watch::Receiver<u64>,
-    seen: u64,
-    link: Option<&Airc>,
-    mut established: Option<&mut tokio::sync::watch::Receiver<u64>>,
-) -> Option<u64> {
-    loop {
-        let requested = *requests.borrow_and_update();
-        if requested != seen {
-            return Some(requested);
-        }
-        if let Some(link) = link {
-            if link.has_addressed_session(peer) && link.peer_route(peer).await.is_some() {
-                return Some(seen);
-            }
-        }
-        match established.as_deref_mut() {
-            Some(established) => tokio::select! {
-                changed = requests.changed() => changed.ok()?,
-                changed = established.changed() => changed.ok()?,
-            },
-            None => requests.changed().await.ok()?,
-        }
-    }
-}
-
-fn request_backfill(inner: &Arc<ForwarderInner>, peer: PeerId) {
-    let mut requests = {
-        let mut active = inner.backfills.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(requested) = active.get(&peer) {
-            requested.send_modify(|count| *count += 1);
-            return;
-        }
-        let (requested, requests) = tokio::sync::watch::channel(0u64);
-        active.insert(peer, requested);
-        requests
-    };
-    let weak = Arc::downgrade(inner);
-    tokio::spawn(async move {
-        let mut seen = 0u64;
-        loop {
-            let Some(inner) = weak.upgrade() else { return };
-            let link = resolve_link(&inner, peer).await.map(|(link, _)| link);
-            drop(inner);
-            // Subscribed before the pass checks for a session, so an install
-            // during the pass is seen by the wait below.
-            let mut established = link.as_ref().map(Airc::addressed_established);
-            let end = match &link {
-                Some(link) => link.backfill_all_from_peer(peer).await,
-                None => crate::backfill::PassEnd::Suspended,
-            };
-            if end == crate::backfill::PassEnd::Suspended {
-                match backfill_resumes(
-                    peer,
-                    &mut requests,
-                    seen,
-                    link.as_ref(),
-                    established.as_mut(),
-                )
-                .await
-                {
-                    Some(requested) => {
-                        seen = requested;
-                        continue;
-                    }
-                    None => return,
-                }
-            }
-            let Some(inner) = weak.upgrade() else { return };
-            let mut active = inner.backfills.lock().unwrap_or_else(|e| e.into_inner());
-            let requested = *requests.borrow_and_update();
-            if requested != seen {
-                seen = requested;
-                continue;
-            }
-            active.remove(&peer);
-            drop(active);
-            emit(
-                &inner,
-                DiagnosticEvent::new(
-                    airc_diagnostics::DiagnosticSeverity::Debug,
-                    DiagnosticComponent::Daemon,
-                    DiagnosticCode::RoutedBackfillSettled,
-                    "recovery owner settled its active pass and queued reruns",
-                )
-                .with_field("peer", peer),
-            );
-            return;
-        }
-    });
 }
 
 fn emit(inner: &ForwarderInner, event: DiagnosticEvent) {

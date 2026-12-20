@@ -320,7 +320,11 @@ impl Airc {
     /// every stretch still open from earlier passes.
     /// Never fails the caller: a peer that cannot answer is logged, and what it
     /// did not answer stays open in the map.
-    pub(crate) async fn backfill_all_from_peer(&self, peer: PeerId) -> PassEnd {
+    pub(crate) async fn backfill_all_from_peer(
+        &self,
+        peer: PeerId,
+        handshake_within: Duration,
+    ) -> PassEnd {
         let Some(sink) = self.inbound_frame_sink() else {
             tracing::warn!(target: "airc::backfill", %peer, "backfill skipped: no owner history boundary");
             return PassEnd::Walked;
@@ -348,7 +352,7 @@ impl Airc {
         };
         // One handshake for the whole pass, owned by the addressed sender; the
         // rooms do not each open their own.
-        let handshake_by = tokio::time::Instant::now() + Duration::from_secs(30);
+        let handshake_by = tokio::time::Instant::now() + handshake_within;
         if let Err(error) = self.addressed_session(peer, handshake_by).await {
             tracing::info!(
                 target: "airc::backfill",

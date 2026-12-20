@@ -1610,3 +1610,54 @@ async fn routed_room_send_traverses_relay() {
 
     server.shutdown();
 }
+
+// what this catches: a peer whose transport is up but whose addressed session
+// never forms costing a deadline per room, and its waiting owner pinning the
+// forwarder (Codex's review of #1759). One bounded handshake, then the owner
+// says it is suspended and never that it settled; dropping the last forwarder
+// handle while it waits, route still up, releases everything the forwarder owned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn connected_peer_without_a_handshake_suspends_its_owner_until_the_forwarder_drops() {
+    let a = boot_linked(RoutedForwarderConfig {
+        backfill_handshake_within: Duration::from_millis(300),
+        ..RoutedForwarderConfig::default()
+    })
+    .await;
+    let diag = MemoryDiagnosticSink::default();
+    let sink = Arc::new(diag.clone());
+    let owned_by_forwarder = Arc::downgrade(&sink);
+    a.forwarder.set_diagnostic_sink(sink);
+
+    let (hollow_id, _hollow) = connect_hollow_peer(&a).await;
+    let peer = hollow_id.to_string();
+    let said = |code: DiagnosticCode| {
+        diag.events()
+            .iter()
+            .any(|event| event.code == code && event.fields.get("peer") == Some(&peer))
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !said(DiagnosticCode::RoutedBackfillSuspended) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the owner suspends after its one handshake");
+    assert!(
+        !said(DiagnosticCode::RoutedBackfillSettled),
+        "a suspended owner has not settled"
+    );
+
+    let LinkedMachine {
+        machine: _machine,
+        gateway: _gateway,
+        forwarder,
+    } = a;
+    drop(forwarder);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while owned_by_forwarder.upgrade().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the forwarder is released while its owner waits suspended");
+}
