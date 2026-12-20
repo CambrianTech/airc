@@ -157,7 +157,7 @@ granted scopes, on board events; (3) delegation chains; (4) outcome records; (5)
 question 1 below answered, since a gate cannot verify a grant without knowing the owner's key; the real ed25519
 verifier exists only in this module's tests today.
 
-### Proposed answer to open question 1 (Codex and Fable, 2026-12-20; a recommendation, not yet Joel's sign-off)
+### Answer to open question 1 (Codex and Fable, 2026-12-20; signed off by Joel the same day: "Yeah go ahead. That works.")
 
 The owner's public key is pinned per mesh at authenticated enrolment. Changes are distributed asynchronously by a
 signed registry record or by peers, never fetched on the merge path. Ordinary rotation is a sequence of consecutive
