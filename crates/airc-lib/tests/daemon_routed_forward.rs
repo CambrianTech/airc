@@ -2133,9 +2133,11 @@ async fn a_reopen_asked_during_a_delayed_page_is_applied_by_the_pass_owner_and_s
             .expect("request after it is stored"),
         BackfillReopen::Reopened { holes: 0 }
     );
+    // Read across the whole room: the repair's 250 events are this node's
+    // newest rows, so `said` is no longer among the latest few.
     assert_eq!(
-        wait_for_copies(&reader, said).await,
-        1,
+        copies_of(&reader, &[said]).await,
+        vec![1],
         "nothing delivered twice"
     );
     // The repair brought exactly what the floor withheld: every event on both
