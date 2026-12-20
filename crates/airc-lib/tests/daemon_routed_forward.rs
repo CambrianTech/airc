@@ -541,6 +541,34 @@ async fn owner_backfill_recovers_history_and_quiet_reconnect_exactly_once() {
             "request pages fairly, preserving the responder cursor: {reads:?}"
         );
     }
+    // what this catches: coverage that lives only in the running pass. With the
+    // second page held at the responder, the first page is ingested and the map
+    // already in the transcript's store names the stretch still owed, exactly
+    // at the responder's continuation; it is a row of the machine's own store,
+    // which is what a restarted daemon opens.
+    let mid_walk = receiving
+        .gateway
+        .backfill_coverage(source_gateway.peer_id(), room.channel)
+        .await
+        .expect("stored coverage while a page is held");
+    assert!(mid_walk.head().is_some(), "the newest end is recorded");
+    assert_eq!(
+        mid_walk.holes().len(),
+        1,
+        "one stretch is owed: {mid_walk:?}"
+    );
+    assert_eq!(mid_walk.holes()[0].before, second_page_before);
+    assert!(!mid_walk.holes()[0].dormant);
+    let stored = coordinator_store(&receiving.machine)
+        .await
+        .get_scoped_state(
+            &format!("backfill:{}", source_gateway.peer_id()),
+            &room.channel.to_string(),
+        )
+        .await
+        .expect("read the machine's transcript store")
+        .expect("the map is a row beside the transcript, where a restart finds it");
+    assert!(stored.version >= 1, "written after the first ingested page");
     assert!(reader
         .work_board()
         .await
@@ -638,6 +666,18 @@ async fn owner_backfill_recovers_history_and_quiet_reconnect_exactly_once() {
     })
     .await
     .expect("both initial recovery owners settle before the first disconnect");
+    // The walk reached the first-contact floor: nothing is left to ask, and the
+    // stretch below the floor stays recorded as unknown, never as covered.
+    let walked = receiving
+        .gateway
+        .backfill_coverage(source_gateway.peer_id(), room.channel)
+        .await
+        .expect("stored coverage after the walk");
+    assert_eq!(walked.next_hole(), None, "no open stretch: {walked:?}");
+    assert!(
+        walked.holes().len() == 1 && walked.holes()[0].dormant,
+        "below the first-contact floor is unknown, not covered: {walked:?}"
+    );
 
     let (source_gone, mut source_disconnects) = tokio::sync::mpsc::channel(2);
     source_gateway.set_disconnect_observer(Arc::new(move |peer| {
