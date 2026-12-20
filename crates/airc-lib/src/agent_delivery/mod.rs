@@ -346,8 +346,10 @@ impl AgentDeliveryTurn {
             turn.state.live = delivered;
             advance_read_marker(&turn.airc, &turn.state.live).await?;
             let me = turn.airc.peer_id();
-            let mut owed: Vec<crate::Owed> =
-                turn.live.events[..live_end].iter().filter_map(|event| crate::Owed::of(event, me)).collect();
+            let mut owed: Vec<crate::Owed> = turn.live.events[..live_end]
+                .iter()
+                .filter_map(|event| crate::Owed::of(event, me))
+                .collect();
             if let (true, Some(progress)) = (settle_history, turn.progress.take()) {
                 owed.extend(progress.owed);
                 turn.state.history_counted |= progress.counted_shown;
