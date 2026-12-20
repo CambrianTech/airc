@@ -98,6 +98,7 @@ mod coverage;
 mod pass;
 
 pub use coverage::{Coverage, HeadOutcome, Hole, Walked};
+pub(crate) use pass::PassEnd;
 
 /// Header marking a command-bus request as a backfill ask. Present on the
 /// request; absent on the reply (the reply is correlated by the bus).

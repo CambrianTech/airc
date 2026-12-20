@@ -92,6 +92,17 @@ pub(super) async fn history_generation(
     ))
 }
 
+/// How a pass ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PassEnd {
+    /// Every room was asked until it had nothing open, or failed on its own.
+    Walked,
+    /// No session carries requests to the peer: every room still pending waits
+    /// together for the next one (a transport coming up, or an addressed
+    /// session being installed), which starts the next pass.
+    Suspended,
+}
+
 /// One channel's place in the pass.
 struct ChannelPass {
     channel: RoomId,
@@ -175,12 +186,12 @@ impl Airc {
             .map_err(AircError::from)
     }
 
-    /// Whether a session to `peer` is up on this handle right now. A pass walks
-    /// only while it is: without one, every room's page would wait out its own
-    /// deadline in turn (the 5090, 2026-12-20: 90 such waits in 15 minutes for
-    /// three peers). The next session's readiness starts the next pass.
+    /// Whether requests can reach `peer` right now: a transport route and an
+    /// installed addressed session. A pass walks only while both hold; without
+    /// them every room's page would wait out its own deadline in turn (the
+    /// 5090, 2026-12-20: 90 such waits in 15 minutes for three peers).
     async fn backfill_session_ready(&self, peer: PeerId) -> bool {
-        self.peer_route(peer).await.is_some()
+        self.has_addressed_session(peer) && self.peer_route(peer).await.is_some()
     }
 
     /// One page of one channel. `Ok(true)` when the channel has nothing left to
@@ -309,32 +320,45 @@ impl Airc {
     /// every stretch still open from earlier passes.
     /// Never fails the caller: a peer that cannot answer is logged, and what it
     /// did not answer stays open in the map.
-    pub(crate) async fn backfill_all_from_peer(&self, peer: PeerId) {
+    pub(crate) async fn backfill_all_from_peer(&self, peer: PeerId) -> PassEnd {
         let Some(sink) = self.inbound_frame_sink() else {
             tracing::warn!(target: "airc::backfill", %peer, "backfill skipped: no owner history boundary");
-            return;
+            return PassEnd::Walked;
         };
         let store = match history_store(sink.as_ref()) {
             Ok(store) => store,
             Err(error) => {
                 tracing::warn!(target: "airc::backfill", %peer, %error, "backfill skipped");
-                return;
+                return PassEnd::Walked;
             }
         };
         let channels = match sink.backfill_channels().await {
             Ok(channels) => channels,
             Err(error) => {
                 tracing::warn!(target: "airc::backfill", %peer, %error, "backfill skipped: owner room bindings unavailable");
-                return;
+                return PassEnd::Walked;
             }
         };
         let first_contact_floor_ms = match now_ms() {
             Ok(now_ms) => now_ms.saturating_sub(BACKFILL_LOOKBACK_MS),
             Err(error) => {
                 tracing::warn!(target: "airc::backfill", %peer, %error, "backfill skipped");
-                return;
+                return PassEnd::Walked;
             }
         };
+        // One handshake for the whole pass, owned by the addressed sender; the
+        // rooms do not each open their own.
+        let handshake_by = tokio::time::Instant::now() + Duration::from_secs(30);
+        if let Err(error) = self.addressed_session(peer, handshake_by).await {
+            tracing::info!(
+                target: "airc::backfill",
+                %peer,
+                %error,
+                rooms = channels.len(),
+                "no addressed session with the peer; its rooms wait for one"
+            );
+            return PassEnd::Suspended;
+        }
         let mut pending = VecDeque::with_capacity(channels.len());
         for channel in channels {
             match read_coverage(store.as_ref(), peer, channel).await {
@@ -363,7 +387,7 @@ impl Airc {
                     rooms = pending.len() + 1,
                     "the session ended; every room of this peer waits for the next one"
                 );
-                return;
+                return PassEnd::Suspended;
             }
             let channel = progress.channel;
             match self
@@ -395,5 +419,6 @@ impl Airc {
                 ),
             }
         }
+        PassEnd::Walked
     }
 }

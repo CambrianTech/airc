@@ -138,6 +138,9 @@ struct ForwarderInner {
     /// One bounded recovery pass per peer. A connection arriving during a pass
     /// sets its pending bit, so completion rechecks history without overlap.
     backfills: std::sync::Mutex<HashMap<PeerId, bool>>,
+    /// Said whenever a pass is requested for a peer that already has one: a
+    /// suspended pass wakes and re-reads its own flag.
+    backfill_requested: tokio::sync::Notify,
     config: RoutedForwarderConfig,
     diag: std::sync::RwLock<Arc<dyn DiagnosticSink>>,
     /// Frames actually flushed to a LAN connection (post `send_to`
@@ -190,6 +193,7 @@ impl RoutedForwarder {
             forward_latest,
             links: tokio::sync::RwLock::new(Vec::new()),
             backfills: std::sync::Mutex::new(HashMap::new()),
+            backfill_requested: tokio::sync::Notify::new(),
             config,
             diag: std::sync::RwLock::new(Arc::new(StderrJsonDiagnosticSink)),
             forwarded: AtomicU64::new(0),
@@ -256,11 +260,62 @@ impl RoutedForwarder {
     }
 }
 
+/// A suspended pass waits here for what can carry it: a transport session
+/// (the connect observer requested a pass) or an addressed session being
+/// installed. It is this peer's one pass owner waiting, never a second task;
+/// `false` when the forwarder or the identity is gone.
+async fn backfill_resumes(
+    weak: &Weak<ForwarderInner>,
+    peer: PeerId,
+    link: Option<&Airc>,
+    mut established: Option<&mut tokio::sync::watch::Receiver<u64>>,
+) -> bool {
+    loop {
+        let Some(inner) = weak.upgrade() else {
+            return false;
+        };
+        let requested = inner.backfill_requested.notified();
+        tokio::pin!(requested);
+        requested.as_mut().enable();
+        {
+            let mut active = inner.backfills.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pending) = active.get_mut(&peer) {
+                if *pending {
+                    *pending = false;
+                    return true;
+                }
+            }
+        }
+        if let Some(link) = link {
+            if link.has_addressed_session(peer) && link.peer_route(peer).await.is_some() {
+                return true;
+            }
+        }
+        match established.as_deref_mut() {
+            Some(established) => tokio::select! {
+                _ = &mut requested => {}
+                changed = established.changed() => {
+                    if changed.is_err() {
+                        inner
+                            .backfills
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&peer);
+                        return false;
+                    }
+                }
+            },
+            None => requested.await,
+        }
+    }
+}
+
 fn request_backfill(inner: &Arc<ForwarderInner>, peer: PeerId) {
     {
         let mut active = inner.backfills.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pending) = active.get_mut(&peer) {
             *pending = true;
+            inner.backfill_requested.notify_waiters();
             return;
         }
         active.insert(peer, false);
@@ -271,8 +326,18 @@ fn request_backfill(inner: &Arc<ForwarderInner>, peer: PeerId) {
             let Some(inner) = weak.upgrade() else { return };
             let link = resolve_link(&inner, peer).await.map(|(link, _)| link);
             drop(inner);
-            if let Some(link) = link {
-                link.backfill_all_from_peer(peer).await;
+            // Subscribed before the pass checks for a session, so an install
+            // during the pass is seen by the wait below.
+            let mut established = link.as_ref().map(Airc::addressed_established);
+            let end = match &link {
+                Some(link) => link.backfill_all_from_peer(peer).await,
+                None => crate::backfill::PassEnd::Suspended,
+            };
+            if end == crate::backfill::PassEnd::Suspended {
+                if backfill_resumes(&weak, peer, link.as_ref(), established.as_mut()).await {
+                    continue;
+                }
+                return;
             }
             let Some(inner) = weak.upgrade() else { return };
             let mut active = inner.backfills.lock().unwrap_or_else(|e| e.into_inner());
