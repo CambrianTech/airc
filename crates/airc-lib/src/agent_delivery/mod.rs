@@ -344,7 +344,10 @@ impl AgentDeliveryTurn {
                 return Err(fail("acknowledgment outside prepared range"));
             }
             turn.state.live = delivered;
-            advance_read_marker(&turn.airc, &turn.state.live).await?;
+            // With no room there was nothing to read, so no position to record for the agent.
+            if !turn.state.rooms.is_empty() {
+                advance_read_marker(&turn.airc, &turn.state.live).await?;
+            }
             if let (true, Some(progress)) = (settle_history, turn.progress.take()) {
                 turn.state.history_counted |= progress.counted_shown;
                 if turn.state.one_page {
@@ -495,78 +498,90 @@ impl Airc {
                 }
             }
         }
-        let mut state =
-            if let Some(row) = self.inner.store.get_scoped_state(SCOPE, &consumer).await? {
+        let stored = match self.inner.store.get_scoped_state(SCOPE, &consumer).await? {
+            Some(row) => {
                 let state: State = serde_json::from_str(&row.value_json).map_err(fail)?;
                 if row.version != 1
                     || state.version != 1
-                    || state.rooms != channels
                     || state.source != source
                     || key(&state.summarized) > key(&state.boundary)
                 {
                     return Err(fail(
-                        "unsupported or changed delivery scope/state; history retained",
+                        "unsupported delivery state or changed cursor source; history retained",
                     ));
                 }
-                let mut state = state;
-                // A session seeded at the start of time (before read markers) owes nothing
-                // older than what this agent already read. Only that seed is clamped: a
-                // request that arrived during a later outage stays owed, as a chat client
-                // keeps an unread mention.
-                // A row from before read markers starts over at the present. Its owed
-                // history reached back to the start of time, and its delivery positions are
-                // as stale (a hook killed at its timeout never acknowledged), so neither is a
-                // read position worth keeping; older history is a pull (`airc inbox`).
-                // A row from before read markers: its history reached back to the start of
-                // time. It gets one newest-first page (what was addressed to it, a capped count
-                // of the rest), then live from the present; the backlog is never walked.
-                if !state.starts_at_marker {
-                    state.starts_at_marker = true;
-                    state.one_page = true;
-                    persist(self, &consumer, &state).await?;
-                }
-                state.ensure_unsearched();
-                state
-            } else {
-                // WHERE A NEW READER STARTS, the way every chat system does it (a Matrix
-                // read marker, a Slack last-read): a new session continues from where
-                // THIS AGENT last read, never from the start of time. A new session per
-                // Claude Code or Codex task used to seed zero here, so every session owed
-                // the whole history: each hook call searched every addressed request
-                // since June across every subscribed room (12-17 s against a 5 s hook
-                // timeout, so nothing was ever delivered) and paged months-old requests
-                // ahead of today's (Joel, 2026-11-01: "who the fuck is gonna want four
-                // year old messages as default behavior"). No read marker at all starts
-                // at the present: older history is a pull (`airc inbox`), never a debt.
-                // A legacy runtime cursor is not a read position: an old build's may be
-                // months old, and starting there is the June backlog again.
-                // An agent that never read gets one newest-first page of history (a DM sent
-                // before its first read must reach it), then live from the present.
-                let (summarized, one_page) = match read_marker(self).await? {
-                    Some(marker) => (marker, false),
-                    None => (zero(), true),
-                };
-                let boundary = if key(&summarized) > key(&tip) {
-                    summarized.clone()
-                } else {
-                    tip.clone()
-                };
-                let mut state = State {
-                    version: 1,
-                    live: boundary.clone(),
-                    boundary,
-                    summarized,
-                    rooms: channels.clone(),
-                    source,
-                    history_counted: false,
-                    unsearched: Vec::new(),
-                    starts_at_marker: true,
-                    one_page,
-                };
-                state.ensure_unsearched();
+                // A session that had no room has read nothing: it starts as a new reader does.
+                (!state.rooms.is_empty() || channels.is_empty()).then_some(state)
+            }
+            None => None,
+        };
+        let mut state = if let Some(mut state) = stored {
+            // Joining or leaving a room is ordinary: her position is one cursor over all
+            // of them, so it holds and she reads on in the rooms she has now. Refused, a
+            // session whose row was written before its first room failed every hook call
+            // from then on (2026-12-14 to 12-17).
+            if state.rooms != channels {
+                state.rooms = channels.clone();
                 persist(self, &consumer, &state).await?;
-                state
+            }
+            // A session seeded at the start of time (before read markers) owes nothing
+            // older than what this agent already read. Only that seed is clamped: a
+            // request that arrived during a later outage stays owed, as a chat client
+            // keeps an unread mention.
+            // A row from before read markers starts over at the present. Its owed
+            // history reached back to the start of time, and its delivery positions are
+            // as stale (a hook killed at its timeout never acknowledged), so neither is a
+            // read position worth keeping; older history is a pull (`airc inbox`).
+            // A row from before read markers: its history reached back to the start of
+            // time. It gets one newest-first page (what was addressed to it, a capped count
+            // of the rest), then live from the present; the backlog is never walked.
+            if !state.starts_at_marker {
+                state.starts_at_marker = true;
+                state.one_page = true;
+                persist(self, &consumer, &state).await?;
+            }
+            state.ensure_unsearched();
+            state
+        } else {
+            // WHERE A NEW READER STARTS, the way every chat system does it (a Matrix
+            // read marker, a Slack last-read): a new session continues from where
+            // THIS AGENT last read, never from the start of time. A new session per
+            // Claude Code or Codex task used to seed zero here, so every session owed
+            // the whole history: each hook call searched every addressed request
+            // since June across every subscribed room (12-17 s against a 5 s hook
+            // timeout, so nothing was ever delivered) and paged months-old requests
+            // ahead of today's (Joel, 2026-11-01: "who the fuck is gonna want four
+            // year old messages as default behavior"). No read marker at all starts
+            // at the present: older history is a pull (`airc inbox`), never a debt.
+            // A legacy runtime cursor is not a read position: an old build's may be
+            // months old, and starting there is the June backlog again.
+            // An agent that never read gets one newest-first page of history (a DM sent
+            // before its first read must reach it), then live from the present.
+            let (summarized, one_page) = match read_marker(self).await? {
+                Some(marker) => (marker, false),
+                None => (zero(), true),
             };
+            let boundary = if key(&summarized) > key(&tip) {
+                summarized.clone()
+            } else {
+                tip.clone()
+            };
+            let mut state = State {
+                version: 1,
+                live: boundary.clone(),
+                boundary,
+                summarized,
+                rooms: channels.clone(),
+                source,
+                history_counted: false,
+                unsearched: Vec::new(),
+                starts_at_marker: true,
+                one_page,
+            };
+            state.ensure_unsearched();
+            persist(self, &consumer, &state).await?;
+            state
+        };
         // A consumer further behind than one turn can read re-attaches: what it missed becomes
         // history (counted, with what was addressed to it emitted oldest range first), and live
         // delivery restarts at the present; ambient live order is deliberately given up for a
