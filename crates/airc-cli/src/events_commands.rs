@@ -96,10 +96,10 @@ async fn run_backfill(
             println!("backfill of {room} from {peer}: stored; {holes} stretch(es) still to walk")
         }
         Standing::Queued { link: true } => println!(
-            "backfill of {room} from {peer}: queued with the peer's recovery owner, not yet stored; repeat to check"
+            "backfill of {room} from {peer}: queued with the peer's recovery owner, not yet stored (a daemon restart before then loses it); repeat until it answers stored"
         ),
         Standing::Queued { link: false } => println!(
-            "backfill of {room} from {peer}: queued, not yet stored; no route to the peer now, it is applied when one exists"
+            "backfill of {room} from {peer}: queued, NOT stored; there is no route to the peer now and a daemon restart before one exists loses this request: repeat it until it answers stored"
         ),
         Standing::NoCoverage => {
             println!("backfill of {room} from {peer}: nothing recorded for that peer and room")
