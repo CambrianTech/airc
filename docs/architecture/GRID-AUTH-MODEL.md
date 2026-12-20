@@ -108,6 +108,55 @@ The single-owner-signature model generalizes to multi-sig: make the signature a 
 
 The shape that welcomes all three: keep the grant **body** stable (subject, capabilities, mesh_identity, epoch, expiry) and let only the **proof** layer (credential type, signature set, Merkle anchor) grow.
 
+## Merge authority: a team that governs itself (proposal, 2026-12-19)
+
+Joel, 2026-12-19, asked whether a resident's passed review of a green PR may merge it in the continuum room with no
+agent present: "Yeah and we can make it a setting that users or persona of credentials can approve later. People want
+to manage teams of fully autonomous and learning persona which can delegate and don't need humans or agents at all,
+and anywhere in between." And: "It's better to have a self sufficient system that learns how to govern itself."
+
+**What exists.** The merge gate (`airc-cli/src/merger/review_gate.rs`, card 950b3093) already refuses a card without a
+Passed review by someone other than the submission's publisher, on the latest submission, at the PR's head, on a PR
+targeting the default branch. What it lacks is authority: it is a command a person starts, for whatever room they are
+in, and it wakes on a 30 s tick.
+
+**The setting is a grant, not a flag.** Authority to merge is a `SignedCapabilityGrant` to the peer that hosts the
+gate. Nothing new is minted beside it; two things are added to it:
+
+- **A typed scope.** A grant today covers a whole mesh and names capabilities as tag strings. Merging needs
+  `MergeScope { room, repository, target_branch }` on the grant body, matched as values, so a grant for the continuum
+  room's canary says nothing about `main` or another room. A grant with no scope confers no merge authority.
+- **Delegation.** A grant may carry `may_delegate` with a depth. A holder re-grants any subset of her own scope to
+  another peer, signed with her own key, and the verifier walks the chain to the owner's key: every link valid,
+  unexpired, at its grantee's latest epoch, each scope contained in its parent's. Revoking a link (a higher epoch with
+  no capabilities) ends everything below it. This is how a persona hands part of her authority to a teammate, and
+  how a team runs with no human or agent holding the root day to day.
+
+**The range Joel named is the set of grants in force**, not modes in code: nobody holds one (a person merges by hand);
+a person or agent holds one for a room; a persona holds one and delegates; the owner grants the team's lead with
+delegation and steps away.
+
+**The gate reads it at the moment of merge.** Just before the SHA-pinned merge the hosting peer verifies its own chain
+for that card's `(room, repository, target_branch)` and re-reads the latest verdict and card state. No valid chain is
+a typed refusal (`GrantVerdict` plus `OutOfScope` and `ChainBroken`), recorded on the card. The gate keeps the
+per-grantee epoch it last accepted in the store, so a replayed older grant is refused.
+
+**It runs in the node and wakes on events.** A peer holding a valid grant hosts the gate for that scope as part of its
+daemon. It wakes on the board's own events (a review, a submission, a card's state) and on CI completion relayed as an
+event (card 7b35d0f4); at start and reconnect it reconciles the Review cards of its scopes once. A superseding
+submission, a withdrawal or a later changes-requested invalidates a pending merge. Two peers holding grants for one
+scope do not both merge: the merge is pinned to the judged head, and a lost response is settled by reading the PR.
+
+**It learns from outcomes of the system, never from a grade on a member.** Each automatic merge leaves a typed record:
+the card, the head, the grant chain it ran under, and what followed on the target branch (its next CI result, a
+revert). Those records are what a grantor, human or persona, reads when she widens, narrows or revokes a grant. No
+score is kept on a reviewer or an author.
+
+**Order.** (1) `MergeScope` and containment, the gate's epoch store, the refusal types; (2) the node hosts the gate for
+granted scopes, on board events; (3) delegation chains; (4) outcome records; (5) CI by relay. Slice 1 needs open
+question 1 below answered, since a gate cannot verify a grant without knowing the owner's key; the real ed25519
+verifier exists only in this module's tests today.
+
 ## Open questions (for M5 + Joel — do NOT implement before answered)
 
 1. **Issuer key = account owner key:** how does a verifier learn the trusted owner pubkey for a `mesh_identity`? (Pinned at enroll? Published in the account-registry root, itself owner-signed?)
