@@ -9,7 +9,7 @@
 //! proofs). At start it reconciles once, so a card that closed while the daemon was down is
 //! retired too. It runs for the daemon's life and ends with it.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use airc_lib::{Airc, WorkEvent, WorkEventFilter};
@@ -57,10 +57,15 @@ pub(crate) async fn run(
         }
     };
     // Subscribed first, so a card that turns terminal during the reconciliation is still heard.
-    reconcile(&home).await;
+    // Live work can progress during the startup walk. Both paths still use
+    // the same per-card lifecycle lock and revalidate before retirement.
+    let startup = reconcile(&airc);
+    tokio::pin!(startup);
+    let mut scanning = true;
     loop {
         tokio::select! {
             () = shutdown.notified() => return,
+            () = &mut startup, if scanning => scanning = false,
             next = events.next() => match next {
                 Some((_, event)) => {
                     if let Some(card) = terminal_card(&event) {
@@ -76,8 +81,10 @@ pub(crate) async fn run(
     }
 }
 
-async fn reconcile(home: &Path) {
-    if let Err(error) = crate::work_commands::run_cleanup(home, false, true).await {
+async fn reconcile(airc: &Airc) {
+    if let Err(error) =
+        crate::work_commands::cleanup(airc, crate::work_commands::Cleanup::Reconcile).await
+    {
         eprintln!("airc daemon: checkout steward's start reconciliation failed: {error}");
     }
 }
