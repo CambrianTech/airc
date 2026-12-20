@@ -403,6 +403,23 @@ impl Airc {
         let history = response.history.ok_or_else(|| {
             AircError::Transport("backfill reply names no history generation".to_string())
         })?;
+        // A page asked with the positions and floor of one history and answered
+        // from another is not this request's answer: nothing of it is ingested
+        // (its floor, perhaps none at all, was granted on the old history) and
+        // nothing is recorded from it. The new history's newest end is asked
+        // next, as a first contact under the default floor.
+        if progress.map.bind(history) {
+            tracing::warn!(
+                target: "airc::backfill",
+                %peer,
+                channel = %progress.channel,
+                discarded = response.frames.len(),
+                "the responder answers from another history generation; page discarded, coverage restarted"
+            );
+            progress.head_asked = false;
+            self.store_backfill_coverage(store, peer, progress).await?;
+            return Ok(false);
+        }
         for frame in &response.frames {
             match sink.deliver(frame).await {
                 InboundDeliveryVerdict::Delivered
@@ -423,19 +440,6 @@ impl Airc {
         }
         // Every frame of the page is in this node's durable transcript: only now
         // may the map say so.
-        if progress.map.bind(history) {
-            tracing::warn!(
-                target: "airc::backfill",
-                %peer,
-                channel = %progress.channel,
-                "the responder answers from another history generation; coverage restarted"
-            );
-            // The positions this page was asked with belong to the old history:
-            // record nothing from it and ask the new history's newest end.
-            progress.head_asked = false;
-            self.store_backfill_coverage(store, peer, progress).await?;
-            return Ok(false);
-        }
         let walked = Walked {
             newest: response.newest,
             next_before: if response.truncated {
