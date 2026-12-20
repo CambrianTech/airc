@@ -927,6 +927,8 @@ struct HeldHistoryPage {
 struct HistoryReadProbe {
     hold: std::sync::Mutex<Option<HeldHistoryPage>>,
     reads: std::sync::Mutex<Vec<(airc_core::RoomId, Option<airc_bus::Cursor>)>>,
+    /// Rooms this owner reports itself no longer bound to.
+    unbound: std::sync::Mutex<Vec<airc_core::RoomId>>,
     active: AtomicUsize,
     max_active: AtomicUsize,
 }
@@ -938,7 +940,12 @@ impl InboundFrameSink for ControlledHistory {
     }
 
     async fn backfill_channels(&self) -> Result<Vec<airc_core::RoomId>, String> {
-        self.inner.backfill_channels().await
+        let mut channels = self.inner.backfill_channels().await?;
+        if let Some(probe) = &self.probe {
+            let unbound = probe.unbound.lock().expect("unbound rooms");
+            channels.retain(|channel| !unbound.contains(channel));
+        }
+        Ok(channels)
     }
 
     fn history_store(&self) -> Option<Arc<dyn EventStore>> {
@@ -2009,5 +2016,171 @@ async fn a_reopen_asked_during_a_delayed_page_is_applied_by_the_pass_owner_and_s
         wait_for_copies(&reader, said).await,
         1,
         "nothing delivered twice"
+    );
+}
+
+// what this catches: a queued reopen for a room this owner has since left being
+// rebuilt from its stored row and walked or rewritten anyway (Codex's review of
+// #1759 at 527d1606: the row is history, the current bindings are the
+// authority), while the other room's reopen in the same batch still proceeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_reopen_for_a_room_since_unbound_is_neither_fetched_nor_rewritten() {
+    use airc_lib::backfill::BackfillReopen;
+    const LEFT: &str = "routed-forward-left-room";
+    let responder = Machine::boot().await;
+    responder.pin_identity("fixture:reopen-unbound").await;
+    let responder_probe = Arc::new(HistoryReadProbe::default());
+    let responder_wrap = |inner: Arc<RouterInboundBridge>| -> Arc<dyn InboundFrameSink> {
+        Arc::new(ControlledHistory {
+            inner,
+            fail_reads: false,
+            probe: Some(Arc::clone(&responder_probe)),
+        })
+    };
+    let responder_gateway = boot_gateway(&responder, Some(&responder_wrap)).await;
+    responder_gateway
+        .join("backfill-control")
+        .await
+        .expect("control");
+    let publisher = responder.attach("publisher").await;
+    let kept = publisher.join(ROOM).await.expect("kept room");
+    let kept_said = publisher.say("kept room history").await.expect("history");
+    let left_publisher = responder.attach("left-publisher").await;
+    let left = left_publisher.join(LEFT).await.expect("left room");
+    let left_said = left_publisher
+        .say("left room history")
+        .await
+        .expect("history");
+
+    let machine = Machine::boot().await;
+    machine.pin_identity("fixture:reopen-unbound").await;
+    let bindings = Arc::new(HistoryReadProbe::default());
+    let receiving_wrap = |inner: Arc<RouterInboundBridge>| -> Arc<dyn InboundFrameSink> {
+        Arc::new(ControlledHistory {
+            inner,
+            fail_reads: false,
+            probe: Some(Arc::clone(&bindings)),
+        })
+    };
+    let gateway = boot_gateway(&machine, Some(&receiving_wrap)).await;
+    let forwarder =
+        RoutedForwarder::install(&machine.daemon.router(), RoutedForwarderConfig::default());
+    forwarder.add_link(gateway.clone()).await;
+    let diag = MemoryDiagnosticSink::default();
+    forwarder.set_diagnostic_sink(Arc::new(diag.clone()));
+    gateway.join("backfill-control").await.expect("control");
+    let reader = machine.attach("project-reader").await;
+    reader.join(ROOM).await.expect("reader joins the kept room");
+    let left_reader = machine.attach("left-reader").await;
+    left_reader
+        .join(LEFT)
+        .await
+        .expect("reader joins the left room");
+
+    let peer = responder_gateway.peer_id();
+    let peer_field = peer.to_string();
+    let settled = || {
+        diag.events()
+            .iter()
+            .filter(|event| {
+                event.code == DiagnosticCode::RoutedBackfillSettled
+                    && event.fields.get("peer") == Some(&peer_field)
+            })
+            .count()
+    };
+    let settles_past = |count: usize| async move {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while settled() <= count {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the pass owner settles");
+    };
+    link(&gateway, &responder_gateway).await;
+    assert_eq!(wait_for_copies(&reader, kept_said).await, 1);
+    assert_eq!(wait_for_copies(&left_reader, left_said).await, 1);
+    settles_past(0).await;
+
+    // A pass for the kept room is held at its newest-end page; the left room's
+    // reopen is queued behind it, and then this owner leaves that room.
+    let (captured, captured_page) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    *responder_probe.hold.lock().expect("history gate") = Some(HeldHistoryPage {
+        channel: kept.channel,
+        before: None,
+        captured,
+        released,
+    });
+    let settled_before = settled();
+    assert_eq!(
+        forwarder
+            .reopen_backfill(peer, kept.channel, None)
+            .await
+            .expect("kept room request"),
+        BackfillReopen::Queued { link: true }
+    );
+    tokio::time::timeout(Duration::from_secs(10), captured_page)
+        .await
+        .expect("the kept room's page is asked")
+        .expect("captured page signal");
+    assert_eq!(
+        forwarder
+            .reopen_backfill(peer, left.channel, None)
+            .await
+            .expect("left room request"),
+        BackfillReopen::Queued { link: true }
+    );
+    bindings
+        .unbound
+        .lock()
+        .expect("unbound rooms")
+        .push(left.channel);
+    let left_row = || async {
+        coordinator_store(&machine)
+            .await
+            .get_scoped_state(&format!("backfill:{peer}"), &left.channel.to_string())
+            .await
+            .expect("read the machine's store")
+            .expect("the left room was walked once")
+    };
+    let left_reads = || {
+        responder_probe
+            .reads
+            .lock()
+            .expect("history read trace")
+            .iter()
+            .filter(|(channel, _)| *channel == left.channel)
+            .count()
+    };
+    let (row_before, reads_before) = (left_row().await, left_reads());
+    release.send(()).expect("release the kept room's page");
+    settles_past(settled_before).await;
+
+    let row_after = left_row().await;
+    assert_eq!(
+        (row_after.version, &row_after.value_json),
+        (row_before.version, &row_before.value_json),
+        "the left room's record is not rewritten"
+    );
+    assert_eq!(left_reads(), reads_before, "the left room is not fetched");
+    assert_eq!(
+        forwarder
+            .reopen_backfill(peer, left.channel, None)
+            .await
+            .expect("left room standing"),
+        BackfillReopen::UnknownRoom
+    );
+    let kept_walked = gateway
+        .backfill_coverage(peer, kept.channel)
+        .await
+        .expect("kept room coverage");
+    assert!(
+        kept_walked.next_hole().is_none()
+            && kept_walked
+                .holes()
+                .iter()
+                .all(|hole| hole.floor_ms.is_none()),
+        "the kept room's reopen proceeded: {kept_walked:?}"
     );
 }
