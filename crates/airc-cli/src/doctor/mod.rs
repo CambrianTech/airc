@@ -416,24 +416,32 @@ mod tests {
         let mut snapshot = airc_ipc::DeliveryStatsResponse {
             peers: Vec::new(),
             sampled_at_ms: Some(now - 10_000),
-            connected_lan_peers: Some(2),
+            live_peers: Some(airc_ipc::LivePeers {
+                lan: 1,
+                datachannel: 1,
+            }),
         };
         let finding = health::route_finding(Ok(&snapshot), Some(now));
         assert_eq!(finding.status, Status::Info);
-        assert!(finding.detail.contains("2 connected LAN peer(s)"));
+        assert!(finding.detail.contains("live peers: 1 LAN, 1 datachannel"));
         assert!(finding.detail.contains("10s old"));
         assert!(!finding.detail.contains("NONE MEASURED"));
 
-        snapshot.connected_lan_peers = Some(0);
+        snapshot.live_peers = Some(airc_ipc::LivePeers::default());
         let finding = health::route_finding(Ok(&snapshot), Some(now));
         assert_eq!(finding.status, Status::Warn);
-        assert!(finding.detail.contains("no connected LAN peers"));
+        assert!(finding
+            .detail
+            .contains("no live peers (LAN or datachannel)"));
 
-        snapshot.connected_lan_peers = None;
+        snapshot.live_peers = None;
         let finding = health::route_finding(Ok(&snapshot), Some(now));
         assert_eq!(finding.status, Status::Warn);
         assert!(finding.detail.contains("UNAVAILABLE"));
-        snapshot.connected_lan_peers = Some(2);
+        snapshot.live_peers = Some(airc_ipc::LivePeers {
+            lan: 2,
+            datachannel: 0,
+        });
 
         snapshot.sampled_at_ms = None;
         let finding = health::route_finding(Ok(&snapshot), Some(now));
@@ -479,7 +487,10 @@ mod tests {
                     suspect: false,
                 }],
                 sampled_at_ms: Some(now),
-                connected_lan_peers: Some(1),
+                live_peers: Some(airc_ipc::LivePeers {
+                    lan: 1,
+                    datachannel: 0,
+                }),
             }))
             .map_err(|_| "snapshot already set")?;
         for existing in [false, true] {
@@ -547,7 +558,10 @@ mod tests {
                     suspect: false,
                 }],
                 sampled_at_ms: Some(3),
-                connected_lan_peers: Some(1),
+                live_peers: Some(airc_ipc::LivePeers {
+                    lan: 1,
+                    datachannel: 0,
+                }),
             }))
             .unwrap();
         for check in registry()

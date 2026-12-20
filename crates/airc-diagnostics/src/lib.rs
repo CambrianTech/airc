@@ -96,6 +96,21 @@ pub enum DiagnosticCode {
     /// an outbound route-discovery dial. Offline peers are normal mesh
     /// weather — but every failed dial attempt must be visible.
     PeerDialFailed,
+    /// A node's router forwarded a public port to a WebRTC connection's host candidate over UPnP
+    /// (`router_port.rs`), announced to the peer as a reflexive candidate.
+    RouterPortOpened,
+    /// No router port was opened for a host candidate; the field `reason` names the typed refusal
+    /// (no gateway answered, the gateway refused, or its external address is not public).
+    RouterPortRefused,
+    /// A WebRTC connection reached Connected; the fields `local` and `remote` name the candidate
+    /// pair ICE selected, type and address (`webrtc_path.rs`).
+    WebRtcConnectionOpened,
+    /// A connected WebRTC path reported Disconnected; it may recover, and ICE reports Failed if
+    /// it does not (`webrtc_path.rs`).
+    WebRtcConnectionDisconnected,
+    /// A connected WebRTC path reached Failed or Closed; its channel was removed so the pair can
+    /// offer again (`webrtc_path.rs`).
+    WebRtcConnectionLost,
     /// Card 39d37629: an accepted inbound frame could not be routed /
     /// persisted into a bound room transcript (unknown channel, store
     /// append failure, decode failure, verification failure, or no

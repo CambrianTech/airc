@@ -73,19 +73,19 @@ pub async fn run_publish(
         // unknowable at that instant because the daemon was mid-swap.
         //
         // `Err` here means exactly that: no answer from the daemon. Reporting it
-        // as `connected_lan_peers: 0` would be a guess wearing a number.
+        // as `live_peers: 0` would be a guess wearing a number.
         let status = airc_ipc::DaemonClient::new(crate::cli::default_socket_path_in(home))
             .status()
             .await;
         let daemon_answered = status.is_ok();
         let daemon_uptime_secs = status.as_ref().ok().map(|s| s.uptime_seconds);
-        let connected_lan_peers = status.map(|s| s.connected_lan_peers).unwrap_or(0);
+        let live_peers = status.ok().and_then(|s| s.live_peers);
         obj.insert("enrolled_peers".into(), enrolled_peers.into());
         obj.insert("daemon_answered".into(), daemon_answered.into());
         // A RECONNECT IS NOT AN OUTAGE — @7711fe60's refinement, from the first real
         // firing of this receipt 30 min after it merged.
         //
-        // 2026-09-14 17:42:07Z my publish read connected_lan_peers 0, enrolled 101,
+        // 2026-09-14 17:42:07Z my publish read live_peers 0, enrolled 101,
         // reached_no_remote_peer true. Correct — the message reached nobody. But the
         // CAUSE was that my daemon had auto-updated to 6c7c56fab seconds earlier and
         // the LAN route had not re-established. From the other side at 17:44:36Z the
@@ -106,20 +106,24 @@ pub async fn run_publish(
                 None => serde_json::Value::Null,
             },
         );
-        if daemon_answered {
-            obj.insert("connected_lan_peers".into(), connected_lan_peers.into());
-        } else {
-            // Honest-absent: no number at all rather than a zero that reads as
-            // measured. A consumer that sees null here knows reach is UNKNOWN.
-            obj.insert("connected_lan_peers".into(), serde_json::Value::Null);
-        }
+        // Honest-absent: null rather than a zero that reads as measured. A
+        // consumer that sees null here knows reach is UNKNOWN.
+        obj.insert(
+            "live_peers".into(),
+            match live_peers {
+                Some(live) => serde_json::json!({"lan": live.lan, "datachannel": live.datachannel}),
+                None => serde_json::Value::Null,
+            },
+        );
         // The loud case, stated as a field so a shell consumer can branch on it
         // without re-deriving the rule. TRUE in both failing shapes:
         //   - daemon answered, peers enrolled, none connected → fan-out reached nobody
         //   - daemon did not answer → mid-swap or down; reach cannot be claimed
         obj.insert(
             "reached_no_remote_peer".into(),
-            (!daemon_answered || (enrolled_peers > 0 && connected_lan_peers == 0)).into(),
+            (!daemon_answered
+                || (enrolled_peers > 0 && live_peers.is_some_and(|live| live.total() == 0)))
+            .into(),
         );
     }
     let line = serde_json::to_string(&line)
@@ -378,7 +382,7 @@ mod tests {
     /// what this catches: a RECONNECT read as an OUTAGE.
     ///
     /// The first real firing of this receipt (2026-09-14 17:42:07Z) reported
-    /// connected_lan_peers 0 / enrolled 101 / reached_no_remote_peer true — all
+    /// live_peers 0 / enrolled 101 / reached_no_remote_peer true — all
     /// correct, the message reached nobody. But the cause was a daemon that had
     /// auto-updated seconds earlier, not a broken route: from the other side at
     /// 17:44:36Z the peer read 1143/1143 acked at 58 ms rtt.

@@ -4,7 +4,7 @@
 //! This is the delivery-truth read behind doctor's "last confirmed
 //! delivery to X: N ago". The daemon serves whatever the host's
 //! route-refresh loop wrote into `DaemonState::delivery_stats` (the
-//! same single-writer wiring split as `connected_lan_peers` — the
+//! same single-writer wiring split as `live_peers` — the
 //! daemon crate cannot reach the airc-lib ledger). These tests pin the
 //! IPC round trip: rows written by the host come back verbatim, and an
 //! empty snapshot (no cross-machine forward yet) is an empty list —
@@ -103,7 +103,7 @@ async fn delivery_stats_round_trips_host_written_rows() {
         empty.sampled_at_ms, None,
         "startup is not a fresh observation"
     );
-    assert_eq!(empty.connected_lan_peers, None);
+    assert_eq!(empty.live_peers, None);
 
     // The host's route-refresh loop publishes a snapshot: one confirmed
     // peer, one suspect (the half-open signature).
@@ -134,7 +134,10 @@ async fn delivery_stats_round_trips_host_written_rows() {
     let snapshot = DeliveryStatsResponse {
         peers: rows,
         sampled_at_ms: Some(2_000_100),
-        connected_lan_peers: Some(2),
+        live_peers: Some(airc_ipc::LivePeers {
+            lan: 2,
+            datachannel: 0,
+        }),
     };
     *daemon.state.delivery_stats.write().await = snapshot.clone();
 

@@ -31,13 +31,12 @@ use std::path::Path;
 use async_trait::async_trait;
 use bytes::Bytes;
 use sea_orm::{
-    sea_query::{Expr, OnConflict},
-    ColumnTrait, ConnectOptions, Database, DatabaseConnection, EntityTrait, QueryFilter,
-    QueryOrder, QuerySelect, Set, TransactionTrait,
+    sea_query::OnConflict, ColumnTrait, ConnectOptions, Database, DatabaseConnection, EntityTrait,
+    QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 
 use airc_bus::envelope::{Cursor, DeliveryClass, Envelope, Kind, Target};
-use airc_bus::{BusError, DurableSink, Seq};
+use airc_bus::{BusError, DurableSink, HistoryRange, Seq};
 use airc_core::{ClientId, EventId, Headers, PeerId, RoomId};
 
 use crate::entities::bus_event;
@@ -290,9 +289,7 @@ impl DurableSink for SqliteDurableSink {
 
     async fn page_matching(
         &self,
-        channel: RoomId,
-        after: Cursor,
-        through: Cursor,
+        range: HistoryRange<'_>,
         rule: airc_core::HistoryMatch<'_>,
         limit: usize,
         tail: bool,
@@ -320,7 +317,7 @@ impl DurableSink for SqliteDurableSink {
                         crate::settling::Reach::Newest(span) => *span,
                         crate::settling::Reach::Whole => {
                             let mut branches = Vec::new();
-                            for query in page_rows(channel, after, through, rule, bounded, tail) {
+                            for query in page_rows(range, rule, bounded, tail) {
                                 branches.push(
                                     query
                                         .all(&self.readers)
@@ -349,9 +346,7 @@ impl DurableSink for SqliteDurableSink {
                         .collect::<Result<Vec<_>, BusError>>()?;
                     Ok(airc_bus::matched::page(
                         envelopes.iter(),
-                        channel,
-                        after,
-                        through,
+                        range,
                         rule,
                         limit,
                         tail,
@@ -364,9 +359,7 @@ impl DurableSink for SqliteDurableSink {
 
     async fn count_matching(
         &self,
-        channel: RoomId,
-        after: Cursor,
-        through: Cursor,
+        range: HistoryRange<'_>,
         headers: &airc_core::HeaderFilter,
         exclude: Option<&airc_core::RuntimeSelf>,
     ) -> Result<airc_core::HistoryCount, BusError> {
@@ -383,14 +376,7 @@ impl DurableSink for SqliteDurableSink {
                         crate::settling::Reach::Newest(span) => *span,
                         crate::settling::Reach::Whole => {
                             return self
-                                .count_indexed(
-                                    channel,
-                                    after,
-                                    through,
-                                    headers,
-                                    exclude,
-                                    reads_derived,
-                                )
+                                .count_indexed(range, headers, exclude, reads_derived)
                                 .await
                         }
                     };
@@ -404,9 +390,7 @@ impl DurableSink for SqliteDurableSink {
                         .collect::<Result<Vec<_>, BusError>>()?;
                     Ok(airc_bus::matched::count(
                         envelopes.iter(),
-                        channel,
-                        after,
-                        through,
+                        range,
                         headers,
                         exclude,
                     ))
@@ -438,28 +422,9 @@ impl DurableSink for SqliteDurableSink {
             .filter(bus_event::Column::RoomId.eq(channel.as_uuid()))
             .filter(readable());
 
-        // Strictly after the cursor in generational order:
-        //   epoch > c.epoch
-        //   OR (epoch == c.epoch AND counter > c.counter)
-        //   OR (epoch == c.epoch AND counter == c.counter
-        //       AND event_id > c.event_id).
-        // event_id is the deterministic tiebreaker (§3.5); within one
-        // epoch the monotonic counter forbids a tie, but the tiebreak
-        // keeps the order total independent of how `seq` was produced.
+        // Strictly after the cursor in generational order (`cursor_range`: one index seek).
         if let Some(c) = from_cursor {
-            let epoch = c.seq.epoch as i64;
-            let counter = c.seq.counter as i64;
-            let event_id = c.event_id.as_uuid();
-            let strictly_after = Expr::col(bus_event::Column::Epoch)
-                .gt(epoch)
-                .or(Expr::col(bus_event::Column::Epoch)
-                    .eq(epoch)
-                    .and(Expr::col(bus_event::Column::Counter).gt(counter)))
-                .or(Expr::col(bus_event::Column::Epoch)
-                    .eq(epoch)
-                    .and(Expr::col(bus_event::Column::Counter).eq(counter))
-                    .and(Expr::col(bus_event::Column::EventId).gt(event_id)));
-            query = query.filter(strictly_after);
+            query = query.filter(crate::cursor_range::bus_after(c));
         }
 
         let rows = query
@@ -498,7 +463,7 @@ impl DurableSink for SqliteDurableSink {
             .filter(readable());
 
         if let Some(c) = before {
-            query = query.filter(strictly_before(c));
+            query = query.filter(crate::cursor_range::bus_before(c));
         }
 
         let rows = query
@@ -533,10 +498,10 @@ impl DurableSink for SqliteDurableSink {
 
         let mut query = bus_event::Entity::find()
             .filter(bus_event::Column::RoomId.eq(channel.as_uuid()))
-            .filter(bus_event::Column::Kind.is_in(kinds.iter().map(|k| kind_to_text(*k))));
+            .filter(of_kinds(kinds));
 
         if let Some(c) = before {
-            query = query.filter(strictly_before(c));
+            query = query.filter(crate::cursor_range::bus_before(c));
         }
 
         let rows = query
@@ -551,24 +516,18 @@ impl DurableSink for SqliteDurableSink {
         rows.into_iter().rev().map(from_model).collect()
     }
 
-    /// Card 7d5b6a65: efficient head-cursor query for the
-    /// `AttachRequest::from_now` path. The trait's default impl pages
-    /// the entire channel to find the last cursor; the SQLite override
-    /// picks the single row at the top of total order via the existing
-    /// composite index — bounded cost regardless of channel depth.
+    /// The newest position in total order: one step of the composite index, which holds all three
+    /// columns, so no row (and no payload) is read.
     async fn head_cursor(&self, channel: RoomId) -> Result<Option<Cursor>, BusError> {
-        let row = bus_event::Entity::find()
-            .filter(bus_event::Column::RoomId.eq(channel.as_uuid()))
-            .order_by_desc(bus_event::Column::Epoch)
-            .order_by_desc(bus_event::Column::Counter)
-            .order_by_desc(bus_event::Column::EventId)
+        let tip: Option<(i64, i64, uuid::Uuid)> = tip_row(channel)
+            .into_tuple()
             .one(&self.readers)
             .await
             .map_err(BusError::sink_source)?;
-        Ok(row.map(|r| {
+        Ok(tip.map(|(epoch, counter, event_id)| {
             Cursor::new(
-                airc_bus::Seq::new(r.epoch as u64, r.counter as u64),
-                airc_core::EventId(r.event_id),
+                airc_bus::Seq::new(epoch as u64, counter as u64),
+                EventId(event_id),
             )
         }))
     }
@@ -576,7 +535,10 @@ impl DurableSink for SqliteDurableSink {
     /// Card 4132f48c: one indexed primary-key probe (`event_id` is the
     /// PK) — the durable leg of `EventRouter::publish_if_new`.
     async fn contains(&self, event_id: EventId) -> Result<bool, BusError> {
-        let row = bus_event::Entity::find_by_id(event_id.as_uuid())
+        let row: Option<uuid::Uuid> = bus_event::Entity::find_by_id(event_id.as_uuid())
+            .select_only()
+            .column(bus_event::Column::EventId)
+            .into_tuple()
             .one(&self.readers)
             .await
             .map_err(BusError::sink_source)?;
@@ -636,42 +598,20 @@ fn from_model(m: bus_event::Model) -> Result<Envelope, BusError> {
     })
 }
 
-/// Strictly-before-`c` in the generational total order — the exact
-/// mirror of `page`'s strictly-after predicate:
-///   epoch < c.epoch
-///   OR (epoch == c.epoch AND counter < c.counter)
-///   OR (epoch == c.epoch AND counter == c.counter
-///       AND event_id < c.event_id).
-/// The rows of `channel` in `(after, through]` (every row of `bus_events` is durable, so no delivery
-/// predicate): one owner for the range `page_matching`
-/// pages, `count_matching` counts and a derivation of either scopes to.
-fn in_range(channel: RoomId, after: Cursor, through: Cursor) -> sea_orm::Condition {
+/// The rows [`HistoryRange::admits`] (every row of `bus_events` is durable, so no delivery
+/// predicate): one owner for what `page_matching` pages and `count_matching` counts.
+fn in_range(range: HistoryRange<'_>) -> sea_orm::Condition {
     sea_orm::Condition::all()
-        .add(bus_event::Column::RoomId.eq(channel.as_uuid()))
+        .add(bus_event::Column::RoomId.eq(range.channel.as_uuid()))
         .add(readable())
-        .add(strictly_after(after))
-        .add(strictly_after(through).not())
+        .add(crate::cursor_range::bus_after(range.after))
+        .add(crate::cursor_range::bus_through(range.through))
+        .add_option(range.kinds.map(of_kinds))
 }
 
-/// Strictly after `c` in generational order:
-///   epoch > c.epoch
-///   OR (epoch == c.epoch AND counter > c.counter)
-///   OR (epoch == c.epoch AND counter == c.counter AND event_id > c.event_id).
-/// event_id is the deterministic tiebreaker (§3.5); within one epoch the monotonic counter
-/// forbids a tie, but the tiebreak keeps the order total independent of how `seq` was produced.
-fn strictly_after(c: Cursor) -> sea_orm::sea_query::SimpleExpr {
-    let epoch = c.seq.epoch as i64;
-    let counter = c.seq.counter as i64;
-    let event_id = c.event_id.as_uuid();
-    Expr::col(bus_event::Column::Epoch)
-        .gt(epoch)
-        .or(Expr::col(bus_event::Column::Epoch)
-            .eq(epoch)
-            .and(Expr::col(bus_event::Column::Counter).gt(counter)))
-        .or(Expr::col(bus_event::Column::Epoch)
-            .eq(epoch)
-            .and(Expr::col(bus_event::Column::Counter).eq(counter))
-            .and(Expr::col(bus_event::Column::EventId).gt(event_id)))
+/// Rows whose kind is one of `kinds`.
+fn of_kinds(kinds: &[Kind]) -> sea_orm::sea_query::SimpleExpr {
+    bus_event::Column::Kind.is_in(kinds.iter().map(|kind| kind_to_text(*kind)))
 }
 
 impl SqliteDurableSink {
@@ -679,14 +619,12 @@ impl SqliteDurableSink {
     /// walks the whole range and no header JSON or payload leaves SQLite.
     async fn count_indexed(
         &self,
-        channel: RoomId,
-        after: Cursor,
-        through: Cursor,
+        range: HistoryRange<'_>,
         headers: &airc_core::HeaderFilter,
         exclude: Option<&airc_core::RuntimeSelf>,
         reads_derived: bool,
     ) -> Result<airc_core::HistoryCount, BusError> {
-        let mut rows = matching_rows(channel, after, through, headers);
+        let mut rows = matching_rows(range, headers);
         if reads_derived {
             // An owed row has no header rows yet, so a negated filter would count it falsely.
             rows = rows.filter(crate::derive::derived::<bus_event::Entity>());
@@ -715,15 +653,28 @@ impl SqliteDurableSink {
     }
 }
 
+/// `channel`'s newest cursor, its columns only.
+fn tip_row(channel: RoomId) -> sea_orm::Select<bus_event::Entity> {
+    bus_event::Entity::find()
+        .select_only()
+        .columns([
+            bus_event::Column::Epoch,
+            bus_event::Column::Counter,
+            bus_event::Column::EventId,
+        ])
+        .filter(bus_event::Column::RoomId.eq(channel.as_uuid()))
+        .order_by_desc(bus_event::Column::Epoch)
+        .order_by_desc(bus_event::Column::Counter)
+        .order_by_desc(bus_event::Column::EventId)
+}
+
 /// [`in_range`]'s rows whose headers match.
 fn matching_rows(
-    channel: RoomId,
-    after: Cursor,
-    through: Cursor,
+    range: HistoryRange<'_>,
     headers: &airc_core::HeaderFilter,
 ) -> sea_orm::Select<bus_event::Entity> {
     bus_event::Entity::find()
-        .filter(in_range(channel, after, through))
+        .filter(in_range(range))
         .filter(crate::header_query::predicate::<bus_event::Entity>(headers))
 }
 
@@ -731,9 +682,7 @@ fn matching_rows(
 /// cursor order (the last, for `tail`); with an addressee filter, one per
 /// branch ([`crate::event_table::addressee_branches`]).
 fn page_rows(
-    channel: RoomId,
-    after: Cursor,
-    through: Cursor,
+    range: HistoryRange<'_>,
     rule: airc_core::HistoryMatch<'_>,
     limit: u64,
     tail: bool,
@@ -743,7 +692,7 @@ fn page_rows(
     } else {
         sea_orm::Order::Asc
     };
-    let mut query = matching_rows(channel, after, through, rule.headers)
+    let mut query = matching_rows(range, rule.headers)
         .order_by(bus_event::Column::Epoch, order.clone())
         .order_by(bus_event::Column::Counter, order.clone())
         .order_by(bus_event::Column::EventId, order)
@@ -757,30 +706,12 @@ fn page_rows(
 /// A read-only connection to the store file at `path`: the typed filename (`?` and `#` in a path
 /// never become connection parameters), never created, waiting as long as the pool does, and no
 /// pragma that writes. The one shape for the sink's reader pool and `open_read_only_path`.
-fn read_only_options(path: &Path) -> sea_orm::sqlx::sqlite::SqliteConnectOptions {
+pub(crate) fn read_only_options(path: &Path) -> sea_orm::sqlx::sqlite::SqliteConnectOptions {
     sea_orm::sqlx::sqlite::SqliteConnectOptions::new()
         .filename(path)
         .read_only(true)
         .create_if_missing(false)
         .busy_timeout(POOL_ACQUIRE_TIMEOUT)
-}
-
-/// Shared by both reverse-paging legs ([`DurableSink::page_tail`],
-/// [`DurableSink::page_tail_of_kinds`]) so the ordering contract has
-/// exactly one home.
-fn strictly_before(c: Cursor) -> sea_orm::sea_query::SimpleExpr {
-    let epoch = c.seq.epoch as i64;
-    let counter = c.seq.counter as i64;
-    let event_id = c.event_id.as_uuid();
-    Expr::col(bus_event::Column::Epoch)
-        .lt(epoch)
-        .or(Expr::col(bus_event::Column::Epoch)
-            .eq(epoch)
-            .and(Expr::col(bus_event::Column::Counter).lt(counter)))
-        .or(Expr::col(bus_event::Column::Epoch)
-            .eq(epoch)
-            .and(Expr::col(bus_event::Column::Counter).eq(counter))
-            .and(Expr::col(bus_event::Column::EventId).lt(event_id)))
 }
 
 /// The rows this build can read: those of a kind it knows ([`Kind::ALL`]). Every read select carries it,

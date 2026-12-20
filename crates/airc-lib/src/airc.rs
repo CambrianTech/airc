@@ -369,6 +369,9 @@ pub(crate) struct AircInner {
     /// `Airc::accept_webrtc_offers` after a handshake completes.
     pub(crate) webrtc_channels:
         Mutex<HashMap<PeerId, airc_transport::webrtc_datachannel::WebRtcDataChannelAdapter>>,
+    /// WebRTC connection-setup messages carried by the account registry
+    /// (the cross-network rendezvous; see `webrtc_gist_signal`).
+    pub(crate) gist_signals: crate::webrtc_gist_signal::GistSignalState,
     /// Per-peer WebRTC ingest subscriber tasks. Mirrors the
     /// per-wire `subscribers` map but keyed by peer because each
     /// WebRTC DataChannel is its own transport instance.
@@ -756,6 +759,7 @@ impl Airc {
                 udp_subscriber: Mutex::new(None),
                 ice_config: std::sync::RwLock::new(crate::IceConfig::from_env()),
                 webrtc_channels: Mutex::new(HashMap::new()),
+                gist_signals: Default::default(),
                 webrtc_subscribers: Mutex::new(HashMap::new()),
                 webrtc_peer_connections: Mutex::new(HashMap::new()),
                 webrtc_incoming_track_handler: Mutex::new(None),
@@ -1699,6 +1703,7 @@ impl Airc {
             udp_subscriber: Mutex::new(None),
             ice_config: std::sync::RwLock::new(crate::IceConfig::from_env()),
             webrtc_channels: Mutex::new(HashMap::new()),
+            gist_signals: Default::default(),
             webrtc_subscribers: Mutex::new(HashMap::new()),
             webrtc_peer_connections: Mutex::new(HashMap::new()),
             webrtc_incoming_track_handler: Mutex::new(None),

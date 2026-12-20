@@ -31,7 +31,9 @@ pub(crate) fn render_feed_line(event: &TranscriptEvent) -> Option<String> {
     // this can never accidentally swallow a real System message (host eviction,
     // error) — those carry no stream header. Same suppression `alive` already
     // gets below, for the same reason: continuous churn the reader never acts on.
-    if event.headers.contains_key(airc_lib::HEADER_STREAM_ID) {
+    if event.headers.contains_key(airc_lib::HEADER_STREAM_ID)
+        || airc_lib::webrtc_signaling::carries_webrtc_signaling(&event.headers)
+    {
         return None;
     }
     let detail = body_detail(event.body.as_ref())?;

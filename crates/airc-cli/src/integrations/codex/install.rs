@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use super::config;
-use crate::integrations::agent_hook::settings::{self, ManagedHook, ManagedHooks};
+use crate::integrations::agent_hook::settings::{self, HookRun, ManagedHook, ManagedHooks};
 
 /// Codex's hooks in `hooks.json`.
 const CODEX_HOOKS: ManagedHooks = ManagedHooks {
@@ -12,11 +12,13 @@ const CODEX_HOOKS: ManagedHooks = ManagedHooks {
             event: "UserPromptSubmit",
             args: "codex-hook user-prompt-submit",
             matcher: None,
+            run: HookRun::Inline,
         },
         ManagedHook {
             event: "PostToolUse",
             args: "codex-hook post-tool-use",
             matcher: None,
+            run: HookRun::Inline,
         },
     ],
     status_message: Some("Checking AIRC inbox"),

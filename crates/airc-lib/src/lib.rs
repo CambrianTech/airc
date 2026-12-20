@@ -64,6 +64,7 @@ pub mod machine_lease;
 pub mod mesh_identity;
 mod messaging;
 pub mod nat_ice;
+mod peer_route;
 mod peers;
 pub mod publish;
 pub mod registry;
@@ -73,7 +74,9 @@ pub mod rendezvous;
 pub mod room;
 pub mod route;
 pub mod route_forwarder;
+pub mod route_source;
 pub mod router_bridge;
+mod router_port;
 pub mod runtime_dir;
 pub mod socket_path;
 pub mod store_admission;
@@ -85,8 +88,12 @@ mod time;
 mod transport;
 mod udp;
 mod webrtc;
+pub mod webrtc_gist_signal;
 pub mod webrtc_media;
+mod webrtc_path;
 pub mod webrtc_signaling;
+mod webrtc_trickle;
+mod webrtc_verdict;
 pub mod work;
 pub(crate) mod work_board_cache;
 pub mod work_manager;
@@ -138,7 +145,7 @@ pub use diagnostic_event_sink::{
     AircEventDiagnosticSink, RecentDiagnostics, HEADER_DIAG_CODE, HEADER_DIAG_COMPONENT,
     HEADER_DIAG_SEVERITY,
 };
-pub use nat_ice::IceConfig;
+pub use nat_ice::{IceBind, IceConfig};
 pub use rendezvous::{
     parse_rendezvous_dir, resolve_account_registry_store, GistRendezvous, RendezvousChoice,
     RendezvousConfigError, RENDEZVOUS_DIR_ENV,

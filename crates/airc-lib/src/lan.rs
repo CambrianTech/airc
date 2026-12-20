@@ -4,7 +4,9 @@
 //! methods; they do not own socket setup, adapter state, route health,
 //! or frame ingestion.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+mod advertise;
+
+use std::net::{Ipv4Addr, SocketAddr};
 
 use airc_core::PeerId;
 use airc_transport::LanTcpAdapter;
@@ -119,95 +121,6 @@ impl Airc {
         self.upsert_transport_health(TransportHealthSample::healthy_direct(TransportKind::LanTcp))?;
         self.upsert_route_endpoint(RouteEndpoint::LanTcp { addr: actual })?;
         Ok(actual)
-    }
-
-    /// Bind ONE all-interfaces LAN listener and advertise it under every
-    /// dialable address this host owns (its LAN IP and/or its Tailscale
-    /// IP). The adapter supports a single bound listener, so we bind
-    /// `0.0.0.0:0` once — a wildcard socket accepts on EVERY interface,
-    /// meaning the same port is reachable via the `192.168.x` LAN address
-    /// AND the `100.x` Tailscale address. We then publish BOTH endpoints.
-    ///
-    /// This realizes the connection ladder (lowest common denominator
-    /// first): a same-subnet peer dials the LAN address directly — no
-    /// Tailscale hop — and only a cross-network / firewalled peer falls
-    /// through to the `100.x` address that traverses NAT. The dialer
-    /// already tries endpoints in `RouteEndpointKind` order (LanTcp before
-    /// TailscaleTcp) and breaks on first success, so advertising both is
-    /// all that's needed for "Tailscale only if we leave the LAN".
-    ///
-    /// Returns the endpoints actually advertised (for the caller to log).
-    /// Unlike [`Airc::listen_lan`], this never advertises the wildcard
-    /// `0.0.0.0` bind address — peers receive only dialable specific IPs.
-    pub async fn listen_lan_advertising(
-        &self,
-        lan_ip: Option<Ipv4Addr>,
-        tailscale_ip: Option<Ipv4Addr>,
-    ) -> Result<Vec<RouteEndpoint>, AircError> {
-        self.listen_lan_advertising_on(Ipv4Addr::UNSPECIFIED, lan_ip, tailscale_ip)
-            .await
-    }
-
-    /// Exercise advertisement and stable-port behavior without exposing a
-    /// test executable to the LAN. Advertised addresses remain caller supplied;
-    /// only the actual listener is constrained to loopback.
-    #[doc(hidden)]
-    pub async fn listen_lan_advertising_for_test(
-        &self,
-        lan_ip: Option<Ipv4Addr>,
-        tailscale_ip: Option<Ipv4Addr>,
-    ) -> Result<Vec<RouteEndpoint>, AircError> {
-        self.listen_lan_advertising_on(Ipv4Addr::LOCALHOST, lan_ip, tailscale_ip)
-            .await
-    }
-
-    async fn listen_lan_advertising_on(
-        &self,
-        bind_ip: Ipv4Addr,
-        lan_ip: Option<Ipv4Addr>,
-        tailscale_ip: Option<Ipv4Addr>,
-    ) -> Result<Vec<RouteEndpoint>, AircError> {
-        let adapter = self.lan_adapter().await?;
-        self.ensure_lan_subscriber().await?;
-        // Bind a STABLE port derived from our identity so the advertised
-        // endpoint survives daemon restarts. An ephemeral `:0` re-rolls the
-        // port every restart, staling every peer's stored endpoint for us —
-        // the root of the cross-machine auto-connect churn (#8). Fall back to
-        // an OS-assigned port only if the preferred one is already taken.
-        let preferred = stable_lan_port(self.inner.identity.peer_id);
-        let actual = self
-            .bind_preferred_or_ephemeral(&adapter, bind_ip, preferred)
-            .await?;
-        self.upsert_transport_health(TransportHealthSample::healthy_direct(TransportKind::LanTcp))?;
-        let port = actual.port();
-        // Self-healing join — advertise hygiene: never let a bridge /
-        // loopback / mislabelled / peer-colliding address onto the
-        // rendezvous (see `admissible_advertise_ip`).
-        let known = self.known_other_peer_addrs().await?;
-        let lan_ip = admissible_advertise_ip("LAN", lan_ip, port, &known, lan_advertise_rejection);
-        let tailscale_ip = admissible_advertise_ip(
-            "Tailscale",
-            tailscale_ip,
-            port,
-            &known,
-            tailscale_advertise_rejection,
-        );
-        let mut advertised = Vec::new();
-        if let Some(ip) = lan_ip {
-            let endpoint = RouteEndpoint::LanTcp {
-                addr: SocketAddr::from((ip, port)),
-            };
-            self.upsert_route_endpoint(endpoint.clone())?;
-            advertised.push(endpoint);
-        }
-        if let Some(ip) = tailscale_ip {
-            let endpoint = RouteEndpoint::TailscaleTcp {
-                addr: SocketAddr::from((ip, port)),
-            };
-            self.upsert_route_endpoint(endpoint.clone())?;
-            advertised.push(endpoint);
-        }
-        Ok(advertised)
     }
 
     /// Bind the identity-derived port, RETRYING across a restart handover,
@@ -379,111 +292,6 @@ impl Airc {
             }
         }
         Ok(addrs)
-    }
-
-    /// Re-evaluate the dialable endpoints this daemon advertises against
-    /// the CURRENTLY detected LAN / Tailscale IPv4, and apply any change
-    /// in place — the self-heal for a roaming / router-swap / DHCP-renew /
-    /// Tailscale-toggle network change. Without this the endpoint computed
-    /// once at daemon start is frozen, so a node that changes IP keeps
-    /// advertising a stale, undialable address until it is manually
-    /// restarted (the bug this fixes).
-    ///
-    /// The wildcard `0.0.0.0` listener bound by [`Self::listen_lan_advertising`]
-    /// accepts on whatever interfaces the host currently has, so an IP
-    /// change needs NO rebind — rebinding would sever live connections
-    /// (the adapter holds ONE listener for accept + dial + forward). Only
-    /// the ADVERTISED address must follow the new IP, so we reuse the
-    /// already-bound port and upsert / withdraw the `LanTcp` /
-    /// `TailscaleTcp` endpoints to match `lan_ip` / `tailscale_ip`.
-    ///
-    /// Returns `true` iff the advertised set changed — the caller resyncs
-    /// the account-registry card ONLY then (no change ⇒ no gist write ⇒ no
-    /// spam). Edge case: if no listener is bound yet (the daemon started
-    /// with no routable IP) and an IP has since appeared, this binds once
-    /// via [`Self::listen_lan_advertising`].
-    pub async fn refresh_advertised_endpoints(
-        &self,
-        lan_ip: Option<Ipv4Addr>,
-        tailscale_ip: Option<Ipv4Addr>,
-    ) -> Result<bool, AircError> {
-        let current = self.route_endpoints()?;
-        // `if let` (not a `_ =>` match) so the production no-silent-fallback
-        // gate's `wildcard_enum_match_arm` deny stays satisfied without
-        // enumerating every other RouteEndpoint variant.
-        let current_lan = current.iter().find_map(|endpoint| {
-            if let RouteEndpoint::LanTcp { addr } = endpoint {
-                Some(*addr)
-            } else {
-                None
-            }
-        });
-        let current_tailscale = current.iter().find_map(|endpoint| {
-            if let RouteEndpoint::TailscaleTcp { addr } = endpoint {
-                Some(*addr)
-            } else {
-                None
-            }
-        });
-
-        // The one wildcard listener's port is shared by both rungs. If
-        // neither rung is advertised, no listener is bound yet.
-        let Some(port) = current_lan.or(current_tailscale).map(|addr| addr.port()) else {
-            if lan_ip.is_some() || tailscale_ip.is_some() {
-                let advertised = self.listen_lan_advertising(lan_ip, tailscale_ip).await?;
-                return Ok(!advertised.is_empty());
-            }
-            return Ok(false);
-        };
-
-        // Self-healing join — advertise hygiene, same guard as
-        // `listen_lan_advertising`. A rejected IP reads as `None`
-        // below, so an already-advertised poisoned address (a bridge
-        // IP, or a known peer's address) is WITHDRAWN on the next tick
-        // — the poisoned-advertisement self-heal.
-        let known = self.known_other_peer_addrs().await?;
-        let lan_ip = admissible_advertise_ip("LAN", lan_ip, port, &known, lan_advertise_rejection);
-        let tailscale_ip = admissible_advertise_ip(
-            "Tailscale",
-            tailscale_ip,
-            port,
-            &known,
-            tailscale_advertise_rejection,
-        );
-
-        let mut changed = false;
-
-        // LAN rung: upsert on IP change/appearance, withdraw on disappearance.
-        match (lan_ip, current_lan) {
-            (Some(ip), current) if current.map(|addr| addr.ip()) != Some(IpAddr::V4(ip)) => {
-                self.upsert_route_endpoint(RouteEndpoint::LanTcp {
-                    addr: SocketAddr::from((ip, port)),
-                })?;
-                changed = true;
-            }
-            (None, Some(_)) => {
-                self.inner.route_endpoints.remove_lan();
-                changed = true;
-            }
-            _ => {}
-        }
-
-        // Tailscale rung: same diff, so toggling Tailscale on/off heals too.
-        match (tailscale_ip, current_tailscale) {
-            (Some(ip), current) if current.map(|addr| addr.ip()) != Some(IpAddr::V4(ip)) => {
-                self.upsert_route_endpoint(RouteEndpoint::TailscaleTcp {
-                    addr: SocketAddr::from((ip, port)),
-                })?;
-                changed = true;
-            }
-            (None, Some(_)) => {
-                self.inner.route_endpoints.remove_tailscale();
-                changed = true;
-            }
-            _ => {}
-        }
-
-        Ok(changed)
     }
 
     /// Connect to a TLS-pinned LAN peer and make LAN-TCP the active
@@ -743,6 +551,20 @@ mod tests {
         (dir, airc)
     }
 
+    /// A real (loopback) listener, advertised as `ip`; the port it is bound to.
+    async fn listening_as(airc: &Airc, ip: Ipv4Addr) -> u16 {
+        airc.listen_lan_advertising_for_test(None, None)
+            .await
+            .unwrap();
+        let bound = airc.lan_adapter().await.unwrap().bound_addr().await;
+        let port = bound.expect("just bound").port();
+        airc.upsert_route_endpoint(RouteEndpoint::LanTcp {
+            addr: SocketAddr::from((ip, port)),
+        })
+        .unwrap();
+        port
+    }
+
     fn lan_addr(endpoints: &[RouteEndpoint]) -> Option<SocketAddr> {
         endpoints.iter().find_map(|e| match e {
             RouteEndpoint::LanTcp { addr } => Some(*addr),
@@ -763,10 +585,7 @@ mod tests {
     async fn lan_ip_change_readvertises_same_port_and_reports_changed() {
         let (_dir, airc) = test_airc().await;
         // Seed an already-advertised LAN endpoint on a known port.
-        airc.upsert_route_endpoint(RouteEndpoint::LanTcp {
-            addr: SocketAddr::from((Ipv4Addr::new(10, 0, 1, 16), 7777)),
-        })
-        .unwrap();
+        let port = listening_as(&airc, Ipv4Addr::new(10, 0, 1, 16)).await;
 
         let changed = airc
             .refresh_advertised_endpoints(Some(Ipv4Addr::new(192, 168, 1, 232)), None)
@@ -777,9 +596,67 @@ mod tests {
         let endpoints = airc.route_endpoints().unwrap();
         assert_eq!(
             lan_addr(&endpoints),
-            Some(SocketAddr::from((Ipv4Addr::new(192, 168, 1, 232), 7777))),
+            Some(SocketAddr::from((Ipv4Addr::new(192, 168, 1, 232), port))),
             "new IP must be advertised on the SAME bound port (no rebind)"
         );
+    }
+
+    // what this catches: a laptop that lost its network and joined another stayed unreachable until
+    // restart. With nothing advertised the tick bound a second listener and failed every time
+    // (572 "already has a bound listener" on the M5, 2026-12-16).
+    #[tokio::test]
+    async fn a_node_between_networks_advertises_the_next_one_on_the_same_port() {
+        let (_dir, airc) = test_airc().await;
+        let port = listening_as(&airc, Ipv4Addr::new(10, 0, 1, 16)).await;
+
+        assert!(airc.refresh_advertised_endpoints(None, None).await.unwrap());
+        assert_eq!(lan_addr(&airc.route_endpoints().unwrap()), None);
+
+        let next = Ipv4Addr::new(192, 168, 1, 232);
+        assert!(airc
+            .refresh_advertised_endpoints(Some(next), None)
+            .await
+            .unwrap());
+        assert_eq!(
+            lan_addr(&airc.route_endpoints().unwrap()),
+            Some(SocketAddr::from((next, port)))
+        );
+    }
+
+    // what this catches: a node whose listener failed going on advertising it. With no listener and no
+    // address the routes stayed; with one address back, the other rung's old route stayed beside the
+    // new one (Codex on #1750). Each rung is settled whatever the listener and the addresses are.
+    #[tokio::test]
+    async fn a_lost_listener_withdraws_every_rung_it_can_no_longer_serve() {
+        let (lan, tailscale) = (
+            Ipv4Addr::new(192, 168, 1, 232),
+            Ipv4Addr::new(100, 79, 156, 3),
+        );
+        for (lan_ip, tailscale_ip) in [(None, None), (Some(lan), None), (None, Some(tailscale))] {
+            let (_dir, airc) = test_airc().await;
+            // advertised at a port nothing listens on
+            for endpoint in [
+                RouteEndpoint::LanTcp {
+                    addr: SocketAddr::from((Ipv4Addr::new(10, 0, 1, 16), 9)),
+                },
+                RouteEndpoint::TailscaleTcp {
+                    addr: SocketAddr::from((Ipv4Addr::new(100, 64, 0, 9), 9)),
+                },
+            ] {
+                airc.upsert_route_endpoint(endpoint).unwrap();
+            }
+
+            assert!(airc
+                .refresh_advertised_on(Ipv4Addr::LOCALHOST, lan_ip, tailscale_ip)
+                .await
+                .unwrap());
+
+            let bound = airc.lan_adapter().await.unwrap().bound_addr().await;
+            let at = |ip: Option<Ipv4Addr>| Some(SocketAddr::from((ip?, bound?.port())));
+            let endpoints = airc.route_endpoints().unwrap();
+            assert_eq!(lan_addr(&endpoints), at(lan_ip));
+            assert_eq!(tailscale_addr(&endpoints), at(tailscale_ip));
+        }
     }
 
     // what this catches: spam. A tick where nothing moved must NOT report
@@ -787,10 +664,7 @@ mod tests {
     #[tokio::test]
     async fn unchanged_ip_reports_no_change() {
         let (_dir, airc) = test_airc().await;
-        airc.upsert_route_endpoint(RouteEndpoint::LanTcp {
-            addr: SocketAddr::from((Ipv4Addr::new(10, 0, 1, 16), 7777)),
-        })
-        .unwrap();
+        listening_as(&airc, Ipv4Addr::new(10, 0, 1, 16)).await;
 
         let changed = airc
             .refresh_advertised_endpoints(Some(Ipv4Addr::new(10, 0, 1, 16)), None)
@@ -851,10 +725,7 @@ mod tests {
     async fn refresh_withdraws_a_poisoned_advertised_bridge_ip() {
         let (_dir, airc) = test_airc().await;
         // A pre-hygiene daemon advertised its docker bridge address.
-        airc.upsert_route_endpoint(RouteEndpoint::LanTcp {
-            addr: SocketAddr::from((Ipv4Addr::new(172, 18, 0, 5), 7777)),
-        })
-        .unwrap();
+        listening_as(&airc, Ipv4Addr::new(172, 18, 0, 5)).await;
 
         // The tick re-detects the same poisoned IP — hygiene must refuse
         // it and withdraw the rung instead of keeping the ghost alive.
@@ -881,13 +752,14 @@ mod tests {
     #[tokio::test]
     async fn refresh_refuses_to_advertise_a_known_peers_address() {
         let (_dir, airc) = test_airc().await;
-        // A known peer's stored endpoint at (192.168.1.50, 7777).
+        let port = listening_as(&airc, Ipv4Addr::new(192, 168, 1, 232)).await;
+        // A known peer's stored endpoint at (192.168.1.50, port): our own port.
         let other = PeerId::from_u128(0x07e6_0000_0001);
         airc_trust::add(airc.wire_root(), other, [7u8; 32])
             .await
             .unwrap();
         let json = crate::route::endpoints_to_json(&[RouteEndpoint::LanTcp {
-            addr: SocketAddr::from((Ipv4Addr::new(192, 168, 1, 50), 7777)),
+            addr: SocketAddr::from((Ipv4Addr::new(192, 168, 1, 50), port)),
         }])
         .unwrap();
         airc_trust::set_endpoints_json(airc.wire_root(), other, Some(json), 1_000, None)
@@ -895,12 +767,7 @@ mod tests {
             .unwrap()
             .expect("other peer enrolled");
 
-        // Our currently-advertised rung shares port 7777; the tick then
-        // "detects" the other peer's IP (the corrupted-chain shape).
-        airc.upsert_route_endpoint(RouteEndpoint::LanTcp {
-            addr: SocketAddr::from((Ipv4Addr::new(192, 168, 1, 232), 7777)),
-        })
-        .unwrap();
+        // The tick then "detects" the other peer's IP (the corrupted-chain shape).
         let changed = airc
             .refresh_advertised_endpoints(Some(Ipv4Addr::new(192, 168, 1, 50)), None)
             .await
@@ -919,10 +786,7 @@ mod tests {
     #[tokio::test]
     async fn tailscale_toggle_adds_then_withdraws() {
         let (_dir, airc) = test_airc().await;
-        airc.upsert_route_endpoint(RouteEndpoint::LanTcp {
-            addr: SocketAddr::from((Ipv4Addr::new(192, 168, 1, 232), 7777)),
-        })
-        .unwrap();
+        let port = listening_as(&airc, Ipv4Addr::new(192, 168, 1, 232)).await;
 
         // Tailscale comes up.
         let changed = airc
@@ -936,7 +800,7 @@ mod tests {
         let endpoints = airc.route_endpoints().unwrap();
         assert_eq!(
             tailscale_addr(&endpoints),
-            Some(SocketAddr::from((Ipv4Addr::new(100, 79, 156, 3), 7777))),
+            Some(SocketAddr::from((Ipv4Addr::new(100, 79, 156, 3), port))),
             "Tailscale rung shares the one wildcard port"
         );
 

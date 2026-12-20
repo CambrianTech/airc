@@ -542,6 +542,14 @@ pub enum Command {
         /// daemon through the maintenance handoff, without rebuilding.
         #[arg(long, conflicts_with = "auto")]
         adopt_installed: bool,
+        /// Take a deploy hold on this build SHA: prevents auto-update
+        /// from replacing it until released or expired. Pass the exact
+        /// 40-character commit SHA you are testing.
+        #[arg(long)]
+        hold_build: Option<String>,
+        /// Release any active deploy hold, allowing updates to proceed.
+        #[arg(long, conflicts_with = "hold_build")]
+        release_hold: bool,
     },
 
     /// Give an event store file's freelist back to the filesystem: the one full rebuild a legacy
@@ -700,6 +708,26 @@ mod tests {
         }
         assert!(Cli::try_parse_from(["airc", "msg", "--to", "two words", "hello"]).is_err());
         assert!(Cli::try_parse_from(["airc", "msg", "--to", "@", "hello"]).is_err());
+    }
+    #[test]
+    fn auto_and_adopt_installed_conflict_at_parse_time() {
+        use super::Cli;
+        use clap::Parser;
+        // Card 1f57c758: #1713's flag insertion left adopt_installed as a bare
+        // #[arg(long)], so `--auto --adopt-installed` was accepted where clap
+        // previously refused it and dispatch silently preferred adopt. The
+        // restored conflicts_with pins the refusal in both orders; each single
+        // flag remains valid on its own. (clap kebab-cases field names: the
+        // wire flags are --adopt-installed / --hold-build.)
+        assert!(Cli::try_parse_from(["airc", "update", "--auto", "--adopt-installed"]).is_err());
+        assert!(Cli::try_parse_from(["airc", "update", "--adopt-installed", "--auto"]).is_err());
+        assert!(Cli::try_parse_from(["airc", "update", "--auto"]).is_ok());
+        let solo = Cli::try_parse_from(["airc", "update", "--adopt-installed"]);
+        assert!(
+            solo.is_ok(),
+            "solo --adopt-installed must parse: {}",
+            solo.unwrap_err()
+        );
     }
     #[test]
     fn home_and_here_conflict_at_parse_time() {

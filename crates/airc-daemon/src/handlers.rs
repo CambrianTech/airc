@@ -58,9 +58,7 @@ pub async fn dispatch(state: Arc<DaemonState>, request: Request) -> Response {
                 build_commit: state.runtime.build_commit.clone(),
                 build_branch: state.runtime.build_branch.clone(),
                 executable: state.runtime.executable.clone(),
-                connected_lan_peers: state
-                    .connected_lan_peers
-                    .load(std::sync::atomic::Ordering::Relaxed),
+                live_peers: Some(*state.live_peers.borrow()),
                 connections: Some(state.connections.load(std::sync::atomic::Ordering::Relaxed)),
                 channel_count: Some(retained.channel_count),
                 ring_entries_total: Some(retained.ring_entries_total),
@@ -608,9 +606,7 @@ async fn handle_scan_inbox(
     let page = match state
         .router
         .matching_history(
-            request.channel,
-            after,
-            through,
+            airc_bus::HistoryRange::new(request.channel, after, through),
             airc_core::HistoryMatch {
                 headers: &request.headers,
                 addressed_to: request.addressed_to,
@@ -645,9 +641,7 @@ async fn handle_count_inbox(
     match state
         .router
         .count_matching(
-            request.channel,
-            after,
-            through,
+            airc_bus::HistoryRange::new(request.channel, after, through),
             &request.headers,
             request.exclude_self.as_ref(),
         )

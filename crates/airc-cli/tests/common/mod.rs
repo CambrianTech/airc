@@ -31,6 +31,10 @@ pub struct DaemonTempDir {
     // daemons are reaped while their home still exists, then TempDir
     // deletes the tree.
     dir: tempfile::TempDir,
+    /// What a test is handed, inside `dir`. A home's daemon socket is placed beside the home, so that
+    /// sibling scopes share one daemon; a home directly in the system temp dir would share it with
+    /// every other test there (Windows, 2026-12-17: `identity_commands` failed 2 parallel runs in 4).
+    home: std::path::PathBuf,
     preserve_on_panic: bool,
 }
 
@@ -49,8 +53,12 @@ pub struct DaemonTempDir {
 pub fn daemon_tempdir() -> DaemonTempDir {
     // Inherited by every child the test spawns.
     std::env::set_var("AIRC_NO_STALENESS", "1");
+    let dir = tempfile::TempDir::new().expect("create guarded tempdir");
+    let home = dir.path().join("home");
+    std::fs::create_dir(&home).expect("create the home inside the guarded tempdir");
     DaemonTempDir {
-        dir: tempfile::TempDir::new().expect("create guarded tempdir"),
+        dir,
+        home,
         preserve_on_panic: false,
     }
 }
@@ -63,7 +71,7 @@ impl DaemonTempDir {
     }
 
     pub fn path(&self) -> &Path {
-        self.dir.path()
+        &self.home
     }
 }
 

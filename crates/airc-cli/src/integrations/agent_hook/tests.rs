@@ -67,6 +67,26 @@ fn a_read_receipt_is_a_read_line_not_an_unread_message() {
     assert!(both.starts_with("AIRC: 1 unread") && both.ends_with(&alone), "{both}");
 }
 
+// what this catches: a mesh-carried WebRTC answer, forwarded by LAN peers, put an ICE password in
+// other agents' hooks about once a minute (Cormac, IntelMac, 2026-12-15). Setup traffic is never
+// correspondence: out of the digest and the feed, still in raw output.
+#[test]
+fn webrtc_setup_never_reaches_a_digest_or_the_feed() {
+    let mut answer = event(Body::Json(
+        json!({"kind":"answer","session_id":"2b9f399f-5fe7-4d18-ac57-e75a1bd0abde","sdp":"a=ice-pwd:secret"}),
+    ));
+    answer.headers.insert(
+        airc_lib::webrtc_signaling::HEADER_WEBRTC_SIGNALING_KIND.into(),
+        "answer".into(),
+    );
+    let events = vec![answer.clone(), event(Body::text("review the current head"))];
+    let digest = render_digest(&events, 2, "codex-hook");
+    assert!(digest.contains("review the current head"));
+    assert!(!digest.contains("ice-pwd"));
+    assert!(crate::event_render::render_feed_line(&answer).is_none());
+    assert!(render_raw(&events).contains("ice-pwd"));
+}
+
 // what this catches: the adapters differ only in their verb; a session's cursor
 // is named by its runtime client, and Codex keeps its existing checkpoint names.
 #[test]
@@ -274,11 +294,11 @@ async fn backlog_is_one_summary_then_only_new_events() {
     )
     .unwrap();
     assert!(context.starts_with(
-        "AIRC: 44 earlier events from before this session attached (1970-01-01T00:00Z to 1970-01-01T00:00Z); the newest 8 follow"
+        "AIRC: 44 earlier events from before this session attached (1970-01-01T00:00Z to 1970-01-01T00:00Z) not replayed"
     ), "{context}");
     assert!(context.contains("fresh-first") && context.contains("fresh-second"));
-    // The newest page of the room (as a channel opens), never the older 36.
-    assert_eq!(context.matches("old instruction").count(), 8, "{context}");
+    // regression for card b8132290: history is counted, never replayed.
+    assert_eq!(context.matches("old instruction").count(), 0, "{context}");
     assert!(!context.contains("hidden self"));
     assert!(!context.contains("excluded presence"));
     drop(turn); // output failure: no acknowledgment, the same context is due again
@@ -350,19 +370,9 @@ async fn a_direct_request_before_attach_is_shown_while_room_history_is_one_line(
         "{context}"
     );
     assert!(context.contains("AIRC: 501 earlier events"), "{context}");
-    // One bounded read of the newest page (8 events): the direct request is one of
-    // them and shows in its own section, so 7 room events follow the count.
-    assert!(context.contains("the newest 7 follow"), "{context}");
-    let shows = |body: &str| {
-        context
-            .lines()
-            .any(|line| line.ends_with(&format!(": {body}")))
-    };
-    assert!(shows("old-room-500") && shows("old-room-494"), "{context}");
-    assert!(
-        !shows("old-room-493"),
-        "the older 493 are counted, not shown: {context}"
-    );
+    // regression for card b8132290: the direct request shows in its own section; the
+    // 500 room events are counted, none replayed (not even the newest).
+    assert!(!context.contains("old-room-"), "{context}");
     let shown = format!(
         "[{}]: please review #1617",
         super::render::original_time(two_minutes_ago)
@@ -416,11 +426,6 @@ async fn leading_at_names_address_pre_attach_history_and_mid_sentence_names_do_n
         [1],
         "only my leading name addresses me"
     );
-    assert_eq!(
-        lamports(&summary.recent),
-        [2, 3],
-        "the rest is room history, shown whole"
-    );
     let text = super::render::history_section(&summary).unwrap();
     assert!(text.contains("please rebase"), "{text}");
     assert!(text.contains("AIRC: 3 earlier events"), "{text}");
@@ -431,11 +436,6 @@ async fn leading_at_names_address_pre_attach_history_and_mid_sentence_names_do_n
             lamports(&summary.addressed),
             [2],
             "{name}: both leading names address"
-        );
-        assert_eq!(
-            lamports(&summary.recent),
-            [1, 3],
-            "{name}: mid-sentence is not addressed"
         );
     }
 }
@@ -535,11 +535,6 @@ async fn burst_larger_than_a_turn_becomes_bounded_history_and_keeps_its_requests
             settlement: airc_core::Settlement::Settled,
         },
         "the represented range, exactly"
-    );
-    assert_eq!(
-        summary.recent.last().map(|e| e.lamport),
-        Some(9),
-        "newest ambient shown"
     );
     assert_eq!(lamports(&summary.addressed), [6, 3]);
     assert!(summary.addressed_complete);

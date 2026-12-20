@@ -7,16 +7,16 @@
 //! turn, oldest first, so a scope with months of backlog emitted months-old chat on
 //! every hook call and never drained (card ba22c72c, the M5 on 2026-10-26). Now a
 //! turn opens it the way a chat client opens a channel: the store's count of the
-//! range with its original times, and the newest page of room events whole, once
-//! ([`AgentDeliveryTurn::history_summary`]). Requests addressed to this identity
+//! range with its original times, once, and no event of it replayed
+//! ([`AgentDeliveryTurn::history_summary`]; card b8132290). Requests addressed to this identity
 //! page on later turns until every one is shown, and only then does the range
 //! settle. The history itself stays durable for `airc inbox`.
 //!
 //! Live delivery is oldest first, but only within what one turn can read. A
 //! consumer further behind than one turn re-attaches at the present
 //! (`prepare_delivery_owned`, the one owner of that decision): what it missed is
-//! deliberately presented as bounded history (the count with its times, the
-//! newest page whole, and every addressed request until emitted) instead of
+//! deliberately presented as bounded history (the count with its times and every
+//! addressed request until emitted) instead of
 //! being replayed in ambient live order. The re-attach never moves `live`, the
 //! delivery proof: nothing it reclassified was shown.
 use crate::{Airc, AircError, EventFilter, EventScan};

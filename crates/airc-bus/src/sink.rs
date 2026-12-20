@@ -19,6 +19,7 @@ use airc_core::RoomId;
 
 use crate::envelope::{Cursor, Envelope, Kind};
 use crate::error::Result;
+use crate::history_range::HistoryRange;
 
 /// The durable event tier. `append` persists one `Durable` envelope; `page`
 /// returns events strictly *after* a cursor for cold/deep replay past the ring
@@ -57,20 +58,18 @@ pub trait DurableSink: Send + Sync {
     /// `from_cursor`, in total order. `from_cursor == None` means "from the
     /// beginning of the channel." This is the deep-replay leg of the cursor
     /// contract (§3.5).
-    /// Matching durable rows within a fixed inclusive snapshot, filtered before
+    /// Matching durable rows of `range` (a fixed inclusive snapshot), filtered before
     /// LIMIT by headers and, when `rule.addressed_to` is set, by addressee, with the page's
     /// [`airc_core::Settlement`]. A sink without this capability must refuse, never emulate
     /// with an unbounded scan.
     async fn page_matching(
         &self,
-        channel: RoomId,
-        after: Cursor,
-        through: Cursor,
+        range: HistoryRange<'_>,
         rule: airc_core::HistoryMatch<'_>,
         limit: usize,
         tail: bool,
     ) -> Result<airc_core::HistoryPage<Envelope>> {
-        let _ = (channel, after, through, rule, limit, tail);
+        let _ = (range, rule, limit, tail);
         Err(crate::BusError::Sink(
             "filtered history unsupported by sink".into(),
         ))
@@ -82,13 +81,11 @@ pub trait DurableSink: Send + Sync {
     /// with a scan.
     async fn count_matching(
         &self,
-        channel: RoomId,
-        after: Cursor,
-        through: Cursor,
+        range: HistoryRange<'_>,
         headers: &airc_core::HeaderFilter,
         exclude: Option<&airc_core::RuntimeSelf>,
     ) -> Result<airc_core::HistoryCount> {
-        let _ = (channel, after, through, headers, exclude);
+        let _ = (range, headers, exclude);
         Err(crate::BusError::Sink(
             "history count unsupported by sink".into(),
         ))
@@ -273,18 +270,18 @@ impl DurableSink for InMemoryDurableSink {
 
     async fn count_matching(
         &self,
-        channel: RoomId,
-        after: Cursor,
-        through: Cursor,
+        range: HistoryRange<'_>,
         headers: &airc_core::HeaderFilter,
         exclude: Option<&airc_core::RuntimeSelf>,
     ) -> Result<airc_core::HistoryCount> {
         let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         Ok(crate::matched::count(
-            guard.events.get(&channel.0.as_u128()).into_iter().flatten(),
-            channel,
-            after,
-            through,
+            guard
+                .events
+                .get(&range.channel.0.as_u128())
+                .into_iter()
+                .flatten(),
+            range,
             headers,
             exclude,
         ))
@@ -292,9 +289,7 @@ impl DurableSink for InMemoryDurableSink {
 
     async fn page_matching(
         &self,
-        channel: RoomId,
-        after: Cursor,
-        through: Cursor,
+        range: HistoryRange<'_>,
         rule: airc_core::HistoryMatch<'_>,
         limit: usize,
         tail: bool,
@@ -303,10 +298,12 @@ impl DurableSink for InMemoryDurableSink {
         // Matched on demand from each envelope: nothing here is ever owed.
         Ok(airc_core::HistoryPage {
             rows: crate::matched::page(
-                guard.events.get(&channel.0.as_u128()).into_iter().flatten(),
-                channel,
-                after,
-                through,
+                guard
+                    .events
+                    .get(&range.channel.0.as_u128())
+                    .into_iter()
+                    .flatten(),
+                range,
                 rule,
                 limit,
                 tail,
