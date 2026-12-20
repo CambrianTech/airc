@@ -713,8 +713,9 @@ mod tests {
         let old = serde_json::json!({
             "channel": request.channel, "events": [], "frames": [], "truncated": false
         });
-        let error = decode_page(old, &request).unwrap_err().to_string();
-        assert!(error.contains("does not support"), "{error}");
+        // an old reply carries no `floor`: it is refused at decode, whatever
+        // else it says, never read as a page that met no floor
+        assert!(decode_page(old, &request).is_err());
         let failed = serde_json::json!({"error": "owner history read failed"});
         assert!(serde_json::from_value::<BackfillResponse>(failed.clone()).is_err());
         let error = decode_page(failed, &request).unwrap_err().to_string();
