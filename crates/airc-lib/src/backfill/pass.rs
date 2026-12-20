@@ -465,7 +465,7 @@ impl Airc {
                 target: "airc::backfill",
                 %peer,
                 %error,
-                rooms = channels.len(),
+                rooms = pending.len(),
                 "no addressed session with the peer; its rooms wait for one"
             );
             return PassEnd::Suspended;
