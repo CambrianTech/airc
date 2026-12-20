@@ -177,24 +177,41 @@ pub(super) fn render_digest<'a>(
     lines.join("\n")
 }
 
-/// A read receipt for the sender (card bc947b16): who was shown which of its messages, when.
+/// A receipt for the sender (card bc947b16): what its reader's side reports of one of its messages, said as
+/// what that kind attests and no more. Only `Read` means its reader was shown it; `Delivered` is the reader's
+/// transport and `Applied` its consumer. The time is the receipt's own (when it was made; its publication may
+/// lag). A payload naming another peer than the one that sent it attests nothing and is reported as that.
 fn read_line(event: &TranscriptEvent) -> String {
-    let at = original_time(event.occurred_at_ms);
-    match event.body.as_ref() {
+    let sender = event.peer_id;
+    let receipt = match event.body.as_ref() {
         Some(airc_core::Body::Binary(bytes)) => match airc_core::Receipt::decode(bytes) {
-            Ok(receipt) => format!(
-                "AIRC read: {} was shown {} [{at}]",
-                event.peer_id, receipt.event_id
-            ),
-            Err(error) => format!(
-                "AIRC read: {} sent a receipt this build cannot read ({error}) [{at}]",
-                event.peer_id
-            ),
+            Ok(receipt) => receipt,
+            Err(error) => {
+                let at = original_time(event.occurred_at_ms);
+                return format!(
+                    "AIRC receipt: {sender} sent one this build cannot read ({error}) [{at}]"
+                );
+            }
         },
-        Some(_) | None => format!(
-            "AIRC read: {} sent a receipt with no receipt payload [{at}]",
-            event.peer_id
-        ),
+        Some(_) | None => {
+            let at = original_time(event.occurred_at_ms);
+            return format!("AIRC receipt: {sender} sent one with no receipt payload [{at}]");
+        }
+    };
+    let at = original_time(receipt.received_at_ms);
+    let of = receipt.event_id;
+    if receipt.peer_id != sender {
+        return format!(
+            "AIRC receipt: {sender} sent one for {of} in the name of {}; it attests nothing [{at}]",
+            receipt.peer_id
+        );
+    }
+    match receipt.kind {
+        airc_core::ReceiptKind::Read => format!("AIRC read: {sender} was shown {of} [{at}]"),
+        airc_core::ReceiptKind::Delivered => {
+            format!("AIRC delivered: {sender}'s node accepted {of}; not yet shown [{at}]")
+        }
+        airc_core::ReceiptKind::Applied => format!("AIRC applied: {sender} applied {of} [{at}]"),
     }
 }
 
