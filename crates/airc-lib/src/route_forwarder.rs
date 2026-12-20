@@ -84,6 +84,9 @@ use tokio::sync::mpsc;
 
 use crate::route::delivery_ledger::DeliveryLedger;
 use crate::Airc;
+use backfill_owner::request_backfill;
+
+mod backfill_owner;
 
 /// Tunables for a [`RoutedForwarder`]. Defaults fit the production
 /// daemon; tests shrink the queues/timeouts to make saturation and
@@ -102,6 +105,10 @@ pub struct RoutedForwarderConfig {
     pub max_attempts: u32,
     /// Pause between attempts.
     pub retry_backoff: Duration,
+    /// How long a backfill pass waits on its peer: for the one addressed
+    /// handshake, and for each page's reply. A peer that does not answer in it
+    /// costs the pass this once, then every room of that peer waits suspended.
+    pub backfill_reply_within: Duration,
 }
 
 impl Default for RoutedForwarderConfig {
@@ -112,6 +119,7 @@ impl Default for RoutedForwarderConfig {
             ack_timeout: Duration::from_secs(10),
             max_attempts: 3,
             retry_backoff: Duration::from_millis(500),
+            backfill_reply_within: Duration::from_secs(30),
         }
     }
 }
@@ -137,7 +145,12 @@ struct ForwarderInner {
     links: tokio::sync::RwLock<Vec<Airc>>,
     /// One bounded recovery pass per peer. A connection arriving during a pass
     /// sets its pending bit, so completion rechecks history without overlap.
-    backfills: std::sync::Mutex<HashMap<PeerId, bool>>,
+    /// One entry per peer with a pass owner: the count of passes requested of
+    /// it. The owner task holds the receiver, so a request wakes only that
+    /// peer's owner, and dropping the forwarder closes every one of them.
+    backfills: std::sync::Mutex<HashMap<PeerId, tokio::sync::watch::Sender<u64>>>,
+    /// Reopen requests waiting for each peer's pass owner to apply them.
+    reopens: Arc<crate::backfill::Reopens>,
     config: RoutedForwarderConfig,
     diag: std::sync::RwLock<Arc<dyn DiagnosticSink>>,
     /// Frames actually flushed to a LAN connection (post `send_to`
@@ -190,6 +203,7 @@ impl RoutedForwarder {
             forward_latest,
             links: tokio::sync::RwLock::new(Vec::new()),
             backfills: std::sync::Mutex::new(HashMap::new()),
+            reopens: Arc::default(),
             config,
             diag: std::sync::RwLock::new(Arc::new(StderrJsonDiagnosticSink)),
             forwarded: AtomicU64::new(0),
@@ -220,10 +234,12 @@ impl RoutedForwarder {
         }));
         // Register before the snapshot: handles may already be connected when
         // added, while later sessions are observed directly, without traffic.
-        if let Some(adapter) = link.inner.lan_tcp.lock().await.clone() {
-            for peer in adapter.connected_peers().await {
-                request_backfill(&self.inner, peer);
-            }
+        let lan_peers = match link.inner.lan_tcp.lock().await.clone() {
+            Some(adapter) => adapter.connected_peers().await,
+            None => Vec::new(),
+        };
+        for peer in lan_peers.into_iter().chain(link.datachannel_peers().await) {
+            request_backfill(&self.inner, peer);
         }
     }
 
@@ -252,49 +268,6 @@ impl RoutedForwarder {
     pub fn delivery_ledger(&self) -> Arc<DeliveryLedger> {
         Arc::clone(&self.inner.ledger)
     }
-}
-
-fn request_backfill(inner: &Arc<ForwarderInner>, peer: PeerId) {
-    {
-        let mut active = inner.backfills.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pending) = active.get_mut(&peer) {
-            *pending = true;
-            return;
-        }
-        active.insert(peer, false);
-    }
-    let weak = Arc::downgrade(inner);
-    tokio::spawn(async move {
-        loop {
-            let Some(inner) = weak.upgrade() else { return };
-            let link = resolve_link(&inner, peer).await.map(|(link, _)| link);
-            drop(inner);
-            if let Some(link) = link {
-                link.backfill_all_from_peer(peer).await;
-            }
-            let Some(inner) = weak.upgrade() else { return };
-            let mut active = inner.backfills.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(pending) = active.get_mut(&peer) {
-                if *pending {
-                    *pending = false;
-                    continue;
-                }
-            }
-            active.remove(&peer);
-            drop(active);
-            emit(
-                &inner,
-                DiagnosticEvent::new(
-                    airc_diagnostics::DiagnosticSeverity::Debug,
-                    DiagnosticComponent::Daemon,
-                    DiagnosticCode::RoutedBackfillSettled,
-                    "recovery owner settled its active pass and queued reruns",
-                )
-                .with_field("peer", peer),
-            );
-            return;
-        }
-    });
 }
 
 fn emit(inner: &ForwarderInner, event: DiagnosticEvent) {

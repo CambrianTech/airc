@@ -149,6 +149,11 @@ pub enum Request {
     /// daemon — the identity analog of `RoomTip` for the transcript. Returns
     /// `Response::PeerIdentityCard`.
     PeerIdentityCard(PeerIdentityCardRequest),
+    /// **airc#1759.** Ask the daemon's recovery owner to walk its record of
+    /// one peer's history of one room again, down to a floor. The daemon
+    /// hands it to that peer's one pass owner; the caller fetches nothing.
+    /// Returns `Response::ReopenBackfill`.
+    ReopenBackfill(ReopenBackfillRequest),
     /// **airc#1341.** Current PRESENCE on a channel: the router's live
     /// `EphemeralLatest` entries (one per `coalesce_key`), answered from the
     /// in-memory ephemeral cache — never by paging durable history. Presence is
@@ -256,6 +261,19 @@ pub struct RoomTipRequest {
 pub struct PresenceRequest {
     /// The channel (room) whose live presence is being read.
     pub channel: airc_core::RoomId,
+}
+
+/// Parameters for `ReopenBackfill`: whose history, of which room, and how far
+/// down to ask again (`since_ms` absent: with no floor).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReopenBackfillRequest {
+    /// The peer whose history is asked for again.
+    pub peer_id: PeerId,
+    /// The room, by id: the caller resolves a name against its subscriptions.
+    pub channel: airc_core::RoomId,
+    /// Unix milliseconds to ask down to. Absent on the wire: no floor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_ms: Option<u64>,
 }
 
 /// Parameters for `PeerIdentityCard`. The peer whose durable

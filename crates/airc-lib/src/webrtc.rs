@@ -223,6 +223,7 @@ impl Airc {
         self.register_webrtc_adapter(peer_id, adapter, pc, &verdict)
             .await?;
         self.ensure_webrtc_subscriber(peer_id).await?;
+        self.say_session_ready(peer_id);
         Ok(opened)
     }
 
@@ -423,7 +424,23 @@ impl Airc {
         self.register_webrtc_adapter(initiator, adapter, pc, &verdict)
             .await?;
         self.ensure_webrtc_subscriber(initiator).await?;
+        self.say_session_ready(initiator);
         Ok(())
+    }
+
+    /// Tell the connect observer that a datachannel session to `peer` is
+    /// registered and read: the same event a LAN session says, so whatever
+    /// recovers on a new session (backfill) runs for a peer in another city too.
+    fn say_session_ready(&self, peer: PeerId) {
+        let observer = self
+            .inner
+            .on_connect
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        if let Some(observer) = observer {
+            observer(peer);
+        }
     }
 
     /// Whether a live LAN session already reaches `peer` (a mesh route for

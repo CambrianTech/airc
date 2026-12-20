@@ -161,6 +161,9 @@ pub enum DiagnosticCode {
     /// The recovery owner has settled its active pass and all queued reruns.
     /// This is a lifetime boundary, not proof that every history read succeeded.
     RoutedBackfillSettled,
+    /// The recovery owner for a peer has no session that can carry a pass and
+    /// waits for one; every room of that peer waits with it.
+    RoutedBackfillSuspended,
     /// #1306: a live LAN session was force-dropped by route refresh
     /// because frames flushed to it went unacked past the suspect
     /// threshold — the half-open-socket purge. The peer is re-dialed

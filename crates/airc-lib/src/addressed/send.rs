@@ -78,6 +78,38 @@ impl Airc {
             .await
     }
 
+    /// Whether an addressed session with `peer` is installed right now.
+    pub(crate) fn has_addressed_session(&self, peer: airc_core::PeerId) -> bool {
+        self.inner.addressed.sessions.has_session(peer)
+    }
+
+    /// Watch the count of authenticated evidence of `peer` (a session installed
+    /// with it, a sealed frame from it opened). Only that peer changes it. Take
+    /// the receiver before reading [`Self::has_addressed_session`], so a change
+    /// between the read and the wait is not missed; only a count higher than
+    /// one read earlier says the peer was heard from since.
+    pub(crate) fn addressed_heard(
+        &self,
+        peer: airc_core::PeerId,
+    ) -> tokio::sync::watch::Receiver<u64> {
+        self.inner.addressed.heard.watch(peer)
+    }
+
+    /// An addressed session with `peer`, opened here by the one handshake owner
+    /// when there is none. A caller that walks many requests to one peer asks
+    /// once, instead of every request waiting out its own deadline.
+    pub(crate) async fn addressed_session(
+        &self,
+        peer: airc_core::PeerId,
+        deadline: Instant,
+    ) -> Result<(), AddressedError> {
+        if self.has_addressed_session(peer) {
+            return Ok(());
+        }
+        let _owner = self.addressed_daemon_owner(deadline).await?;
+        self.await_session(peer, deadline).await
+    }
+
     /// One request owns retransmission for this peer, using the existing route
     /// retry cadence. Re-send the same pending init until a session arrives or
     /// this caller expires. Followers share ownership, not their deadlines.

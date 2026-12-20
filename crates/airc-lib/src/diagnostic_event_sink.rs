@@ -278,6 +278,7 @@ fn code_header_value(code: DiagnosticCode) -> &'static str {
         DiagnosticCode::RoutedForwardQueueSaturated => "routed_forward_queue_saturated",
         DiagnosticCode::RoutedForwardFailed => "routed_forward_failed",
         DiagnosticCode::RoutedBackfillSettled => "routed_backfill_settled",
+        DiagnosticCode::RoutedBackfillSuspended => "routed_backfill_suspended",
         DiagnosticCode::SuspectConnectionDropped => "suspect_connection_dropped",
     }
 }

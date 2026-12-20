@@ -15,6 +15,7 @@
 //! identity key; the AEAD covers the rest), never read from a header.
 
 mod daemon;
+mod heard;
 mod receive;
 mod refusals;
 mod send;
@@ -229,6 +230,9 @@ pub(crate) struct AddressedState {
     /// Bumped whenever a session is installed, so senders waiting on a
     /// handshake wake and re-check.
     established: watch::Sender<u64>,
+    /// Per-peer authenticated evidence, for callers waiting on one peer. Kept
+    /// apart from `established`, which wakes handshakes on installs only.
+    heard: heard::Heard,
     /// Refused admissions counted by kind, said at powers of two (card 92cd55d2).
     refusals: std::sync::Mutex<refusals::Refusals>,
 }
@@ -247,12 +251,14 @@ impl AddressedState {
             sessions: SessionManager::new(identity.keypair.clone(), identity.peer_id, registry),
             inbox_tx,
             established: watch::Sender::new(0),
+            heard: Default::default(),
             refusals: Default::default(),
         }
     }
 
-    fn session_installed(&self) {
+    fn session_installed(&self, peer: airc_core::PeerId) {
         self.established.send_modify(|generation| *generation += 1);
+        self.heard.from(peer);
     }
 }
 

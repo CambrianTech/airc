@@ -430,3 +430,55 @@ fn a_failed_child_says_how_it_ended() {
         .expect("sh spawns");
     assert_eq!(common::describe_exit(&exited), "exit code 3");
 }
+
+// what this catches: the repair verb not reaching the real daemon's recovery
+// owner through IPC (the adapter unset, the op unknown to the daemon, or the
+// CLI answering by itself), and a scope asking about a room it is not
+// subscribed to changing anything (Codex's review of #1759 at dd44f65a).
+#[test]
+fn events_backfill_asks_the_running_daemon_and_refuses_an_unsubscribed_room() {
+    let account = common::daemon_tempdir();
+    let acct = account.path();
+    ok(acct, "claude", "claude:main", &["init"]);
+    ok(acct, "claude", "claude:main", &["room", "general"]);
+    ok(acct, "claude", "claude:main", &["send", "bind the room"]);
+    let stranger = uuid::Uuid::new_v4().to_string();
+
+    // A peer this daemon never walked: the daemon's owner reads its record and
+    // says so. The answer comes from the daemon (`standing`), not the CLI.
+    let answered: serde_json::Value = serde_json::from_str(&ok(
+        acct,
+        "claude",
+        "claude:main",
+        &[
+            "events", "backfill", "--from", &stranger, "--room", "general", "--json",
+        ],
+    ))
+    .unwrap();
+    assert_eq!(answered["schema_version"], 1);
+    assert_eq!(answered["peer"], stranger);
+    assert_eq!(answered["result"]["standing"], "no_coverage", "{answered}");
+
+    // A room this scope is not subscribed to is refused before the daemon is
+    // asked anything.
+    let refused = tab(
+        acct,
+        "claude",
+        "claude:main",
+        &[
+            "events",
+            "backfill",
+            "--from",
+            &stranger,
+            "--room",
+            "never-joined-room",
+        ],
+    );
+    assert!(!refused.status.success(), "an unsubscribed room is refused");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("never-joined-room"),
+        "the refusal names the room: {}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    stop_daemon(acct);
+}

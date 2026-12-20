@@ -129,7 +129,6 @@ use channel_gist_cli::ChannelGistAction;
 use cli::{Cli, Command, PeerAction, SosAction};
 use collaboration_cli::CollaborationAction;
 use envelope_cli::EnvelopeAction;
-use events_cli::EventsAction;
 use gh_cli::GhAction;
 use gist_cli::GistAction;
 use handshake_cli::HandshakeAction;
@@ -650,18 +649,7 @@ async fn dispatch(parsed: Cli) -> Result<(), Box<dyn std::error::Error>> {
             } => transport_commands::run_health(&home, quiet, degraded_only, fail, json).await,
         },
 
-        Command::Events(args) => match args.action {
-            EventsAction::Contains { event_id, json } => {
-                events_commands::run_contains(&home, event_id, json).await
-            }
-            EventsAction::List {
-                kind,
-                header,
-                header_prefix,
-                limit,
-                json,
-            } => events_commands::run_list(&home, kind, header, header_prefix, limit, json).await,
-        },
+        Command::Events(args) => events_commands::run(&home, args.action).await,
 
         Command::Gist(args) => match args.action {
             GistAction::Get { path, default } => gist_commands::run_get(&path, &default),
