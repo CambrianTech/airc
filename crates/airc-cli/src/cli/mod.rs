@@ -682,6 +682,16 @@ pub enum SosAction {
 
 #[cfg(test)]
 mod tests {
+    // what this catches: two arguments of one command claiming the same flag,
+    // a global option shadowed by a subcommand's own (the `--peer` clash that
+    // first showed up in a spawned-daemon integration run, #1759), and every
+    // other shape clap refuses, across the whole subcommand tree, in a unit test.
+    #[test]
+    fn the_whole_command_tree_is_a_valid_clap_definition() {
+        use clap::CommandFactory;
+        super::Cli::command().debug_assert();
+    }
+
     // what this catches: a recipient taken from the body text (an @name in prose stays a label), or a
     // `--to` that is neither a peer id nor one name accepted as either.
     #[test]

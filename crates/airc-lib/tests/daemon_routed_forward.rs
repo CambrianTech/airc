@@ -84,6 +84,31 @@ async fn boot_linked(config: RoutedForwarderConfig) -> LinkedMachine {
     }
 }
 
+/// Publish more than one backfill page of durable history into `channel` on
+/// `machine`, so a first walk of it is truncated and leaves a stretch recorded
+/// below its floor (an untruncated first page covers the whole history and
+/// records nothing below it).
+async fn seed_more_than_a_page(machine: &Machine, channel: airc_core::RoomId, from: PeerId) {
+    for n in 0..airc_lib::backfill::BACKFILL_PAGE + 50 {
+        let env = Envelope::new(
+            channel,
+            (from, airc_core::ClientId::new()),
+            Kind::Message,
+            DeliveryClass::Durable,
+            bytes::Bytes::from(Body::text(format!("seeded history {n}")).to_payload()),
+        );
+        machine
+            .daemon
+            .router()
+            .publish(env)
+            .await
+            .expect("seed history");
+        if n % 128 == 0 {
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
 /// Open a LAN-gateway handle on `machine` with the (optionally
 /// wrapped) inbound bridge installed — exactly what `run_daemon` does
 /// for its transport-owning handles.
@@ -1882,6 +1907,7 @@ async fn a_reopen_asked_during_a_delayed_page_is_applied_by_the_pass_owner_and_s
         .say("history walked once, then asked for again")
         .await
         .expect("history");
+    seed_more_than_a_page(&responder, room.channel, publisher.peer_id()).await;
 
     let receiving = boot_linked(RoutedForwarderConfig::default()).await;
     let diag = MemoryDiagnosticSink::default();
@@ -2051,6 +2077,8 @@ async fn a_queued_reopen_for_a_room_since_unbound_is_neither_fetched_nor_rewritt
         .say("left room history")
         .await
         .expect("history");
+    seed_more_than_a_page(&responder, kept.channel, publisher.peer_id()).await;
+    seed_more_than_a_page(&responder, left.channel, left_publisher.peer_id()).await;
 
     let machine = Machine::boot().await;
     machine.pin_identity("fixture:reopen-unbound").await;
