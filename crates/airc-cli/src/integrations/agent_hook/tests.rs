@@ -92,7 +92,7 @@ fn a_receipt_says_what_its_kind_attests_and_is_never_an_unread_message() {
     ] {
         let other = line(&receipt_of(kind, true));
         assert!(
-            other.starts_with(says) && !other.contains("was shown"),
+            other.starts_with(says) && !other.contains("shown"),
             "{other}"
         );
     }

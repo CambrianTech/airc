@@ -209,7 +209,7 @@ fn read_line(event: &TranscriptEvent) -> String {
     match receipt.kind {
         airc_core::ReceiptKind::Read => format!("AIRC read: {sender} was shown {of} [{at}]"),
         airc_core::ReceiptKind::Delivered => {
-            format!("AIRC delivered: {sender}'s node accepted {of}; not yet shown [{at}]")
+            format!("AIRC delivered: {sender}'s node accepted {of} [{at}]")
         }
         airc_core::ReceiptKind::Applied => format!("AIRC applied: {sender} applied {of} [{at}]"),
     }
