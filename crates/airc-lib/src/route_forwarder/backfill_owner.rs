@@ -21,13 +21,16 @@ async fn backfill_resumes(
     seen: u64,
     link: Option<&Airc>,
     mut established: Option<&mut tokio::sync::watch::Receiver<u64>>,
+    mut ready_is_evidence: bool,
 ) -> Option<u64> {
     loop {
         let requested = *requests.borrow_and_update();
         if requested != seen {
             return Some(requested);
         }
-        if let Some(link) = link {
+        // After a silent peer the installed route and session are what failed:
+        // only something new (a request, a session install) lets them count.
+        if let Some(link) = link.filter(|_| ready_is_evidence) {
             if link.has_addressed_session(peer) && link.peer_route(peer).await.is_some() {
                 return Some(seen);
             }
@@ -35,7 +38,10 @@ async fn backfill_resumes(
         match established.as_deref_mut() {
             Some(established) => tokio::select! {
                 changed = requests.changed() => changed.ok()?,
-                changed = established.changed() => changed.ok()?,
+                changed = established.changed() => {
+                    changed.ok()?;
+                    ready_is_evidence = true;
+                }
             },
             None => requests.changed().await.ok()?,
         }
@@ -59,16 +65,16 @@ pub(super) fn request_backfill(inner: &Arc<ForwarderInner>, peer: PeerId) {
         loop {
             let Some(inner) = weak.upgrade() else { return };
             let link = resolve_link(&inner, peer).await.map(|(link, _)| link);
-            let handshake_within = inner.config.backfill_handshake_within;
+            let reply_within = inner.config.backfill_reply_within;
             drop(inner);
             // Subscribed before the pass checks for a session, so an install
             // during the pass is seen by the wait below.
             let mut established = link.as_ref().map(Airc::addressed_established);
             let end = match &link {
-                Some(link) => link.backfill_all_from_peer(peer, handshake_within).await,
+                Some(link) => link.backfill_all_from_peer(peer, reply_within).await,
                 None => crate::backfill::PassEnd::Suspended,
             };
-            if end == crate::backfill::PassEnd::Suspended {
+            if end != crate::backfill::PassEnd::Walked {
                 if let Some(inner) = weak.upgrade() {
                     emit(
                         &inner,
@@ -81,12 +87,14 @@ pub(super) fn request_backfill(inner: &Arc<ForwarderInner>, peer: PeerId) {
                         .with_field("peer", peer),
                     );
                 }
+                let ready_is_evidence = end == crate::backfill::PassEnd::Suspended;
                 match backfill_resumes(
                     peer,
                     &mut requests,
                     seen,
                     link.as_ref(),
                     established.as_mut(),
+                    ready_is_evidence,
                 )
                 .await
                 {
@@ -134,9 +142,9 @@ mod tests {
         let peer = PeerId::from_u128(7);
         let (requested, mut requests) = tokio::sync::watch::channel(0u64);
         let waiting = tokio::spawn(async move {
-            let first = backfill_resumes(peer, &mut requests, 0, None, None).await;
+            let first = backfill_resumes(peer, &mut requests, 0, None, None, true).await;
             let second = match first {
-                Some(seen) => backfill_resumes(peer, &mut requests, seen, None, None).await,
+                Some(seen) => backfill_resumes(peer, &mut requests, seen, None, None, true).await,
                 None => Some(u64::MAX),
             };
             (first, second)

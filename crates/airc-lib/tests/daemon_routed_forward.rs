@@ -1659,7 +1659,7 @@ async fn routed_room_send_traverses_relay() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn connected_peer_without_a_handshake_suspends_its_owner_until_the_forwarder_drops() {
     let a = boot_linked(RoutedForwarderConfig {
-        backfill_handshake_within: Duration::from_millis(300),
+        backfill_reply_within: Duration::from_millis(300),
         ..RoutedForwarderConfig::default()
     })
     .await;
@@ -1700,4 +1700,130 @@ async fn connected_peer_without_a_handshake_suspends_its_owner_until_the_forward
     })
     .await
     .expect("the forwarder is released while its owner waits suspended");
+}
+
+// what this catches: a peer whose route and addressed session stay installed
+// while it stops answering costing one reply deadline per room, or being asked
+// again at once because the flags that failed still read ready (Codex's review
+// of #1759 at 838f9625). The silent peer is asked one page, its owner suspends,
+// and nothing more is read from it; a healthy peer's history arrives meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_peer_costs_one_reply_deadline_and_a_healthy_peer_still_recovers() {
+    let reply_within = Duration::from_secs(2);
+    let silent = Machine::boot().await;
+    silent.pin_identity("fixture:silent-peer").await;
+    let history_probe = Arc::new(HistoryReadProbe::default());
+    let wrap = |inner: Arc<RouterInboundBridge>| -> Arc<dyn InboundFrameSink> {
+        Arc::new(ControlledHistory {
+            inner,
+            fail_reads: false,
+            probe: Some(Arc::clone(&history_probe)),
+        })
+    };
+    let silent_gateway = boot_gateway(&silent, Some(&wrap)).await;
+    silent_gateway
+        .join("backfill-control")
+        .await
+        .expect("control");
+    let silent_publisher = silent.attach("publisher").await;
+    let room = silent_publisher.join(ROOM).await.expect("project room");
+    silent_publisher
+        .say("history the silent peer never serves")
+        .await
+        .expect("silent history");
+    let silent_forwarder =
+        RoutedForwarder::install(&silent.daemon.router(), RoutedForwarderConfig::default());
+    silent_forwarder.add_link(silent_gateway.clone()).await;
+
+    let healthy = Machine::boot().await;
+    healthy.pin_identity("fixture:silent-peer").await;
+    let healthy_gateway = boot_gateway(&healthy, None).await;
+    healthy_gateway
+        .join("backfill-control")
+        .await
+        .expect("control");
+    let healthy_publisher = healthy.attach("publisher").await;
+    healthy_publisher.join(ROOM).await.expect("project room");
+    let healthy_id = healthy_publisher
+        .say("history a healthy peer serves while another is silent")
+        .await
+        .expect("healthy history");
+    let healthy_forwarder =
+        RoutedForwarder::install(&healthy.daemon.router(), RoutedForwarderConfig::default());
+    healthy_forwarder.add_link(healthy_gateway.clone()).await;
+
+    let receiving = boot_linked(RoutedForwarderConfig {
+        backfill_reply_within: reply_within,
+        ..RoutedForwarderConfig::default()
+    })
+    .await;
+    let diag = MemoryDiagnosticSink::default();
+    receiving
+        .forwarder
+        .set_diagnostic_sink(Arc::new(diag.clone()));
+    receiving.machine.pin_identity("fixture:silent-peer").await;
+    receiving
+        .gateway
+        .join("backfill-control")
+        .await
+        .expect("control");
+    let reader = receiving.machine.attach("project-reader").await;
+    reader.join(ROOM).await.expect("reader joins the project");
+
+    // The silent peer accepts the session and holds its answer to the project
+    // room's first page for the whole test.
+    let (captured, captured_page) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    *history_probe.hold.lock().expect("history gate") = Some(HeldHistoryPage {
+        channel: room.channel,
+        before: None,
+        captured,
+        released,
+    });
+    link(&receiving.gateway, &silent_gateway).await;
+    tokio::time::timeout(Duration::from_secs(10), captured_page)
+        .await
+        .expect("the silent peer is asked the project room's first page")
+        .expect("captured page signal");
+    let silent_peer = silent_gateway.peer_id().to_string();
+    let said = |code: DiagnosticCode| {
+        diag.events()
+            .iter()
+            .any(|event| event.code == code && event.fields.get("peer") == Some(&silent_peer))
+    };
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !said(DiagnosticCode::RoutedBackfillSuspended) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("one unanswered page suspends the silent peer's owner");
+    let project_reads = || {
+        history_probe
+            .reads
+            .lock()
+            .expect("history read trace")
+            .iter()
+            .filter(|(channel, _)| *channel == room.channel)
+            .count()
+    };
+    assert_eq!(project_reads(), 1, "the silent peer was asked once");
+
+    // A healthy peer connecting now recovers its history through its own owner.
+    link(&receiving.gateway, &healthy_gateway).await;
+    assert_eq!(wait_for_copies(&reader, healthy_id).await, 1);
+
+    // Two more reply deadlines pass: the route and session to the silent peer
+    // still read ready, and that is not evidence. It is not asked again.
+    tokio::time::sleep(reply_within * 2).await;
+    assert_eq!(
+        project_reads(),
+        1,
+        "no retry against the flags that already failed"
+    );
+    assert!(
+        !said(DiagnosticCode::RoutedBackfillSettled),
+        "a suspended owner has not settled"
+    );
+    drop(release);
 }

@@ -101,6 +101,10 @@ pub(crate) enum PassEnd {
     /// together for the next one (a transport coming up, or an addressed
     /// session being installed), which starts the next pass.
     Suspended,
+    /// The peer held a route and a session and did not answer a page in time.
+    /// The same flags that said it was ready are still set, so they are not
+    /// evidence: the pass waits for a new session or a new connection.
+    Silent,
 }
 
 /// One channel's place in the pass.
@@ -203,6 +207,7 @@ impl Airc {
         sink: &dyn InboundFrameSink,
         store: &dyn EventStore,
         first_contact_floor_ms: u64,
+        reply_within: Duration,
     ) -> Result<bool, AircError> {
         let ask = if !progress.head_asked {
             Ask::Head
@@ -241,7 +246,7 @@ impl Airc {
                     before,
                     coverage: true,
                 },
-                Duration::from_secs(30),
+                reply_within,
             )
             .await?;
         let history = response.history.ok_or_else(|| {
@@ -323,7 +328,7 @@ impl Airc {
     pub(crate) async fn backfill_all_from_peer(
         &self,
         peer: PeerId,
-        handshake_within: Duration,
+        reply_within: Duration,
     ) -> PassEnd {
         let Some(sink) = self.inbound_frame_sink() else {
             tracing::warn!(target: "airc::backfill", %peer, "backfill skipped: no owner history boundary");
@@ -352,7 +357,7 @@ impl Airc {
         };
         // One handshake for the whole pass, owned by the addressed sender; the
         // rooms do not each open their own.
-        let handshake_by = tokio::time::Instant::now() + handshake_within;
+        let handshake_by = tokio::time::Instant::now() + reply_within;
         if let Err(error) = self.addressed_session(peer, handshake_by).await {
             tracing::info!(
                 target: "airc::backfill",
@@ -401,6 +406,7 @@ impl Airc {
                     sink.as_ref(),
                     store.as_ref(),
                     first_contact_floor_ms,
+                    reply_within,
                 )
                 .await
             {
@@ -413,6 +419,18 @@ impl Airc {
                     unknown_below_floor = progress.map.holes().len(),
                     "backfill reached every open stretch of this channel"
                 ),
+                // No reply at all is the peer's failure, not this room's: the
+                // rooms still pending would each wait out the same silence.
+                Err(AircError::CommandDeadline { .. }) => {
+                    tracing::warn!(
+                        target: "airc::backfill",
+                        %peer,
+                        %channel,
+                        rooms = pending.len() + 1,
+                        "the peer did not answer a page; its rooms wait for a new session"
+                    );
+                    return PassEnd::Silent;
+                }
                 Err(error) => tracing::warn!(
                     target: "airc::backfill",
                     %peer,

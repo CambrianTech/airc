@@ -105,10 +105,10 @@ pub struct RoutedForwarderConfig {
     pub max_attempts: u32,
     /// Pause between attempts.
     pub retry_backoff: Duration,
-    /// How long one backfill pass lets the addressed handshake with its peer
-    /// take before every room of that peer waits suspended. The default is the
-    /// deadline of one backfill request, which each room used to spend alone.
-    pub backfill_handshake_within: Duration,
+    /// How long a backfill pass waits on its peer: for the one addressed
+    /// handshake, and for each page's reply. A peer that does not answer in it
+    /// costs the pass this once, then every room of that peer waits suspended.
+    pub backfill_reply_within: Duration,
 }
 
 impl Default for RoutedForwarderConfig {
@@ -119,7 +119,7 @@ impl Default for RoutedForwarderConfig {
             ack_timeout: Duration::from_secs(10),
             max_attempts: 3,
             retry_backoff: Duration::from_millis(500),
-            backfill_handshake_within: Duration::from_secs(30),
+            backfill_reply_within: Duration::from_secs(30),
         }
     }
 }
