@@ -157,6 +157,16 @@ granted scopes, on board events; (3) delegation chains; (4) outcome records; (5)
 question 1 below answered, since a gate cannot verify a grant without knowing the owner's key; the real ed25519
 verifier exists only in this module's tests today.
 
+### Proposed answer to open question 1 (Codex and Fable, 2026-12-20; a recommendation, not yet Joel's sign-off)
+
+The owner's public key is pinned per mesh at authenticated enrolment. Changes are distributed asynchronously by a
+signed registry record or by peers, never fetched on the merge path. Ordinary rotation is a sequence of consecutive
+versions, each signed by both the old and the new key; a node persists the highest version it verified, atomically. A
+lost or compromised key needs independent recovery or a verified re-enrolment. The gate verifies its scoped chain and
+the freshness of its revocation state locally, immediately before a merge; stale or unknown parks only that merge,
+which wakes on a verified refresh and re-reads the head, the review and CI. A node that is offline cannot guarantee it
+has seen a revocation at once, and the design says so rather than pretending otherwise.
+
 ## Open questions (for M5 + Joel — do NOT implement before answered)
 
 1. **Issuer key = account owner key:** how does a verifier learn the trusted owner pubkey for a `mesh_identity`? (Pinned at enroll? Published in the account-registry root, itself owner-signed?)
