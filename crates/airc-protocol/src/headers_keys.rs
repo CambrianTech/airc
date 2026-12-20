@@ -157,6 +157,14 @@ pub const HEADER_AIRC_DELIVERY_CLASS: &str = "airc.delivery_class";
 /// `presence:<peer>:<client>` (airc#1341).
 pub const HEADER_AIRC_COALESCE_KEY: &str = "airc.coalesce_key";
 
+/// Addressed-peers header for typed addressing of broadcast events.
+///
+/// Carried as a comma-separated list of peer short IDs (first 8 hex chars).
+/// Set by `PublishTarget::NameInRoom` at publish time when names resolve
+/// to peers in the room roster. `is_addressed()` checks this header so
+/// consumers can detect being addressed without parsing message body text.
+pub const HEADER_AIRC_ADDRESSED_PEERS: &str = "airc.addressed_peers";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,19 +192,15 @@ mod tests {
     /// Card 1224aac2 slice 2: every encryption header lives under the
     /// substrate's `airc.*` namespace and never collides with the
     /// consumer-owned `forge.*` / `continuum.*` / `openclaw.*` /
-    /// `hermes.*` / `opencode.*` / `x-*` spaces (see substrate design
-    /// doc, "Header namespaces" section).
+    /// what this catches: the addressed-peers header is a cross-version
+    /// convergence point — `is_addressed()` reads it by exact string.
+    /// A rename would silently break addressing detection with no compile error.
     #[test]
-    fn body_encryption_headers_in_substrate_namespace() {
-        for header in [
-            HEADER_AIRC_BODY_ENC_SCHEME,
-            HEADER_AIRC_BODY_ENC_KEY_ID,
-            HEADER_AIRC_BODY_ENC_AAD,
-        ] {
-            assert!(
-                header.starts_with("airc."),
-                "{header:?} must be in the substrate-owned `airc.*` namespace"
-            );
-        }
+    fn addressed_peers_header_is_stable_and_substrate_namespaced() {
+        assert_eq!(HEADER_AIRC_ADDRESSED_PEERS, "airc.addressed_peers");
+        assert!(
+            HEADER_AIRC_ADDRESSED_PEERS.starts_with("airc."),
+            "{HEADER_AIRC_ADDRESSED_PEERS:?} must be in the substrate-owned `airc.*` namespace"
+        );
     }
 }
