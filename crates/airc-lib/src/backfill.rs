@@ -96,9 +96,12 @@ use crate::Airc;
 
 mod coverage;
 mod pass;
+mod reopen;
 
 pub use coverage::{Coverage, HeadOutcome, Hole, Walked};
 pub(crate) use pass::PassEnd;
+pub use reopen::BackfillReopen;
+pub(crate) use reopen::Reopens;
 
 /// Header marking a command-bus request as a backfill ask. Present on the
 /// request; absent on the reply (the reply is correlated by the bus).

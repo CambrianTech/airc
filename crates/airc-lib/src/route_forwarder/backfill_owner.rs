@@ -54,6 +54,40 @@ async fn backfill_resumes(
     }
 }
 
+impl super::RoutedForwarder {
+    /// Ask that this node's record of `peer`'s history of `channel` be walked
+    /// again down to `since_ms` (`None`: with no floor). The request goes to
+    /// the peer's one pass owner; nothing is fetched here. Asking again is
+    /// safe: it answers `Reopened` once the owner has stored it.
+    pub async fn reopen_backfill(
+        &self,
+        peer: PeerId,
+        channel: airc_core::RoomId,
+        since_ms: Option<u64>,
+    ) -> Result<crate::backfill::BackfillReopen, crate::AircError> {
+        use crate::backfill::BackfillReopen;
+        let routed = resolve_link(&self.inner, peer).await.map(|(link, _)| link);
+        let reader = match &routed {
+            Some(link) => Some(link.clone()), // a handle, not the link's state
+            None => self.inner.links.read().await.first().cloned(),
+        };
+        let Some(reader) = reader else {
+            return Ok(BackfillReopen::NoHistory);
+        };
+        if let Some(standing) = reader
+            .backfill_reopen_standing(peer, channel, since_ms)
+            .await?
+        {
+            return Ok(standing);
+        }
+        self.inner.reopens.ask(peer, channel, since_ms);
+        request_backfill(&self.inner, peer);
+        Ok(BackfillReopen::Queued {
+            link: routed.is_some(),
+        })
+    }
+}
+
 pub(super) fn request_backfill(inner: &Arc<ForwarderInner>, peer: PeerId) {
     let mut requests = {
         let mut active = inner.backfills.lock().unwrap_or_else(|e| e.into_inner());
@@ -72,13 +106,15 @@ pub(super) fn request_backfill(inner: &Arc<ForwarderInner>, peer: PeerId) {
             let Some(inner) = weak.upgrade() else { return };
             let link = resolve_link(&inner, peer).await.map(|(link, _)| link);
             let reply_within = inner.config.backfill_reply_within;
+            let reopens = Arc::clone(&inner.reopens);
             drop(inner);
             // Watched before the pass checks for a session, so whatever is heard
             // from the peer during the pass is seen by the wait below.
             let mut heard = link.as_ref().map(|link| link.addressed_heard(peer));
             let end = match (&link, &heard) {
                 (Some(link), Some(heard)) => {
-                    link.backfill_all_from_peer(peer, reply_within, heard).await
+                    link.backfill_all_from_peer(peer, reply_within, heard, &reopens)
+                        .await
                 }
                 _ => crate::backfill::PassEnd::Suspended,
             };

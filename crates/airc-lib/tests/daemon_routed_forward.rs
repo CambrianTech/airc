@@ -1845,3 +1845,169 @@ async fn a_silent_peer_costs_one_reply_deadline_and_a_healthy_peer_still_recover
         "asked again only after it was heard from"
     );
 }
+
+// what this catches: a repair request overwritten by the page in flight when it
+// was asked, or losing that page's continuation; a repeated request queued
+// twice; a request reported stored before it is; and a request for a room this
+// owner is not bound to, or a peer never walked, changing anything (Codex's
+// conditions for the repair verb, #1759).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reopen_asked_during_a_delayed_page_is_applied_by_the_pass_owner_and_stored() {
+    use airc_lib::backfill::BackfillReopen;
+    let responder = Machine::boot().await;
+    responder.pin_identity("fixture:reopen").await;
+    let history_probe = Arc::new(HistoryReadProbe::default());
+    let wrap = |inner: Arc<RouterInboundBridge>| -> Arc<dyn InboundFrameSink> {
+        Arc::new(ControlledHistory {
+            inner,
+            fail_reads: false,
+            probe: Some(Arc::clone(&history_probe)),
+        })
+    };
+    let responder_gateway = boot_gateway(&responder, Some(&wrap)).await;
+    responder_gateway
+        .join("backfill-control")
+        .await
+        .expect("control");
+    let publisher = responder.attach("publisher").await;
+    let room = publisher.join(ROOM).await.expect("project room");
+    let said = publisher
+        .say("history walked once, then asked for again")
+        .await
+        .expect("history");
+
+    let receiving = boot_linked(RoutedForwarderConfig::default()).await;
+    let diag = MemoryDiagnosticSink::default();
+    receiving
+        .forwarder
+        .set_diagnostic_sink(Arc::new(diag.clone()));
+    receiving.machine.pin_identity("fixture:reopen").await;
+    receiving
+        .gateway
+        .join("backfill-control")
+        .await
+        .expect("control");
+    let reader = receiving.machine.attach("project-reader").await;
+    reader.join(ROOM).await.expect("reader joins the project");
+    let peer = responder_gateway.peer_id();
+    let peer_field = peer.to_string();
+    let settled = || {
+        diag.events()
+            .iter()
+            .filter(|event| {
+                event.code == DiagnosticCode::RoutedBackfillSettled
+                    && event.fields.get("peer") == Some(&peer_field)
+            })
+            .count()
+    };
+    let settles_past = |count: usize| async move {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while settled() <= count {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the pass owner settles");
+    };
+    link(&receiving.gateway, &responder_gateway).await;
+    assert_eq!(wait_for_copies(&reader, said).await, 1);
+    settles_past(0).await;
+    let first = receiving
+        .gateway
+        .backfill_coverage(peer, room.channel)
+        .await
+        .expect("coverage after the first walk");
+    assert!(
+        first.holes().len() == 1 && first.holes()[0].dormant,
+        "the first walk leaves below its floor unknown: {first:?}"
+    );
+
+    // Refused before anything changes: a room this owner is not bound to, and a
+    // peer whose history was never walked.
+    assert_eq!(
+        receiving
+            .forwarder
+            .reopen_backfill(peer, airc_core::RoomId::from_u128(77), None)
+            .await
+            .expect("standing"),
+        BackfillReopen::UnknownRoom
+    );
+    assert_eq!(
+        receiving
+            .forwarder
+            .reopen_backfill(PeerId::from_u128(78), room.channel, None)
+            .await
+            .expect("standing"),
+        BackfillReopen::NoCoverage
+    );
+
+    // The pass this request starts has its newest-end page held at the responder.
+    let (captured, captured_page) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    *history_probe.hold.lock().expect("history gate") = Some(HeldHistoryPage {
+        channel: room.channel,
+        before: None,
+        captured,
+        released,
+    });
+    let settled_before = settled();
+    assert_eq!(
+        receiving
+            .forwarder
+            .reopen_backfill(peer, room.channel, Some(1))
+            .await
+            .expect("first request"),
+        BackfillReopen::Queued { link: true }
+    );
+    tokio::time::timeout(Duration::from_secs(10), captured_page)
+        .await
+        .expect("the reopened pass asks the newest end")
+        .expect("captured page signal");
+    // The owner stored the first request before asking the peer anything, so
+    // repeating it is answered from the record: one open stretch, nothing queued.
+    assert_eq!(
+        receiving
+            .forwarder
+            .reopen_backfill(peer, room.channel, Some(1))
+            .await
+            .expect("repeated request"),
+        BackfillReopen::Reopened { holes: 1 }
+    );
+    // A deeper request while that page is delayed is not stored yet.
+    assert_eq!(
+        receiving
+            .forwarder
+            .reopen_backfill(peer, room.channel, None)
+            .await
+            .expect("deeper request during the delayed page"),
+        BackfillReopen::Queued { link: true }
+    );
+    release.send(()).expect("release the delayed page");
+    settles_past(settled_before).await;
+
+    // The delayed page's commit did not overwrite the deeper request: the map
+    // in the machine's own store asks with no floor and has nothing left open.
+    let walked = receiving
+        .gateway
+        .backfill_coverage(peer, room.channel)
+        .await
+        .expect("coverage after the reopened walk");
+    assert_eq!(walked.next_hole(), None, "walked to the bottom: {walked:?}");
+    assert!(
+        walked.holes().iter().all(|hole| hole.floor_ms.is_none()),
+        "no stretch is still bounded by the old floor: {walked:?}"
+    );
+    assert_eq!(
+        receiving
+            .forwarder
+            .reopen_backfill(peer, room.channel, None)
+            .await
+            .expect("request after it is stored"),
+        BackfillReopen::Reopened { holes: 0 }
+    );
+    assert_eq!(
+        wait_for_copies(&reader, said).await,
+        1,
+        "nothing delivered twice"
+    );
+}

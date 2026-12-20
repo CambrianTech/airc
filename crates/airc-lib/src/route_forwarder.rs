@@ -149,6 +149,8 @@ struct ForwarderInner {
     /// it. The owner task holds the receiver, so a request wakes only that
     /// peer's owner, and dropping the forwarder closes every one of them.
     backfills: std::sync::Mutex<HashMap<PeerId, tokio::sync::watch::Sender<u64>>>,
+    /// Reopen requests waiting for each peer's pass owner to apply them.
+    reopens: Arc<crate::backfill::Reopens>,
     config: RoutedForwarderConfig,
     diag: std::sync::RwLock<Arc<dyn DiagnosticSink>>,
     /// Frames actually flushed to a LAN connection (post `send_to`
@@ -201,6 +203,7 @@ impl RoutedForwarder {
             forward_latest,
             links: tokio::sync::RwLock::new(Vec::new()),
             backfills: std::sync::Mutex::new(HashMap::new()),
+            reopens: Arc::default(),
             config,
             diag: std::sync::RwLock::new(Arc::new(StderrJsonDiagnosticSink)),
             forwarded: AtomicU64::new(0),

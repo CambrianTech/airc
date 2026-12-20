@@ -191,6 +191,81 @@ impl Airc {
             .map_err(AircError::from)
     }
 
+    /// Apply reopen requests to the maps this pass holds, or to the stored row
+    /// of a room the pass already finished, which then rejoins the pass.
+    async fn apply_reopens(
+        &self,
+        store: &dyn EventStore,
+        peer: PeerId,
+        pending: &mut VecDeque<ChannelPass>,
+        asked: Vec<(RoomId, super::reopen::Floor)>,
+    ) {
+        for (channel, since_ms) in asked {
+            let held = pending
+                .iter()
+                .position(|progress| progress.channel == channel);
+            let mut progress = match held.and_then(|index| pending.remove(index)) {
+                Some(progress) => progress,
+                None => match read_coverage(store, peer, channel).await {
+                    Ok((map, version)) if version > 0 => ChannelPass {
+                        channel,
+                        room: None,
+                        map,
+                        version,
+                        head_asked: false,
+                        delivered: 0,
+                    },
+                    Ok(_) => continue, // never walked: nothing recorded to reopen
+                    Err(error) => {
+                        tracing::warn!(target: "airc::backfill", %peer, %channel, %error, "reopen not applied: coverage unreadable");
+                        continue;
+                    }
+                },
+            };
+            if progress.map.reopen(since_ms) > 0 {
+                if let Err(error) = self
+                    .store_backfill_coverage(store, peer, &mut progress)
+                    .await
+                {
+                    tracing::warn!(target: "airc::backfill", %peer, %channel, %error, "reopen applied in this pass but not yet stored");
+                }
+            }
+            pending.push_back(progress);
+        }
+    }
+
+    /// Where a reopen of `channel` down to `since_ms` stands against the stored
+    /// record, without changing it: the pass owner is the one writer.
+    pub(crate) async fn backfill_reopen_standing(
+        &self,
+        responder: PeerId,
+        channel: RoomId,
+        since_ms: super::reopen::Floor,
+    ) -> Result<Option<super::BackfillReopen>, AircError> {
+        use super::BackfillReopen;
+        let Some(sink) = self.inbound_frame_sink() else {
+            return Ok(Some(BackfillReopen::NoHistory));
+        };
+        let Ok(store) = history_store(sink.as_ref()) else {
+            return Ok(Some(BackfillReopen::NoHistory));
+        };
+        let bound = sink.backfill_channels().await.map_err(|error| {
+            AircError::Transport(format!("owner room bindings unavailable: {error}"))
+        })?;
+        if !bound.contains(&channel) {
+            return Ok(Some(BackfillReopen::UnknownRoom));
+        }
+        let (mut map, version) = read_coverage(store.as_ref(), responder, channel).await?;
+        if version == 0 {
+            return Ok(Some(BackfillReopen::NoCoverage));
+        }
+        if map.reopen(since_ms) > 0 {
+            return Ok(None); // the stored map does not ask that far yet
+        }
+        let holes = map.holes().iter().filter(|hole| !hole.dormant).count();
+        Ok(Some(BackfillReopen::Reopened { holes }))
+    }
+
     /// Whether requests can reach `peer` right now: a transport route and an
     /// installed addressed session. A pass walks only while both hold; without
     /// them every room's page would wait out its own deadline in turn (the
@@ -331,6 +406,7 @@ impl Airc {
         peer: PeerId,
         reply_within: Duration,
         heard: &tokio::sync::watch::Receiver<u64>,
+        reopens: &super::Reopens,
     ) -> PassEnd {
         let Some(sink) = self.inbound_frame_sink() else {
             tracing::warn!(target: "airc::backfill", %peer, "backfill skipped: no owner history boundary");
@@ -357,19 +433,6 @@ impl Airc {
                 return PassEnd::Walked;
             }
         };
-        // One handshake for the whole pass, owned by the addressed sender; the
-        // rooms do not each open their own.
-        let handshake_by = tokio::time::Instant::now() + reply_within;
-        if let Err(error) = self.addressed_session(peer, handshake_by).await {
-            tracing::info!(
-                target: "airc::backfill",
-                %peer,
-                %error,
-                rooms = channels.len(),
-                "no addressed session with the peer; its rooms wait for one"
-            );
-            return PassEnd::Suspended;
-        }
         let mut pending = VecDeque::with_capacity(channels.len());
         for channel in channels {
             match read_coverage(store.as_ref(), peer, channel).await {
@@ -390,7 +453,31 @@ impl Airc {
                 ),
             }
         }
-        while let Some(mut progress) = pending.pop_front() {
+        // Reopens are stored before anything is asked of the peer, so one asked
+        // while the peer is away is durable from here on.
+        self.apply_reopens(store.as_ref(), peer, &mut pending, reopens.take(peer))
+            .await;
+        // One handshake for the whole pass, owned by the addressed sender; the
+        // rooms do not each open their own.
+        let handshake_by = tokio::time::Instant::now() + reply_within;
+        if let Err(error) = self.addressed_session(peer, handshake_by).await {
+            tracing::info!(
+                target: "airc::backfill",
+                %peer,
+                %error,
+                rooms = channels.len(),
+                "no addressed session with the peer; its rooms wait for one"
+            );
+            return PassEnd::Suspended;
+        }
+        loop {
+            // Between pages: this owner is the only writer of these rows, so a
+            // reopen lands on the map the next page continues from.
+            self.apply_reopens(store.as_ref(), peer, &mut pending, reopens.take(peer))
+                .await;
+            let Some(mut progress) = pending.pop_front() else {
+                break;
+            };
             // Read before the page is sent: anything heard from the peer after
             // this, a late answer included, is newer than the silence.
             let heard_before = *heard.borrow();
