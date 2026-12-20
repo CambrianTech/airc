@@ -16,9 +16,11 @@ pub enum BackfillReopen {
     /// The stored map already asks down to the requested floor. `holes` is how
     /// many stretches of it are still to be walked.
     Reopened { holes: usize },
-    /// Handed to the peer's pass owner, which applies it between its pages; not
-    /// yet stored, so a restart before then forgets it. `link` says whether a
-    /// route to the peer exists now; without one the owner waits for it.
+    /// Handed to the peer's pass owner, which applies it between its pages.
+    /// NOT durable: it is held in this process until the owner stores it, and
+    /// a restart before then forgets it; ask again until the answer is
+    /// `Reopened`. `link` says whether a route to the peer exists now; without
+    /// one the owner applies it when a link next reaches that peer.
     Queued { link: bool },
     /// Nothing is recorded for this peer and room: there was never an
     /// authenticated walk of it to reopen.

@@ -117,6 +117,8 @@ struct ChannelPass {
     version: i64,
     head_asked: bool,
     delivered: usize,
+    /// A reopen changed the map and its write failed: the next chance stores it.
+    unsaved: bool,
 }
 
 /// What a turn asks for.
@@ -177,34 +179,62 @@ impl Airc {
             map: progress.map.clone(), // cold: one small map per ingested page
         })
         .map_err(|error| AircError::Crypto(format!("backfill coverage encode: {error}")))?;
-        progress.version += 1;
+        let version = progress.version + 1;
         store
             .set_scoped_state(StoredScopedState {
                 scope_key: scope_of(responder),
                 key: progress.channel.to_string(),
                 value_json,
-                version: progress.version,
+                version,
                 updated_at_ms: now_ms()? as i64,
                 updated_by: Some(self.peer_id().to_string()),
             })
             .await
-            .map_err(AircError::from)
+            .map_err(AircError::from)?;
+        // Counted only once written: a failed write leaves the row's counter.
+        progress.version = version;
+        progress.unsaved = false;
+        Ok(())
     }
 
-    /// Apply reopen requests to the maps this pass holds, or to the stored row
-    /// of a room the pass already finished, which then rejoins the pass.
+    /// Apply the reopen requests waiting for this peer's owner: to the maps
+    /// this pass holds, or to the stored row of a room the pass already
+    /// finished, which then rejoins the pass. Each batch is checked against the
+    /// rooms this owner is bound to NOW: a room unbound since it was asked is
+    /// neither fetched nor rewritten. A request that could not be read or
+    /// stored goes back to the queue for the owner's next wake.
     async fn apply_reopens(
         &self,
+        sink: &dyn InboundFrameSink,
         store: &dyn EventStore,
         peer: PeerId,
         pending: &mut VecDeque<ChannelPass>,
-        asked: Vec<(RoomId, super::reopen::Floor)>,
+        reopens: &super::Reopens,
     ) {
+        let asked = reopens.take(peer);
+        if asked.is_empty() {
+            return;
+        }
+        let bound = match sink.backfill_channels().await {
+            Ok(bound) => bound,
+            Err(error) => {
+                tracing::warn!(target: "airc::backfill", %peer, %error, "reopens kept: owner room bindings unavailable");
+                for (channel, since_ms) in asked {
+                    reopens.ask(peer, channel, since_ms);
+                }
+                return;
+            }
+        };
         for (channel, since_ms) in asked {
             let held = pending
                 .iter()
-                .position(|progress| progress.channel == channel);
-            let mut progress = match held.and_then(|index| pending.remove(index)) {
+                .position(|progress| progress.channel == channel)
+                .and_then(|index| pending.remove(index));
+            if !bound.contains(&channel) {
+                tracing::info!(target: "airc::backfill", %peer, %channel, "reopen dropped: this owner is no longer bound to the room");
+                continue;
+            }
+            let mut progress = match held {
                 Some(progress) => progress,
                 None => match read_coverage(store, peer, channel).await {
                     Ok((map, version)) if version > 0 => ChannelPass {
@@ -214,20 +244,24 @@ impl Airc {
                         version,
                         head_asked: false,
                         delivered: 0,
+                        unsaved: false,
                     },
                     Ok(_) => continue, // never walked: nothing recorded to reopen
                     Err(error) => {
-                        tracing::warn!(target: "airc::backfill", %peer, %channel, %error, "reopen not applied: coverage unreadable");
+                        tracing::warn!(target: "airc::backfill", %peer, %channel, %error, "reopen kept: coverage unreadable");
+                        reopens.ask(peer, channel, since_ms);
                         continue;
                     }
                 },
             };
-            if progress.map.reopen(since_ms) > 0 {
+            if progress.map.reopen(since_ms) > 0 || progress.unsaved {
+                progress.unsaved = true;
                 if let Err(error) = self
                     .store_backfill_coverage(store, peer, &mut progress)
                     .await
                 {
-                    tracing::warn!(target: "airc::backfill", %peer, %channel, %error, "reopen applied in this pass but not yet stored");
+                    tracing::warn!(target: "airc::backfill", %peer, %channel, %error, "reopen kept: not yet stored");
+                    reopens.ask(peer, channel, since_ms);
                 }
             }
             pending.push_back(progress);
@@ -443,6 +477,7 @@ impl Airc {
                     version,
                     head_asked: false,
                     delivered: 0,
+                    unsaved: false,
                 }),
                 Err(error) => tracing::warn!(
                     target: "airc::backfill",
@@ -455,7 +490,7 @@ impl Airc {
         }
         // Reopens are stored before anything is asked of the peer, so one asked
         // while the peer is away is durable from here on.
-        self.apply_reopens(store.as_ref(), peer, &mut pending, reopens.take(peer))
+        self.apply_reopens(sink.as_ref(), store.as_ref(), peer, &mut pending, reopens)
             .await;
         // One handshake for the whole pass, owned by the addressed sender; the
         // rooms do not each open their own.
@@ -473,7 +508,7 @@ impl Airc {
         loop {
             // Between pages: this owner is the only writer of these rows, so a
             // reopen lands on the map the next page continues from.
-            self.apply_reopens(store.as_ref(), peer, &mut pending, reopens.take(peer))
+            self.apply_reopens(sink.as_ref(), store.as_ref(), peer, &mut pending, reopens)
                 .await;
             let Some(mut progress) = pending.pop_front() else {
                 break;
