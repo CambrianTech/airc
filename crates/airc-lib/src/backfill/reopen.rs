@@ -31,14 +31,36 @@ pub enum BackfillReopen {
     NoHistory,
 }
 
+type Rooms = HashMap<RoomId, Floor>;
+
+/// Keep one entry per room, at the lower floor.
+fn lower(rooms: &mut Rooms, channel: RoomId, since_ms: Floor) {
+    let floor = match rooms.get(&channel) {
+        Some(Some(held)) => since_ms.map(|since| since.min(*held)),
+        Some(None) => None,
+        None => since_ms,
+    };
+    rooms.insert(channel, floor);
+}
+
+#[derive(Default)]
+struct Queues {
+    /// Asked and not yet taken by the owner.
+    asked: HashMap<PeerId, Rooms>,
+    /// Taken by the owner and not applied (unreadable, unwritable): out of the
+    /// running pass's reach, so a failing store cannot feed the pass its own
+    /// request again. They return at the owner's next pass.
+    deferred: HashMap<PeerId, Rooms>,
+}
+
 #[derive(Default)]
 pub(crate) struct Reopens {
-    asked: std::sync::Mutex<HashMap<PeerId, HashMap<RoomId, Floor>>>,
+    queues: std::sync::Mutex<Queues>,
 }
 
 impl Reopens {
-    fn asked(&self) -> std::sync::MutexGuard<'_, HashMap<PeerId, HashMap<RoomId, Floor>>> {
-        self.asked
+    fn queues(&self) -> std::sync::MutexGuard<'_, Queues> {
+        self.queues
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -46,22 +68,43 @@ impl Reopens {
     /// Ask the owner of `peer` to reopen `channel` down to `since_ms`. Asking
     /// twice keeps one entry per room, at the lower floor.
     pub(crate) fn ask(&self, peer: PeerId, channel: RoomId, since_ms: Floor) {
-        let mut asked = self.asked();
-        let rooms = asked.entry(peer).or_default();
-        let floor = match rooms.get(&channel) {
-            Some(Some(held)) => since_ms.map(|since| since.min(*held)),
-            Some(None) => None,
-            None => since_ms,
-        };
-        rooms.insert(channel, floor);
+        lower(
+            self.queues().asked.entry(peer).or_default(),
+            channel,
+            since_ms,
+        );
     }
 
     /// Everything asked of `peer`'s owner, removed: the owner applies it.
     pub(crate) fn take(&self, peer: PeerId) -> Vec<(RoomId, Floor)> {
-        self.asked()
+        self.queues()
+            .asked
             .remove(&peer)
             .map(|rooms| rooms.into_iter().collect())
             .unwrap_or_default() // nothing asked = nothing to apply
+    }
+
+    /// The owner could not apply this one now. It is held where `take` does
+    /// not see it until the owner's next pass begins.
+    pub(crate) fn defer(&self, peer: PeerId, channel: RoomId, since_ms: Floor) {
+        lower(
+            self.queues().deferred.entry(peer).or_default(),
+            channel,
+            since_ms,
+        );
+    }
+
+    /// A new pass of `peer`'s owner begins: what earlier passes deferred is
+    /// asked again, once.
+    pub(crate) fn pass_begins(&self, peer: PeerId) {
+        let mut queues = self.queues();
+        let Some(deferred) = queues.deferred.remove(&peer) else {
+            return;
+        };
+        let asked = queues.asked.entry(peer).or_default();
+        for (channel, since_ms) in deferred {
+            lower(asked, channel, since_ms);
+        }
     }
 }
 
@@ -85,5 +128,33 @@ mod tests {
         reopens.ask(peer, room, None);
         reopens.ask(peer, room, Some(100));
         assert_eq!(reopens.take(peer), vec![(room, None)], "no floor is lowest");
+    }
+
+    // what this catches: a request the owner could not store being handed back
+    // to the same pass, which under a store that keeps failing would reload
+    // the room and repeat without end (Codex's review of #1759 at 893fb1d4).
+    // A deferred request is invisible until the owner's next pass begins.
+    #[test]
+    fn a_deferred_request_is_out_of_the_running_pass_and_returns_with_the_next() {
+        let (peer, room) = (PeerId::from_u128(1), RoomId::from_u128(2));
+        let reopens = Reopens::default();
+        reopens.ask(peer, room, Some(300));
+        assert_eq!(reopens.take(peer).len(), 1);
+        reopens.defer(peer, room, Some(300));
+        for _ in 0..3 {
+            assert!(
+                reopens.take(peer).is_empty(),
+                "the pass that deferred it is not offered it again"
+            );
+        }
+        reopens.ask(peer, room, Some(100));
+        reopens.pass_begins(peer);
+        assert_eq!(
+            reopens.take(peer),
+            vec![(room, Some(100))],
+            "one entry at the lower floor, once"
+        );
+        reopens.pass_begins(peer);
+        assert!(reopens.take(peer).is_empty());
     }
 }
