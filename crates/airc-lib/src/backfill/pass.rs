@@ -30,7 +30,7 @@ use crate::Airc;
 
 /// The stored form's version. A row of another version is not read: the map
 /// then starts as a first contact, which claims less and fetches again.
-const COVERAGE_FORMAT: u32 = 1;
+const COVERAGE_FORMAT: u32 = 2;
 
 /// Scope of this owner's own backfill facts in the transcript's store.
 const OWN_SCOPE: &str = "backfill";
@@ -326,11 +326,11 @@ impl Airc {
                 None => return Ok(true),
             }
         };
-        let (before, since_ms, until_ms) = match ask {
-            Ask::Head => (None, None, None),
+        let (before, since_ms) = match ask {
+            Ask::Head => (None, None),
             Ask::Hole(index) => {
                 let hole = &progress.map.holes()[index];
-                (Some(hole.before), hole.floor_ms, hole.ceiling_ms)
+                (Some(hole.before), hole.floor_ms)
             }
         };
         if progress.room.is_none() {
@@ -350,7 +350,7 @@ impl Airc {
                     since: None,
                     limit: BACKFILL_PAGE,
                     since_ms,
-                    until_ms,
+                    until_ms: None,
                     cursor_paging: true,
                     before,
                     coverage: true,
@@ -401,6 +401,7 @@ impl Airc {
             } else {
                 None
             },
+            floor: response.floor,
         };
         match ask {
             Ask::Head => {

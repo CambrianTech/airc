@@ -13,10 +13,14 @@
 //! covered only by walking its pages edge to edge; a duplicate certifies nothing,
 //! because the responder ingests late arrivals at ITS newest end.
 //!
-//! A hole with a `floor_ms` is walked by time filter: its frames older than the
-//! floor are not sent. When such a hole reaches its lower edge it stays in the
-//! map, dormant, saying exactly what is known: this range is covered at or above
-//! the floor and unknown below it. A repair reopens it with an older floor.
+//! A hole with a `floor_ms` is walked down to that occurrence time and no further:
+//! the responder stops at the first envelope older than the floor and names the
+//! position to continue from ([`PageFloor::Crossed`]). The hole then stays in the
+//! map, dormant, at that position, saying exactly what is known: everything above
+//! it is held, and what lies below is unknown. A repair lowers the floor and the
+//! walk continues from there; nothing above it is asked again. A first contact
+//! with a room therefore costs the pages above its floor and one more, whatever
+//! the room's depth.
 
 use airc_bus::Cursor;
 use serde::{Deserialize, Serialize};
@@ -27,17 +31,28 @@ use serde::{Deserialize, Serialize};
 pub struct Hole {
     /// Lower edge; `None` reaches the start of the responder's history.
     pub after: Option<Cursor>,
-    /// Upper edge the stretch started with. Kept so a repair can walk it again.
-    pub top: Cursor,
     /// Where the walk continues: the next page is asked before this position.
+    /// Everything of the stretch at or above it is held.
     pub before: Cursor,
-    /// Only frames at or after this occurrence time are fetched. `None`: all of them.
+    /// The walk stops at the first envelope older than this occurrence time.
+    /// `None`: it walks to the lower edge.
     pub floor_ms: Option<u64>,
-    /// Only frames before this occurrence time are fetched: what an earlier walk
-    /// of this same stretch already brought.
-    pub ceiling_ms: Option<u64>,
-    /// Walked to its lower edge under `floor_ms`: unknown below the floor.
+    /// The walk met its floor at `before`: what lies below is unknown.
     pub dormant: bool,
+}
+
+/// Whether a page asked with a floor met it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PageFloor {
+    /// Every envelope the page examined is at or above the floor (or none was asked).
+    Above,
+    /// The page met an envelope older than the floor and consumed nothing from
+    /// it down. `resume_before` is the exclusive position a later, deeper ask
+    /// continues from: the oldest envelope it did consume, so the next page
+    /// starts at the first one it withheld. `None`: it consumed none, and the
+    /// ask's own upper bound stands.
+    Crossed { resume_before: Option<Cursor> },
 }
 
 /// What one answered page said, read once every frame of it was durably ingested.
@@ -47,6 +62,8 @@ pub struct Walked {
     pub newest: Option<Cursor>,
     /// The responder's continuation; `None` when its history ends in this page.
     pub next_before: Option<Cursor>,
+    /// Whether the page met the floor it was asked with.
+    pub floor: PageFloor,
 }
 
 /// What the head page meant for this map.
@@ -131,10 +148,8 @@ impl Coverage {
                     0,
                     Hole {
                         after: below,
-                        top: next_before,
                         before: next_before,
                         floor_ms: below.is_none().then_some(first_contact_floor_ms),
-                        ceiling_ms: None,
                         dormant: false,
                     },
                 );
@@ -156,6 +171,14 @@ impl Coverage {
             return false;
         };
         self.oldest_next = !self.oldest_next;
+        if let PageFloor::Crossed { resume_before } = page.floor {
+            // Held down to here, unknown below: say so, durably, at this position.
+            if let Some(resume_before) = resume_before {
+                hole.before = resume_before;
+            }
+            hole.dormant = true;
+            return false;
+        }
         let reached_edge = match page.next_before {
             None => true,
             Some(next_before) => hole
@@ -168,14 +191,8 @@ impl Coverage {
             }
             return true;
         }
-        if hole.floor_ms.is_some() {
-            // Covered at or above the floor, unknown below it: say so, durably.
-            hole.before = hole.top;
-            hole.ceiling_ms = None;
-            hole.dormant = true;
-        } else {
-            self.holes.remove(index);
-        }
+        // Walked to its lower edge without meeting a floor: every envelope of it is held.
+        self.holes.remove(index);
         false
     }
 
@@ -195,10 +212,10 @@ impl Coverage {
         }
     }
 
-    /// Reopen every stretch that is unknown below a floor newer than `since_ms`,
-    /// to be walked again down to `since_ms` (`None`: with no floor). What the
-    /// earlier walk brought is excluded by its floor becoming the ceiling.
-    /// Returns how many stretches were reopened.
+    /// Lower the floor of every stretch whose floor is newer than `since_ms` to
+    /// `since_ms` (`None`: no floor), so its walk continues from where it stands:
+    /// a dormant one resumes at the position it met its floor, and nothing above
+    /// that position is asked again. Returns how many stretches were lowered.
     pub fn reopen(&mut self, since_ms: Option<u64>) -> usize {
         let mut reopened = 0;
         for hole in &mut self.holes {
@@ -206,13 +223,9 @@ impl Coverage {
             if since_ms.is_some_and(|since| since >= floor) {
                 continue;
             }
-            if hole.dormant {
-                hole.ceiling_ms = Some(floor);
-                hole.before = hole.top;
-                hole.dormant = false;
-            }
-            // A stretch still being walked keeps its position: the pages already
-            // walked under the newer floor are walked again by a later reopen.
+            // Its position stands either way: every envelope above it was at or
+            // above the newer floor and is held.
+            hole.dormant = false;
             hole.floor_ms = since_ms;
             reopened += 1;
         }
@@ -234,6 +247,7 @@ mod tests {
         Walked {
             newest: Some(at(newest)),
             next_before: next_before.map(at),
+            floor: PageFloor::Above,
         }
     }
 
@@ -268,7 +282,8 @@ mod tests {
             0,
             &Walked {
                 newest: Some(at(699)),
-                next_before: Some(at(500))
+                next_before: Some(at(500)),
+                floor: PageFloor::Above,
             }
         ));
         assert_eq!(map.holes()[0].before, at(500));
@@ -277,7 +292,8 @@ mod tests {
             0,
             &Walked {
                 newest: Some(at(499)),
-                next_before: Some(at(90))
+                next_before: Some(at(90)),
+                floor: PageFloor::Above,
             }
         ));
         assert!(map.holes().is_empty());
@@ -294,8 +310,8 @@ mod tests {
         map.head_walked(&page(900, Some(800)), FLOOR);
         let holes = map.holes();
         assert_eq!(holes.len(), 2);
-        assert_eq!((holes[0].after, holes[0].top), (Some(at(500)), at(800)));
-        assert_eq!((holes[1].after, holes[1].top), (Some(at(100)), at(400)));
+        assert_eq!((holes[0].after, holes[0].before), (Some(at(500)), at(800)));
+        assert_eq!((holes[1].after, holes[1].before), (Some(at(100)), at(400)));
         assert_eq!(map.next_hole(), Some(0));
         // a head page that reaches the old head opens nothing
         assert_eq!(
@@ -341,6 +357,7 @@ mod tests {
                 &Walked {
                     newest: Some(step),
                     next_before: Some(step),
+                    floor: PageFloor::Above,
                 },
             );
         }
@@ -357,6 +374,7 @@ mod tests {
         let repeated = Walked {
             newest: Some(at(699)),
             next_before: Some(at(500)),
+            floor: PageFloor::Above,
         };
         assert!(map.hole_walked(0, &repeated));
         let once = map.holes().to_vec();
@@ -364,27 +382,34 @@ mod tests {
         assert_eq!(map.holes(), once);
     }
 
-    // what this catches: a first contact claiming a whole history it only
-    // filtered. The stretch below the first page is walked under the floor and
-    // then kept, dormant, as "unknown below the floor"; a repair reopens it
-    // with the earlier floor as its ceiling, and a repair with no floor ends it.
+    fn crossed(newest: u64, resume_before: Option<u64>) -> Walked {
+        Walked {
+            newest: Some(at(newest)),
+            next_before: None,
+            floor: PageFloor::Crossed {
+                resume_before: resume_before.map(at),
+            },
+        }
+    }
+
+    // what this catches: a first contact that pages a room's whole history to
+    // learn it is older than the floor, or that claims what it only filtered, or
+    // a repair that walks the held stretch again. The stretch below the first
+    // page stops where the responder met the floor and stays dormant AT that
+    // position; a repair lowers the floor and continues from it; a page that
+    // consumed nothing keeps the position; walking to the edge ends it.
     #[test]
-    fn first_contact_keeps_what_is_unknown_below_its_floor_and_a_repair_reopens_it() {
+    fn a_floored_stretch_stops_where_it_met_the_floor_and_a_repair_continues_from_there() {
         let mut map = Coverage::default();
         map.head_walked(&page(900, Some(700)), FLOOR);
         assert_eq!(map.holes()[0].floor_ms, Some(FLOOR));
-        assert!(!map.hole_walked(
-            0,
-            &Walked {
-                newest: Some(at(699)),
-                next_before: None
-            }
-        ));
+        // one page above the floor, then the page that meets it at 430
+        assert!(map.hole_walked(0, &page(699, Some(500))));
+        assert!(!map.hole_walked(0, &crossed(499, Some(430))));
         let hole = &map.holes()[0];
-        assert!(hole.dormant);
         assert_eq!(
-            (hole.after, hole.top, hole.before),
-            (None, at(700), at(700))
+            (hole.after, hole.before, hole.floor_ms, hole.dormant),
+            (None, at(430), Some(FLOOR), true)
         );
         assert_eq!(map.next_hole(), None, "a dormant stretch takes no turns");
 
@@ -396,29 +421,49 @@ mod tests {
         assert_eq!(map.reopen(Some(400)), 1);
         let hole = &map.holes()[0];
         assert_eq!(
-            (hole.floor_ms, hole.ceiling_ms, hole.dormant),
-            (Some(400), Some(FLOOR), false)
+            (hole.before, hole.floor_ms, hole.dormant),
+            (at(430), Some(400), false),
+            "the walk continues from where it stopped, under the lower floor"
         );
-        assert!(!map.hole_walked(
+        // the first page under the lower floor consumes nothing: position kept
+        assert!(!map.hole_walked(0, &crossed(429, None)));
+        let hole = &map.holes()[0];
+        assert_eq!((hole.before, hole.dormant), (at(430), true));
+        assert_eq!(
+            map.reopen(Some(400)),
             0,
-            &Walked {
-                newest: Some(at(699)),
-                next_before: None
-            }
-        ));
-        assert!(map.holes()[0].dormant);
+            "the same floor asks nothing again"
+        );
 
+        // a wider repair, then the walk reaches the start of the history
         assert_eq!(map.reopen(None), 1);
-        assert!(!map.hole_walked(
-            0,
-            &Walked {
-                newest: Some(at(699)),
-                next_before: None
-            }
-        ));
-        assert!(
-            map.holes().is_empty(),
-            "walked with no floor: fully covered"
+        assert_eq!(map.reopen(None), 0);
+        assert!(map.hole_walked(0, &page(429, Some(200))));
+        assert!(!map.hole_walked(0, &page(199, None)));
+        assert!(map.holes().is_empty(), "walked to the edge: fully held");
+    }
+
+    // what this catches: a repair of the first-contact stretch lowering or
+    // waking a gap between two known positions, which has no floor and is
+    // always fetched whole.
+    #[test]
+    fn a_repair_leaves_stretches_without_a_floor_alone() {
+        let mut map = Coverage::default();
+        map.head_walked(&page(300, Some(250)), FLOOR);
+        assert!(!map.hole_walked(0, &crossed(249, Some(240))));
+        map.head_walked(&page(900, Some(700)), FLOOR);
+        let before = map.holes().to_vec();
+        assert_eq!(before.len(), 2);
+        assert_eq!(before[0].floor_ms, None);
+        assert_eq!(map.reopen(Some(10)), 1);
+        assert_eq!(map.holes()[0], before[0], "the gap above is untouched");
+        assert_eq!(
+            (
+                map.holes()[1].before,
+                map.holes()[1].floor_ms,
+                map.holes()[1].dormant
+            ),
+            (at(240), Some(10), false)
         );
     }
 
@@ -441,6 +486,7 @@ mod tests {
         let gone = Walked {
             newest: None,
             next_before: None,
+            floor: PageFloor::Above,
         };
         assert_eq!(map.head_walked(&gone, FLOOR), HeadOutcome::Reset);
         assert_eq!((map.head(), map.holes().len()), (None, 0));
@@ -474,6 +520,7 @@ mod tests {
             &Walked {
                 newest: Some(at(699)),
                 next_before: Some(at(500)),
+                floor: PageFloor::Above,
             },
         );
         let stored = serde_json::to_string(&map).unwrap();

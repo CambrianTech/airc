@@ -84,13 +84,17 @@ async fn boot_linked(config: RoutedForwarderConfig) -> LinkedMachine {
     }
 }
 
-/// Publish more than one backfill page of durable history into `channel` on
-/// `machine`, so a first walk of it is truncated and leaves a stretch recorded
-/// below its floor (an untruncated first page covers the whole history and
-/// records nothing below it).
-async fn seed_more_than_a_page(machine: &Machine, channel: airc_core::RoomId, from: PeerId) {
+/// Publish `count` durable events into `channel` on `machine`; their ids,
+/// oldest first.
+async fn seed_history(
+    machine: &Machine,
+    channel: airc_core::RoomId,
+    from: PeerId,
+    count: usize,
+) -> Vec<EventId> {
     use airc_bus::envelope::{DeliveryClass, Envelope, Kind};
-    for n in 0..airc_lib::backfill::BACKFILL_PAGE + 50 {
+    let mut ids = Vec::with_capacity(count);
+    for n in 0..count {
         let env = Envelope::new(
             channel,
             (from, airc_core::ClientId::new()),
@@ -98,6 +102,7 @@ async fn seed_more_than_a_page(machine: &Machine, channel: airc_core::RoomId, fr
             DeliveryClass::Durable,
             bytes::Bytes::from(Body::text(format!("seeded history {n}")).to_payload()),
         );
+        ids.push(env.event_id);
         machine
             .daemon
             .router()
@@ -108,6 +113,31 @@ async fn seed_more_than_a_page(machine: &Machine, channel: airc_core::RoomId, fr
             tokio::task::yield_now().await;
         }
     }
+    ids
+}
+
+/// More than one backfill page of history, so a first walk of it is truncated
+/// and leaves a stretch below its first page.
+async fn seed_more_than_a_page(
+    machine: &Machine,
+    channel: airc_core::RoomId,
+    from: PeerId,
+) -> Vec<EventId> {
+    seed_history(
+        machine,
+        channel,
+        from,
+        airc_lib::backfill::BACKFILL_PAGE + 50,
+    )
+    .await
+}
+
+/// How many copies of each of `ids` `scope` holds in its current room.
+async fn copies_of(scope: &Airc, ids: &[EventId]) -> Vec<usize> {
+    let held = scope.page_recent(4_096).await.expect("page_recent");
+    ids.iter()
+        .map(|id| held.iter().filter(|event| event.event_id == *id).count())
+        .collect()
 }
 
 /// Open a LAN-gateway handle on `machine` with the (optionally
@@ -692,8 +722,8 @@ async fn owner_backfill_recovers_history_and_quiet_reconnect_exactly_once() {
     })
     .await
     .expect("both initial recovery owners settle before the first disconnect");
-    // The walk reached the first-contact floor: nothing is left to ask, and the
-    // stretch below the floor stays recorded as unknown, never as covered.
+    // Every event of this history is newer than the first-contact floor, so the
+    // walk reached its start: nothing is left to ask and nothing is unknown.
     let walked = receiving
         .gateway
         .backfill_coverage(source_gateway.peer_id(), room.channel)
@@ -701,8 +731,8 @@ async fn owner_backfill_recovers_history_and_quiet_reconnect_exactly_once() {
         .expect("stored coverage after the walk");
     assert_eq!(walked.next_hole(), None, "no open stretch: {walked:?}");
     assert!(
-        walked.holes().len() == 1 && walked.holes()[0].dormant,
-        "below the first-contact floor is unknown, not covered: {walked:?}"
+        walked.holes().is_empty(),
+        "walked to the start above the floor: fully held: {walked:?}"
     );
 
     let (source_gone, mut source_disconnects) = tokio::sync::mpsc::channel(2);
@@ -955,6 +985,10 @@ struct HistoryReadProbe {
     reads: std::sync::Mutex<Vec<(airc_core::RoomId, Option<airc_bus::Cursor>)>>,
     /// Rooms this owner reports itself no longer bound to.
     unbound: std::sync::Mutex<Vec<airc_core::RoomId>>,
+    /// Events this owner's history holds as two days old: the daemon stamps
+    /// with the wall clock, so history older than a first-contact floor is
+    /// made here, where the owner's history is read.
+    aged: std::sync::Mutex<std::collections::HashSet<EventId>>,
     active: AtomicUsize,
     max_active: AtomicUsize,
 }
@@ -1014,6 +1048,21 @@ impl InboundFrameSink for ControlledHistory {
                 let _ = hold.released.await;
             }
             probe.active.fetch_sub(1, Ordering::SeqCst);
+            let aged = probe.aged.lock().expect("aged history").clone();
+            if !aged.is_empty() {
+                return page.map(|page| {
+                    page.into_iter()
+                        .map(|env| {
+                            if !aged.contains(&env.event_id) {
+                                return env;
+                            }
+                            let mut old = (*env).clone();
+                            old.occurred_at_ms -= 2 * airc_lib::backfill::BACKFILL_LOOKBACK_MS;
+                            Arc::new(old)
+                        })
+                        .collect()
+                });
+            }
         }
         page
     }
@@ -1904,11 +1953,26 @@ async fn a_reopen_asked_during_a_delayed_page_is_applied_by_the_pass_owner_and_s
         .expect("control");
     let publisher = responder.attach("publisher").await;
     let room = publisher.join(ROOM).await.expect("project room");
+    // Two and a half pages, the oldest 250 events two days old in the
+    // responder's history: below the first-contact floor, and more than a page
+    // deep, so a walk that pages on past its floor is seen in the read count.
+    let seeded = seed_history(
+        &responder,
+        room.channel,
+        publisher.peer_id(),
+        2 * airc_lib::backfill::BACKFILL_PAGE + 100,
+    )
+    .await;
+    let old = seeded[..250].to_vec();
+    history_probe
+        .aged
+        .lock()
+        .expect("aged history")
+        .extend(old.iter().copied());
     let said = publisher
         .say("history walked once, then asked for again")
         .await
         .expect("history");
-    seed_more_than_a_page(&responder, room.channel, publisher.peer_id()).await;
 
     let receiving = boot_linked(RoutedForwarderConfig::default()).await;
     let diag = MemoryDiagnosticSink::default();
@@ -1954,6 +2018,36 @@ async fn a_reopen_asked_during_a_delayed_page_is_applied_by_the_pass_owner_and_s
     assert!(
         first.holes().len() == 1 && first.holes()[0].dormant,
         "the first walk leaves below its floor unknown: {first:?}"
+    );
+    // The 12-16 shape: history older than the floor is withheld, every event of
+    // it, and the walk stopped where it met the floor: the newest-end page and
+    // the one page that crossed, not the two more that lie below.
+    assert_eq!(
+        copies_of(&reader, &old).await,
+        vec![0; old.len()],
+        "nothing older than the floor is brought by a first contact"
+    );
+    assert_eq!(
+        copies_of(&reader, &seeded[250..]).await,
+        vec![1; seeded.len() - 250],
+        "everything at or above the floor is, once"
+    );
+    let reads_of_room = || {
+        history_probe
+            .reads
+            .lock()
+            .expect("history read trace")
+            .iter()
+            .filter(|(channel, _)| *channel == room.channel)
+            .count()
+    };
+    // One pass is the newest-end page and the page that crosses the floor; a
+    // second pass adds one newest-end page. Walking on to the start of the
+    // history would be four reads in a single pass.
+    assert!(
+        (2..4).contains(&reads_of_room()),
+        "a first contact stops at its floor, read {} pages",
+        reads_of_room()
     );
 
     // Refused before anything changes: a room this owner is not bound to, and a
@@ -2044,6 +2138,13 @@ async fn a_reopen_asked_during_a_delayed_page_is_applied_by_the_pass_owner_and_s
         1,
         "nothing delivered twice"
     );
+    // The repair brought exactly what the floor withheld: every event on both
+    // sides of the position the first walk stopped at, each once.
+    assert_eq!(
+        copies_of(&reader, &seeded).await,
+        vec![1; seeded.len()],
+        "every event of the history is held exactly once"
+    );
 }
 
 // what this catches: a queued reopen for a room this owner has since left being
@@ -2071,15 +2172,23 @@ async fn a_queued_reopen_for_a_room_since_unbound_is_neither_fetched_nor_rewritt
         .expect("control");
     let publisher = responder.attach("publisher").await;
     let kept = publisher.join(ROOM).await.expect("kept room");
-    let kept_said = publisher.say("kept room history").await.expect("history");
     let left_publisher = responder.attach("left-publisher").await;
     let left = left_publisher.join(LEFT).await.expect("left room");
+    // Each room's oldest events are two days old in the responder's history, so
+    // a first walk leaves a stretch below its floor for a reopen to ask about.
+    let kept_seeded = seed_more_than_a_page(&responder, kept.channel, publisher.peer_id()).await;
+    let left_seeded =
+        seed_more_than_a_page(&responder, left.channel, left_publisher.peer_id()).await;
+    responder_probe
+        .aged
+        .lock()
+        .expect("aged history")
+        .extend(kept_seeded[..30].iter().chain(&left_seeded[..30]).copied());
+    let kept_said = publisher.say("kept room history").await.expect("history");
     let left_said = left_publisher
         .say("left room history")
         .await
         .expect("history");
-    seed_more_than_a_page(&responder, kept.channel, publisher.peer_id()).await;
-    seed_more_than_a_page(&responder, left.channel, left_publisher.peer_id()).await;
 
     let machine = Machine::boot().await;
     machine.pin_identity("fixture:reopen-unbound").await;

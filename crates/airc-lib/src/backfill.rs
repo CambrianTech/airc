@@ -98,7 +98,7 @@ mod coverage;
 mod pass;
 mod reopen;
 
-pub use coverage::{Coverage, HeadOutcome, Hole, Walked};
+pub use coverage::{Coverage, HeadOutcome, Hole, PageFloor, Walked};
 pub(crate) use pass::PassEnd;
 pub use reopen::BackfillReopen;
 pub(crate) use reopen::Reopens;
@@ -181,6 +181,38 @@ pub struct BackfillResponse {
     /// Positions recorded under one generation mean nothing under the next.
     #[serde(default)]
     pub history: Option<uuid::Uuid>,
+    /// Whether the page met the request's `since_ms`. Required: a reply without
+    /// it cannot say where a floored walk stopped, and is refused.
+    pub floor: PageFloor,
+}
+
+/// What a page consumes of `raw` (the owner's order, oldest first) under the
+/// floor `since_ms`: the index its consumed envelopes start at, and whether it
+/// met the floor. It stops at the FIRST envelope older than the floor, reading
+/// from the newest end, and consumes nothing from there down, so every envelope
+/// it withholds lies below the position it names, whatever their own times are
+/// (an owner whose wall clock stepped back keeps those reachable by a deeper
+/// ask). `asked_before` is the request's own upper bound, which stands when the
+/// page consumed nothing.
+pub fn consume_above_floor(
+    raw: &[std::sync::Arc<airc_bus::Envelope>],
+    since_ms: Option<u64>,
+    asked_before: Option<airc_bus::Cursor>,
+) -> (usize, PageFloor) {
+    let crossing =
+        since_ms.and_then(|since| raw.iter().rposition(|env| env.occurred_at_ms < since));
+    match crossing {
+        None => (0, PageFloor::Above),
+        Some(crossing) => (
+            crossing + 1,
+            PageFloor::Crossed {
+                resume_before: raw
+                    .get(crossing + 1)
+                    .map(|env| env.cursor())
+                    .or(asked_before),
+            },
+        ),
+    }
 }
 
 /// First contact with a responder fetches only frames this recent; what lies
@@ -265,6 +297,20 @@ fn decode_page(
         return Err(AircError::Transport(
             "backfill reply names no history generation".to_string(),
         ));
+    }
+    if let PageFloor::Crossed { resume_before } = response.floor {
+        // A page can only meet a floor it was asked with, names where it
+        // stopped inside what was asked, and is never also "more above".
+        let inside = match (resume_before, request.before) {
+            (Some(resume), Some(asked)) => !asked.is_before(&resume),
+            (None, Some(_)) => false,
+            (_, None) => true,
+        };
+        if request.since_ms.is_none() || response.truncated || !inside {
+            return Err(AircError::Transport(
+                "backfill reply's floor position is inconsistent".to_string(),
+            ));
+        }
     }
     if response.channel != request.channel {
         return Err(AircError::Transport(
@@ -448,10 +494,13 @@ impl Airc {
             .backfill_page(request.channel, request.before, limit + 1)
             .await
             .map_err(AircError::Transport)?;
-        let truncated = raw.len() > limit;
-        if truncated {
+        let more = raw.len() > limit;
+        if more {
             raw.drain(..raw.len() - limit);
         }
+        let (consumed_from, floor) = consume_above_floor(&raw, request.since_ms, request.before);
+        // A page that met its floor ends the walk there: it is not "more above".
+        let truncated = more && floor == PageFloor::Above;
         let next_before = if truncated {
             raw.first().map(|env| env.cursor())
         } else {
@@ -459,15 +508,12 @@ impl Airc {
         };
         let newest = raw.last().map(|env| env.cursor());
         // Continue from the raw owner cursor, NOT the oldest returned frame:
-        // time filters and machine-local kinds may yield an empty full page.
-        let mut frames = Vec::with_capacity(raw.len());
-        for env in raw.iter().filter(|env| {
+        // machine-local kinds may yield an empty full page.
+        let mut frames = Vec::with_capacity(raw.len() - consumed_from);
+        for env in raw[consumed_from..].iter().filter(|env| {
             request
-                .since_ms
-                .is_none_or(|since| env.occurred_at_ms >= since)
-                && request
-                    .until_ms
-                    .is_none_or(|until| env.occurred_at_ms < until)
+                .until_ms
+                .is_none_or(|until| env.occurred_at_ms < until)
         }) {
             if let Some(frame) = crate::route_forwarder::build_forward_frame(self, env, false)
                 .map_err(AircError::Transport)?
@@ -485,6 +531,7 @@ impl Airc {
             coverage: true,
             newest,
             history: Some(history),
+            floor,
         })
     }
 }
@@ -567,6 +614,7 @@ mod tests {
             coverage: true,
             newest: None,
             history: None,
+            floor: PageFloor::Above,
         };
         let decoded: BackfillResponse =
             serde_json::from_value(serde_json::to_value(&full).unwrap()).unwrap();
@@ -663,6 +711,7 @@ mod tests {
             coverage: true,
             newest: Some(cursor),
             history: Some(uuid::Uuid::from_u128(7)),
+            floor: PageFloor::Above,
         };
         assert!(decode_page(serde_json::to_value(&response).unwrap(), &request).is_ok());
         request.before = Some(cursor);
@@ -689,5 +738,149 @@ mod tests {
         response.truncated = false;
         response.channel = RoomId::new();
         assert!(decode_page(serde_json::to_value(&response).unwrap(), &request).is_err());
+    }
+
+    fn aged(counter: u64, occurred_at_ms: u64) -> std::sync::Arc<airc_bus::Envelope> {
+        let mut env = airc_bus::Envelope::new(
+            RoomId::from_uuid(uuid::Uuid::from_u128(1)),
+            (PeerId::from_u128(1), airc_core::ClientId::from_u128(1)),
+            airc_bus::envelope::Kind::Message,
+            airc_bus::DeliveryClass::Durable,
+            bytes::Bytes::new(),
+        )
+        .with_event_id(EventId::from_u128(counter as u128));
+        env.seq = airc_bus::Seq::new(1, counter);
+        env.occurred_at_ms = occurred_at_ms;
+        std::sync::Arc::new(env)
+    }
+
+    // what this catches: the page that crosses the floor losing the envelopes it
+    // withheld (Codex's review of #1759: continuing from the whole raw page's
+    // oldest position skips them for good), in each shape the crossing takes: in
+    // the middle of a page, a page that is all older (the ask's own bound stands),
+    // a page that is all newer, and an owner whose clock stepped back, where the
+    // walk stops at the FIRST older envelope so the newer one below it stays
+    // reachable.
+    #[test]
+    fn a_page_stops_at_the_first_envelope_older_than_its_floor_and_names_where() {
+        let asked = airc_bus::Cursor::new(airc_bus::Seq::new(1, 99), EventId::from_u128(99));
+        let at = |env: &std::sync::Arc<airc_bus::Envelope>| env.cursor();
+        // oldest first: 10 and 11 are old, 12 and 13 are recent
+        let raw = vec![aged(10, 50), aged(11, 60), aged(12, 500), aged(13, 600)];
+        assert_eq!(
+            consume_above_floor(&raw, Some(100), Some(asked)),
+            (
+                2,
+                PageFloor::Crossed {
+                    resume_before: Some(at(&raw[2]))
+                }
+            ),
+            "the next ask, before the oldest consumed, starts at the first withheld"
+        );
+        assert_eq!(
+            consume_above_floor(&raw, Some(1_000), Some(asked)),
+            (
+                4,
+                PageFloor::Crossed {
+                    resume_before: Some(asked)
+                }
+            ),
+            "nothing consumed: the ask's own upper bound stands"
+        );
+        assert_eq!(
+            consume_above_floor(&raw, Some(1_000), None),
+            (
+                4,
+                PageFloor::Crossed {
+                    resume_before: None
+                }
+            )
+        );
+        assert_eq!(
+            consume_above_floor(&raw, Some(10), Some(asked)),
+            (0, PageFloor::Above)
+        );
+        assert_eq!(
+            consume_above_floor(&raw, None, Some(asked)),
+            (0, PageFloor::Above)
+        );
+        assert_eq!(
+            consume_above_floor(&[], Some(100), Some(asked)),
+            (0, PageFloor::Above)
+        );
+        // the clock stepped back: 21 is old, 20 below it is recent again
+        let stepped = vec![aged(20, 700), aged(21, 50), aged(22, 800)];
+        assert_eq!(
+            consume_above_floor(&stepped, Some(100), Some(asked)),
+            (
+                2,
+                PageFloor::Crossed {
+                    resume_before: Some(at(&stepped[2]))
+                }
+            ),
+            "it stops at the first older envelope; the newer one below it is not sent and not skipped"
+        );
+    }
+
+    // what this catches: a reply whose floor position the asker would record
+    // although it cannot be true: a floor met with none asked, a position above
+    // what was asked, a floor met on a page that also says there is more, and a
+    // reply with no floor field at all.
+    #[test]
+    fn a_reply_whose_floor_position_cannot_be_true_is_refused() {
+        let mut request = a_request();
+        let asked = airc_bus::Cursor::new(airc_bus::Seq::new(2, 40), EventId::from_u128(40));
+        let below = airc_bus::Cursor::new(airc_bus::Seq::new(2, 30), EventId::from_u128(30));
+        let above = airc_bus::Cursor::new(airc_bus::Seq::new(2, 50), EventId::from_u128(50));
+        request.before = Some(asked);
+        request.since_ms = Some(1_000);
+        let mut response = BackfillResponse {
+            channel: request.channel,
+            events: Vec::new(),
+            frames: Vec::new(),
+            truncated: false,
+            cursor_paging: true,
+            next_before: None,
+            coverage: true,
+            newest: Some(below),
+            history: Some(uuid::Uuid::from_u128(7)),
+            floor: PageFloor::Crossed {
+                resume_before: Some(below),
+            },
+        };
+        let decode = |response: &BackfillResponse, request: &BackfillRequest| {
+            decode_page(serde_json::to_value(response).unwrap(), request)
+        };
+        assert!(decode(&response, &request).is_ok());
+        response.floor = PageFloor::Crossed {
+            resume_before: Some(asked),
+        };
+        assert!(decode(&response, &request).is_ok(), "nothing consumed");
+        response.floor = PageFloor::Crossed {
+            resume_before: Some(above),
+        };
+        assert!(decode(&response, &request).is_err(), "above what was asked");
+        response.floor = PageFloor::Crossed {
+            resume_before: None,
+        };
+        assert!(
+            decode(&response, &request).is_err(),
+            "an asked bound was dropped"
+        );
+        response.floor = PageFloor::Crossed {
+            resume_before: Some(below),
+        };
+        request.since_ms = None;
+        assert!(decode(&response, &request).is_err(), "no floor was asked");
+        request.since_ms = Some(1_000);
+        response.truncated = true;
+        response.next_before = Some(below);
+        assert!(
+            decode(&response, &request).is_err(),
+            "met the floor and more above"
+        );
+        let mut bare = serde_json::to_value(&response).unwrap();
+        bare.as_object_mut().unwrap().remove("floor");
+        assert!(decode_page(bare, &request).is_err(), "no floor field");
     }
 }
