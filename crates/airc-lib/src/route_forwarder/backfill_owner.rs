@@ -1,7 +1,7 @@
 //! The one backfill pass owner per peer: a task that runs passes while they
 //! are requested, and waits suspended while nothing can carry one.
 
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 use airc_core::PeerId;
 use airc_diagnostics::{DiagnosticCode, DiagnosticComponent, DiagnosticEvent};
