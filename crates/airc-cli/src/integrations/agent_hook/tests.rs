@@ -65,7 +65,7 @@ fn a_receipt_says_what_its_kind_attests_and_is_never_an_unread_message() {
             } else {
                 airc_core::PeerId::new()
             },
-            client_id: airc_core::ClientId::new(),
+            client_id: receipt.client_id,
             kind,
             received_at_ms: 1,
         };
@@ -607,13 +607,7 @@ async fn burst_larger_than_a_turn_becomes_bounded_history_and_keeps_its_requests
         .partition(|e| e.kind == TranscriptKind::Receipt);
     let mut answered: Vec<String> = receipts
         .iter()
-        .map(|e| match &e.body {
-            Some(Body::Binary(bytes)) => airc_core::Receipt::decode(bytes)
-                .unwrap()
-                .event_id
-                .to_string(),
-            other => panic!("a receipt carries its typed payload, got {other:?}"),
-        })
+        .map(|e| e.receipt_evidence().unwrap().event_id.to_string())
         .collect();
     answered.sort();
     let mut asked = vec![

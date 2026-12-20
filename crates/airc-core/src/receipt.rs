@@ -62,8 +62,44 @@ impl Receipt {
         Ok(bytes)
     }
 
-    pub fn decode(bytes: &[u8]) -> Result<Self, ReceiptUnreadable> {
-        ciborium::from_reader(bytes).map_err(|error| ReceiptUnreadable(error.to_string()))
+    fn decode(mut bytes: &[u8]) -> Result<Self, ReceiptUnreadable> {
+        let receipt = ciborium::from_reader(&mut bytes)
+            .map_err(|error| ReceiptUnreadable(error.to_string()))?;
+        if !bytes.is_empty() {
+            return Err(ReceiptUnreadable("trailing data after receipt".into()));
+        }
+        Ok(receipt)
+    }
+}
+
+impl crate::TranscriptEvent {
+    /// Read one acknowledgment in its publishing context. Only a Read says the
+    /// consumer saw the message. Arrival order carries no information about that.
+    /// This checks consistency with the envelope, whose authentication belongs
+    /// to the transport. It does not verify the original message's audience.
+    pub fn receipt_evidence(&self) -> Result<Receipt, ReceiptUnreadable> {
+        if self.kind != crate::TranscriptKind::Receipt {
+            return Err(ReceiptUnreadable("event is not a receipt".into()));
+        }
+        let Some(crate::Body::Binary(bytes)) = &self.body else {
+            return Err(ReceiptUnreadable("missing binary payload".into()));
+        };
+        let receipt = Receipt::decode(bytes)?;
+        if receipt.peer_id != self.peer_id || receipt.client_id != self.client_id {
+            return Err(ReceiptUnreadable(
+                "sender or session differs from the envelope".into(),
+            ));
+        }
+        if self
+            .receipt
+            .as_ref()
+            .is_some_and(|stored| stored != &receipt)
+        {
+            return Err(ReceiptUnreadable(
+                "stored receipt differs from the payload".into(),
+            ));
+        }
+        Ok(receipt)
     }
 }
 
@@ -87,5 +123,63 @@ mod tests {
             receipt
         );
         assert!(Receipt::decode(b"\xff\x00").is_err());
+    }
+
+    // A decodable payload alone cannot establish who acknowledged the event.
+    #[test]
+    fn evidence_is_bound_to_one_sender_session_and_payload() {
+        let mut receipt = Receipt {
+            event_id: EventId::new(),
+            peer_id: PeerId::new(),
+            client_id: ClientId::new(),
+            kind: ReceiptKind::Delivered,
+            received_at_ms: 42,
+        };
+        let mut event = crate::TranscriptEvent {
+            event_id: EventId::new(),
+            room_id: crate::RoomId::new(),
+            peer_id: receipt.peer_id,
+            client_id: receipt.client_id,
+            kind: crate::TranscriptKind::Receipt,
+            occurred_at_ms: 100,
+            lamport: 2,
+            target: crate::MentionTarget::Peer(PeerId::new()),
+            headers: crate::Headers::new(),
+            body: None,
+            attachment: None,
+            receipt: None,
+            metadata: serde_json::Value::Null,
+        };
+        assert!(event.receipt_evidence().is_err());
+        for kind in [
+            ReceiptKind::Read,
+            ReceiptKind::Applied,
+            ReceiptKind::Delivered,
+        ] {
+            receipt.kind = kind;
+            event.body = Some(crate::Body::Binary(receipt.encode().unwrap()));
+            assert_eq!(event.receipt_evidence().unwrap(), receipt);
+        }
+        event.receipt = Some(receipt.clone());
+        assert_eq!(event.receipt_evidence().unwrap(), receipt);
+        event.receipt.as_mut().unwrap().kind = ReceiptKind::Read;
+        assert!(event.receipt_evidence().is_err());
+        event.receipt = None;
+        event.client_id = ClientId::new();
+        assert!(event.receipt_evidence().is_err());
+        event.client_id = receipt.client_id;
+        event.peer_id = PeerId::new();
+        assert!(event.receipt_evidence().is_err());
+        event.peer_id = receipt.peer_id;
+        event.kind = crate::TranscriptKind::Message;
+        assert!(event.receipt_evidence().is_err());
+        event.kind = crate::TranscriptKind::Receipt;
+        let one = receipt.encode().unwrap();
+        event.body = Some(crate::Body::Binary(one.repeat(2)));
+        assert!(event.receipt_evidence().is_err());
+        event.body = Some(crate::Body::Binary(one[..one.len() - 1].to_vec()));
+        assert!(event.receipt_evidence().is_err());
+        event.body = Some(crate::Body::text("Read"));
+        assert!(event.receipt_evidence().is_err());
     }
 }
