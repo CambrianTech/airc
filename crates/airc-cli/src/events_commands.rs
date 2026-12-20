@@ -112,7 +112,7 @@ async fn run_backfill(
             println!("backfill of {room} from {peer}: the daemon has no recovery owner")
         }
         Standing::HistoryReplaced => println!(
-            "backfill of {room} from {peer}: NOT applied; the peer replaced its history since the last repair of this room, which was voided with it. The record restarted as a first contact of the new history: repeat this command to repair that one"
+            "backfill of {room} from {peer}: an earlier repair targeted a replaced history. This call made no change. Check the current coverage before requesting another repair."
         ),
     }
     Ok(())

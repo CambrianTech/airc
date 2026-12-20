@@ -29,10 +29,9 @@ pub enum BackfillReopen {
     UnknownRoom,
     /// No link with an owner history to read the record from.
     NoHistory,
-    /// An earlier repair of this room was granted against a history the peer
-    /// has since replaced. Nothing of it was applied to the new history, whose
-    /// record restarted as a first contact, and THIS request was not applied
-    /// either: ask again to repair the new history. Said once per replacement.
+    /// An earlier repair targeted a replaced history. This call made no
+    /// change. Check the current coverage before requesting another repair.
+    /// Said once per replacement.
     HistoryReplaced,
 }
 
@@ -67,6 +66,30 @@ fn requests(rooms: Rooms) -> Vec<(RoomId, Asked)> {
         .into_iter()
         .map(|((channel, history), since_ms)| (channel, Asked { since_ms, history }))
         .collect()
+}
+
+/// Apply every request of one room to its map: those asked against the
+/// generation the map is bound to lower its floors; any asked against another
+/// generation is not applied and marks the repair void. The current ones go
+/// first, because a repair applied to the map clears an older void mark and
+/// must not clear this one. Returns whether the map changed and must be stored.
+/// Applying the same group to the same stored map again gives the same map, so
+/// a group deferred after a failed write is simply applied again.
+pub(crate) fn apply_group(map: &mut super::Coverage, group: &[Asked]) -> bool {
+    let mut changed = false;
+    let mut stale = false;
+    for asked in group {
+        if asked.history == map.history() {
+            changed |= map.reopen(asked.since_ms) > 0;
+        } else {
+            stale = true;
+        }
+    }
+    if stale && !map.repair_void() {
+        map.void_repair();
+        changed = true;
+    }
+    changed
 }
 
 #[derive(Default)]
@@ -194,6 +217,74 @@ mod tests {
         assert!(reopens.tell_replaced(peer, room, newer.history));
         assert!(!reopens.tell_replaced(peer, room, newer.history));
         assert!(reopens.tell_replaced(peer, room, Some(uuid::Uuid::from_u128(9))));
+    }
+
+    // what this catches: a stale and a current request for one room being
+    // written separately, so that a failed write of one loses the other
+    // (Codex's review of #1759 at 4f708621). Both land on the map in one
+    // change, in either order: the current one's floor is applied, the stale
+    // one marks the repair void and is not applied; and the group applied
+    // again to the map as it was stored (the retry after a failed write)
+    // gives the same map, while applied to its own result it changes nothing.
+    #[test]
+    fn a_stale_and_a_current_request_land_on_the_map_together_and_again_on_retry() {
+        use super::super::coverage::{PageFloor, Walked};
+        let (old, current) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+        let position = |counter: u64| {
+            airc_bus::Cursor::new(
+                airc_bus::Seq::new(1, counter),
+                airc_core::EventId::from_u128(counter as u128),
+            )
+        };
+        let mut stored = super::super::Coverage::default();
+        stored.bind(current);
+        stored.head_walked(
+            &Walked {
+                newest: Some(position(300)),
+                next_before: None,
+                floor: PageFloor::Crossed {
+                    resume_before: Some(position(240)),
+                },
+            },
+            1_000,
+        );
+        let stale = Asked {
+            since_ms: None,
+            history: Some(old),
+        };
+        let fresh = Asked {
+            since_ms: Some(400),
+            history: Some(current),
+        };
+        let mut results = Vec::new();
+        for group in [[stale, fresh], [fresh, stale]] {
+            let mut map = stored.clone();
+            assert!(apply_group(&mut map, &group));
+            assert!(map.repair_void(), "the stale request is recorded as void");
+            assert_eq!(
+                (map.holes()[0].floor_ms, map.holes()[0].dormant),
+                (Some(400), false),
+                "the current request's own floor, not the stale unlimited one"
+            );
+            assert!(
+                !apply_group(&mut map.clone(), &group),
+                "nothing more to store"
+            );
+            results.push(map);
+        }
+        assert_eq!(
+            results[0], results[1],
+            "order within the group does not matter"
+        );
+        // the retry: the write failed, the group was deferred, the stored map is unchanged
+        let mut retried = stored.clone();
+        assert!(apply_group(&mut retried, &[stale, fresh]));
+        assert_eq!(retried, results[0]);
+        // a stale request alone changes only the mark
+        let mut only_stale = stored.clone();
+        assert!(apply_group(&mut only_stale, &[stale]));
+        assert!(only_stale.repair_void());
+        assert_eq!(only_stale.holes(), stored.holes());
     }
 
     // what this catches: a repeated repair request growing the queue, or a

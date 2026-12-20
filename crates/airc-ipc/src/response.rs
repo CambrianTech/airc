@@ -358,9 +358,9 @@ pub enum ReopenBackfillResponse {
     UnknownRoom,
     /// The daemon has no recovery owner or no history to read the record from.
     NoHistory,
-    /// An earlier repair of this room was voided because the peer replaced its
-    /// history; this request was not applied either. Ask again to repair the
-    /// new history. Said once per replacement.
+    /// An earlier repair targeted a replaced history. This call made no
+    /// change. Check the current coverage before requesting another repair.
+    /// Said once per replacement.
     HistoryReplaced,
 }
 

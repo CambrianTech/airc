@@ -15,7 +15,7 @@
 //! a replaced transcript takes its claims of coverage with it, and answers
 //! other nodes under a new generation.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -240,12 +240,19 @@ impl Airc {
                 return;
             }
         };
-        // Rooms asked against a history their map is no longer bound to. Marked
-        // after every current request of this batch is applied, so a current
-        // request neither hides the stale one nor is hidden by it.
-        let mut stale = Vec::new();
+        // One group per room: requests against the generation its map is bound
+        // to and against others are applied to the map together and stored
+        // once, so a failed write loses neither and defers both.
+        let mut groups: HashMap<RoomId, Vec<super::Asked>> = HashMap::new();
         for (channel, request) in asked {
-            let since_ms = request.since_ms;
+            groups.entry(channel).or_default().push(request);
+        }
+        for (channel, group) in groups {
+            let defer = |group: Vec<super::Asked>| {
+                for request in group {
+                    reopens.defer(peer, channel, request);
+                }
+            };
             let held = pending
                 .iter()
                 .position(|progress| progress.channel == channel)
@@ -267,56 +274,23 @@ impl Airc {
                     },
                     Ok(_) => continue, // never walked: nothing recorded to reopen
                     Err(error) => {
-                        tracing::warn!(target: "airc::backfill", %peer, %channel, %error, "reopen deferred: coverage unreadable");
-                        reopens.defer(peer, channel, request);
+                        tracing::warn!(target: "airc::backfill", %peer, %channel, %error, "reopens deferred: coverage unreadable");
+                        defer(group);
                         continue;
                     }
                 },
             };
-            // The grant belongs to the history it was asked against. A map now
-            // bound to another one is not repaired by it: it records that, so
-            // the caller is told to ask again, and walks on as it stands.
-            if progress.map.history() != request.history {
-                tracing::warn!(target: "airc::backfill", %peer, %channel, "reopen not applied: the peer answers from another history generation than the one it was asked against");
-                stale.push(channel);
-                pending.push_back(progress);
-                continue;
-            }
-            if progress.map.reopen(since_ms) > 0 {
+            if super::reopen::apply_group(&mut progress.map, &group) {
                 if let Err(error) = self
                     .store_backfill_coverage(store, peer, &mut progress)
                     .await
                 {
-                    tracing::warn!(target: "airc::backfill", %peer, %channel, %error, "reopen deferred: not stored; the room leaves this pass");
-                    reopens.defer(peer, channel, request);
+                    tracing::warn!(target: "airc::backfill", %peer, %channel, %error, "reopens deferred: not stored; the room leaves this pass");
+                    defer(group);
                     continue;
                 }
             }
             pending.push_back(progress);
-        }
-        for channel in stale {
-            let Some(index) = pending
-                .iter()
-                .position(|progress| progress.channel == channel)
-            else {
-                continue;
-            };
-            if pending[index].map.repair_void() {
-                continue;
-            }
-            pending[index].map.void_repair();
-            let mut progress = pending.remove(index);
-            if let Some(progress) = progress.as_mut() {
-                if let Err(error) = self.store_backfill_coverage(store, peer, progress).await {
-                    // The room leaves this pass; the voided request is not
-                    // asked again, and the stored map still lacks the mark.
-                    tracing::warn!(target: "airc::backfill", %peer, %channel, %error, "a voided repair could not be recorded; the room leaves this pass");
-                    continue;
-                }
-            }
-            if let Some(progress) = progress {
-                pending.push_back(progress);
-            }
         }
     }
 
