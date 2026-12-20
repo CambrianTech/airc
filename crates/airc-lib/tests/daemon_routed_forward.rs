@@ -613,7 +613,7 @@ async fn owner_backfill_recovers_history_and_quiet_reconnect_exactly_once() {
         1,
         "one stretch is owed: {mid_walk:?}"
     );
-    assert_eq!(mid_walk.holes()[0].before, Some(second_page_before));
+    assert_eq!(mid_walk.holes()[0].before, second_page_before);
     assert!(!mid_walk.holes()[0].dormant);
     let stored = coordinator_store(&receiving.machine)
         .await
@@ -2423,7 +2423,6 @@ async fn a_first_contact_shorter_than_a_page_stops_at_its_floor_and_later_passes
     assert!(
         mixed_map.holes().len() == 1
             && mixed_map.holes()[0].dormant
-            && mixed_map.holes()[0].before.is_some()
             && mixed_map.holes()[0].after.is_none(),
         "held down to the floor, unknown below: {mixed_map:?}"
     );
@@ -2435,13 +2434,29 @@ async fn a_first_contact_shorter_than_a_page_stops_at_its_floor_and_later_passes
     assert!(
         old_map.holes().len() == 1
             && old_map.holes()[0].dormant
-            && old_map.holes()[0].before.is_none(),
+            && old_map
+                .head()
+                .is_some_and(|head| head.is_before(&old_map.holes()[0].before)),
         "nothing of an all-old room is held: {old_map:?}"
     );
 
     // New events above the head, then another pass (started by the old room's
     // repair): the mixed room's withheld events stay withheld.
     let newer = seed_history(&responder, mixed.channel, publisher.peer_id(), 5).await;
+    // More than a page of new events above the all-old room's stretch: its
+    // repair must ask that stretch from its own top, never from the newest end
+    // (Codex's review at 8db791a1: count the raw reads, not the deduped rows).
+    let old_newer = seed_history(&responder, old.channel, old_publisher.peer_id(), 250).await;
+    let old_reads = || {
+        probe
+            .reads
+            .lock()
+            .expect("history read trace")
+            .iter()
+            .filter(|(channel, _)| *channel == old.channel)
+            .count()
+    };
+    let old_reads_before = old_reads();
     let settled_before = settled();
     assert_eq!(
         receiving
@@ -2452,6 +2467,14 @@ async fn a_first_contact_shorter_than_a_page_stops_at_its_floor_and_later_passes
         BackfillReopen::Queued { link: true }
     );
     settles_past(settled_before).await;
+    // The newest-end page, one page for the gap it opened, one for the old
+    // stretch. Asked from the newest end the old stretch alone is two more.
+    assert!(
+        old_reads() - old_reads_before <= 3,
+        "the old room's repair read {} pages",
+        old_reads() - old_reads_before
+    );
+    assert_eq!(copies_of(&old_reader, &old_newer).await, vec![1; 250]);
     assert_eq!(wait_for_copies(&reader, newer[4]).await, 1);
     assert_eq!(copies_of(&reader, &newer).await, vec![1; 5]);
     assert_eq!(copies_of(&reader, &mixed_recent).await, vec![1; 30]);

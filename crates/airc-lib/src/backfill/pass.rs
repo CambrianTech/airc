@@ -336,7 +336,7 @@ impl Airc {
             }
             Ask::Hole(index) => {
                 let hole = &progress.map.holes()[index];
-                (hole.before, hole.after, hole.floor_ms)
+                (Some(hole.before), hole.after, hole.floor_ms)
             }
         };
         if progress.room.is_none() {

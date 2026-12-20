@@ -32,10 +32,8 @@ pub struct Hole {
     /// Lower edge; `None` reaches the start of the responder's history.
     pub after: Option<Cursor>,
     /// Where the walk continues: the next page is asked before this position.
-    /// Everything of the stretch at or above it is held. `None`: from the
-    /// responder's newest end (a first contact whose newest envelope was
-    /// already older than its floor: nothing of it is held).
-    pub before: Option<Cursor>,
+    /// Everything of the stretch at or above it is held.
+    pub before: Cursor,
     /// The walk stops at the first envelope older than this occurrence time.
     /// `None`: it walks to the lower edge.
     pub floor_ms: Option<u64>,
@@ -96,6 +94,16 @@ pub struct Coverage {
     oldest_next: bool,
 }
 
+/// The exclusive position directly above `position`: the owner's counter is
+/// unique within an epoch and the nil event id sorts first, so no envelope lies
+/// between the two and every later one is at or above it.
+fn just_after(position: Cursor) -> Cursor {
+    Cursor::new(
+        airc_bus::Seq::new(position.seq.epoch, position.seq.counter + 1),
+        airc_core::EventId::from_u128(0),
+    )
+}
+
 impl Coverage {
     /// Bind the map to the history generation a page was answered from. A map
     /// bound to another generation describes a transcript that no longer
@@ -144,8 +152,11 @@ impl Coverage {
             }
             (None, Some(_)) | (Some(_), Some(_)) => {}
         }
+        let Some(newest) = page.newest else {
+            return HeadOutcome::Current;
+        };
         let below = self.head;
-        self.head = page.newest;
+        self.head = Some(newest);
         if let PageFloor::Crossed { resume_before } = page.floor {
             // Only a first contact is asked with a floor. Held down to here,
             // unknown below: a stretch of its own, dormant at this position.
@@ -153,7 +164,13 @@ impl Coverage {
                 0,
                 Hole {
                     after: None,
-                    before: resume_before,
+                    // Nothing consumed: the stretch is everything up to and
+                    // including that newest envelope, pinned there so events
+                    // arriving later are never part of it.
+                    before: match resume_before {
+                        Some(resume_before) => resume_before,
+                        None => just_after(newest),
+                    },
                     floor_ms: Some(first_contact_floor_ms),
                     dormant: true,
                 },
@@ -165,7 +182,7 @@ impl Coverage {
                     0,
                     Hole {
                         after: below,
-                        before: Some(next_before),
+                        before: next_before,
                         floor_ms: below.is_none().then_some(first_contact_floor_ms),
                         dormant: false,
                     },
@@ -190,7 +207,7 @@ impl Coverage {
         self.oldest_next = !self.oldest_next;
         if let PageFloor::Crossed { resume_before } = page.floor {
             // Held down to here, unknown below: say so, durably, at this position.
-            if resume_before.is_some() {
+            if let Some(resume_before) = resume_before {
                 hole.before = resume_before;
             }
             hole.dormant = true;
@@ -203,7 +220,9 @@ impl Coverage {
                 .is_some_and(|after| !after.is_before(&next_before)),
         };
         if !reached_edge {
-            hole.before = page.next_before;
+            if let Some(next_before) = page.next_before {
+                hole.before = next_before;
+            }
             return true;
         }
         // Walked to its lower edge without meeting a floor: every envelope of it is held.
@@ -301,7 +320,7 @@ mod tests {
                 floor: PageFloor::Above,
             }
         ));
-        assert_eq!(map.holes()[0].before, Some(at(500)));
+        assert_eq!(map.holes()[0].before, at(500));
         // the next page crosses the old head: covered edge to edge
         assert!(!map.hole_walked(
             0,
@@ -325,14 +344,8 @@ mod tests {
         map.head_walked(&page(900, Some(800)), FLOOR);
         let holes = map.holes();
         assert_eq!(holes.len(), 2);
-        assert_eq!(
-            (holes[0].after, holes[0].before),
-            (Some(at(500)), Some(at(800)))
-        );
-        assert_eq!(
-            (holes[1].after, holes[1].before),
-            (Some(at(100)), Some(at(400)))
-        );
+        assert_eq!((holes[0].after, holes[0].before), (Some(at(500)), at(800)));
+        assert_eq!((holes[1].after, holes[1].before), (Some(at(100)), at(400)));
         assert_eq!(map.next_hole(), Some(0));
         // a head page that reaches the old head opens nothing
         assert_eq!(
@@ -369,7 +382,7 @@ mod tests {
             }
             let hole = &map.holes()[index];
             let step = Cursor::new(
-                Seq::new(1, hole.before.unwrap().seq.counter - 10),
+                Seq::new(1, hole.before.seq.counter - 10),
                 EventId::from_u128(0),
             );
             // one page, then the link drops
@@ -430,7 +443,7 @@ mod tests {
         let hole = &map.holes()[0];
         assert_eq!(
             (hole.after, hole.before, hole.floor_ms, hole.dormant),
-            (None, Some(at(430)), Some(FLOOR), true)
+            (None, at(430), Some(FLOOR), true)
         );
         assert_eq!(map.next_hole(), None, "a dormant stretch takes no turns");
 
@@ -443,13 +456,13 @@ mod tests {
         let hole = &map.holes()[0];
         assert_eq!(
             (hole.before, hole.floor_ms, hole.dormant),
-            (Some(at(430)), Some(400), false),
+            (at(430), Some(400), false),
             "the walk continues from where it stopped, under the lower floor"
         );
         // the first page under the lower floor consumes nothing: position kept
         assert!(!map.hole_walked(0, &crossed(429, None)));
         let hole = &map.holes()[0];
-        assert_eq!((hole.before, hole.dormant), (Some(at(430)), true));
+        assert_eq!((hole.before, hole.dormant), (at(430), true));
         assert_eq!(
             map.reopen(Some(400)),
             0,
@@ -484,7 +497,7 @@ mod tests {
                 map.holes()[1].floor_ms,
                 map.holes()[1].dormant
             ),
-            (Some(at(240)), Some(10), false)
+            (at(240), Some(10), false)
         );
     }
 
@@ -493,7 +506,7 @@ mod tests {
     // ce451da8: 30 recent + 100 old sent all 130 and recorded no stretch). The
     // newest-end page of a first contact meets the floor itself: held down to
     // the named position, a dormant stretch below it; a room that is all old is
-    // dormant from its newest end with nothing held; and a later newest-end
+    // dormant just above its newest event with nothing held; and a later newest-end
     // page, asked above the head, opens only a gap that carries no floor.
     #[test]
     fn a_first_contact_meets_its_floor_in_the_newest_end_page() {
@@ -507,7 +520,7 @@ mod tests {
             mixed.holes(),
             &[Hole {
                 after: None,
-                before: Some(at(101)),
+                before: at(101),
                 floor_ms: Some(FLOOR),
                 dormant: true
             }]
@@ -521,11 +534,12 @@ mod tests {
             all_old.holes(),
             &[Hole {
                 after: None,
-                before: None,
+                before: just_after(at(50)),
                 floor_ms: Some(FLOOR),
                 dormant: true
             }]
         );
+        assert!(at(50).is_before(&just_after(at(50))) && !at(51).is_before(&just_after(at(50))));
         // the same newest position again changes nothing
         let stored = all_old.clone();
         assert_eq!(
@@ -544,16 +558,18 @@ mod tests {
             all_old.holes()[0],
             Hole {
                 after: Some(at(60)),
-                before: Some(at(300)),
+                before: at(300),
                 floor_ms: None,
                 dormant: false
             },
             "a gap between two known positions is fetched whole"
         );
-        // the repair walks the old stretch from the newest end down
+        // the repair asks the old stretch from its own pinned top, never from
+        // the newest end: what arrived since is not asked again
         assert_eq!(all_old.reopen(None), 1);
-        assert!(all_old.hole_walked(1, &page(400, Some(20))));
-        assert_eq!(all_old.holes()[1].before, Some(at(20)));
+        assert_eq!(all_old.holes()[1].before, just_after(at(50)));
+        assert!(all_old.hole_walked(1, &page(50, Some(20))));
+        assert_eq!(all_old.holes()[1].before, at(20));
     }
 
     // what this catches: a coverage claim surviving a responder whose history was
