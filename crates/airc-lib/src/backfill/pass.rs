@@ -117,8 +117,6 @@ struct ChannelPass {
     version: i64,
     head_asked: bool,
     delivered: usize,
-    /// A reopen changed the map and its write failed: the next chance stores it.
-    unsaved: bool,
 }
 
 /// What a turn asks for.
@@ -193,7 +191,6 @@ impl Airc {
             .map_err(AircError::from)?;
         // Counted only once written: a failed write leaves the row's counter.
         progress.version = version;
-        progress.unsaved = false;
         Ok(())
     }
 
@@ -201,8 +198,10 @@ impl Airc {
     /// this pass holds, or to the stored row of a room the pass already
     /// finished, which then rejoins the pass. Each batch is checked against the
     /// rooms this owner is bound to NOW: a room unbound since it was asked is
-    /// neither fetched nor rewritten. A request that could not be read or
-    /// stored goes back to the queue for the owner's next wake.
+    /// neither fetched nor rewritten. A request that could not be applied is
+    /// deferred to the owner's next pass and its room leaves this pass, so a
+    /// store that keeps failing cannot hand the pass its own request again and
+    /// no room proceeds from a state the request should have changed.
     async fn apply_reopens(
         &self,
         sink: &dyn InboundFrameSink,
@@ -218,9 +217,10 @@ impl Airc {
         let bound = match sink.backfill_channels().await {
             Ok(bound) => bound,
             Err(error) => {
-                tracing::warn!(target: "airc::backfill", %peer, %error, "reopens kept: owner room bindings unavailable");
+                tracing::warn!(target: "airc::backfill", %peer, %error, "reopens deferred: owner room bindings unavailable");
                 for (channel, since_ms) in asked {
-                    reopens.ask(peer, channel, since_ms);
+                    pending.retain(|progress| progress.channel != channel);
+                    reopens.defer(peer, channel, since_ms);
                 }
                 return;
             }
@@ -244,24 +244,23 @@ impl Airc {
                         version,
                         head_asked: false,
                         delivered: 0,
-                        unsaved: false,
                     },
                     Ok(_) => continue, // never walked: nothing recorded to reopen
                     Err(error) => {
-                        tracing::warn!(target: "airc::backfill", %peer, %channel, %error, "reopen kept: coverage unreadable");
-                        reopens.ask(peer, channel, since_ms);
+                        tracing::warn!(target: "airc::backfill", %peer, %channel, %error, "reopen deferred: coverage unreadable");
+                        reopens.defer(peer, channel, since_ms);
                         continue;
                     }
                 },
             };
-            if progress.map.reopen(since_ms) > 0 || progress.unsaved {
-                progress.unsaved = true;
+            if progress.map.reopen(since_ms) > 0 {
                 if let Err(error) = self
                     .store_backfill_coverage(store, peer, &mut progress)
                     .await
                 {
-                    tracing::warn!(target: "airc::backfill", %peer, %channel, %error, "reopen kept: not yet stored");
-                    reopens.ask(peer, channel, since_ms);
+                    tracing::warn!(target: "airc::backfill", %peer, %channel, %error, "reopen deferred: not stored; the room leaves this pass");
+                    reopens.defer(peer, channel, since_ms);
+                    continue;
                 }
             }
             pending.push_back(progress);
@@ -477,7 +476,6 @@ impl Airc {
                     version,
                     head_asked: false,
                     delivered: 0,
-                    unsaved: false,
                 }),
                 Err(error) => tracing::warn!(
                     target: "airc::backfill",
@@ -489,7 +487,9 @@ impl Airc {
             }
         }
         // Reopens are stored before anything is asked of the peer, so one asked
-        // while the peer is away is durable from here on.
+        // while the peer is away is durable from here on. What an earlier pass
+        // could not apply is asked again here, once per pass.
+        reopens.pass_begins(peer);
         self.apply_reopens(sink.as_ref(), store.as_ref(), peer, &mut pending, reopens)
             .await;
         // One handshake for the whole pass, owned by the addressed sender; the
