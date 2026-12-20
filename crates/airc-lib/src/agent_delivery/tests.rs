@@ -1322,15 +1322,11 @@ async fn acknowledging_shown_requests_sends_each_sender_a_read_receipt() {
             .unwrap()
             .into_iter()
             .filter(|event| event.kind == TranscriptKind::Receipt)
-            .map(|event| match &event.body {
-                Some(Body::Binary(bytes)) => (
-                    airc_core::Receipt::decode(bytes)
-                        .unwrap()
-                        .event_id
-                        .to_string(),
+            .map(|event| {
+                (
+                    event.receipt_evidence().unwrap().event_id.to_string(),
                     event.target,
-                ),
-                other => panic!("a receipt carries its typed payload, got {other:?}"),
+                )
             })
             .collect();
         found.sort_by(|a, b| a.0.cmp(&b.0));

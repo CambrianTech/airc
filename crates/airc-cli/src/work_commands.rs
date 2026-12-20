@@ -904,6 +904,103 @@ pub async fn run_cleanup(
     force: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let airc = crate::commands::attached_airc(home).await?;
+    cleanup(&airc, Cleanup::Manual { dry_run, force }).await
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Cleanup {
+    Manual { dry_run: bool, force: bool },
+    Reconcile,
+}
+
+impl Cleanup {
+    fn needs_probe(self, state: Option<CardState>) -> bool {
+        match self {
+            Self::Manual { .. } => true,
+            Self::Reconcile => matches!(state, Some(CardState::Merged | CardState::Closed)),
+        }
+    }
+}
+
+/// Directory traversal and Git status/cherry can take minutes on a large machine.
+/// Keep one scan on the blocking pool. Only classification is done here. The
+/// lifecycle owner still rechecks every removal under its lock.
+async fn scan_checkouts(
+    root: std::path::PathBuf,
+    cards: Vec<airc_work::WorkCard>,
+    mode: Cleanup,
+    classify: impl Fn(&Path, Option<&CardState>) -> (std::path::PathBuf, DirtyStatus, Disposition)
+        + Send
+        + 'static,
+) -> std::io::Result<Vec<WorktreeClassification>> {
+    // Aborting a Tokio task cannot interrupt a running blocking closure.
+    // Dropping the receiver stops the walk after the current checkout.
+    let (cancel, _lifetime) = tokio::sync::oneshot::channel::<()>();
+    tokio::task::spawn_blocking(move || {
+        let lease_root = root;
+        let index = WorktreeCards::new(&cards);
+        // Collect classifications. Pure-function classifier lives below so
+        // every disposition gets a unit test.
+        let mut classifications: Vec<WorktreeClassification> = Vec::new();
+        for entry in std::fs::read_dir(&lease_root)? {
+            if cancel.is_closed() {
+                break;
+            }
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let basename = entry.file_name().to_string_lossy().to_string();
+            let Some(short) = parse_worktree_short_id(&basename) else {
+                continue;
+            };
+            let matched = index.lookup(&short);
+            let card = match matched {
+                WorktreeCard::One(card) => Some(card),
+                WorktreeCard::NoCard | WorktreeCard::Ambiguous => None,
+            };
+            let card_state = card.as_ref().map(|c| c.state);
+            if !mode.needs_probe(card_state) {
+                continue;
+            }
+            let pr_number = card
+                .as_ref()
+                .and_then(|c| c.pull_request.as_ref().map(|pr| pr.number));
+            let repo = card.as_ref().map(|c| c.repo.to_string());
+
+            eprintln!(
+                "checking worktree {}: {}",
+                classifications.len() + 1,
+                path.display()
+            );
+            let (effective, dirty_status, mut disposition) = classify(&path, card_state.as_ref());
+            if matches!(matched, WorktreeCard::Ambiguous) {
+                disposition = Disposition::SkipAmbiguousCard;
+            }
+
+            classifications.push(WorktreeClassification {
+                short,
+                card_id: card.as_ref().map(|c| c.card_id),
+                path: effective,
+                card_state,
+                pr_number,
+                repo,
+                dirty_status,
+                disposition,
+            });
+        }
+
+        Ok(classifications)
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
+pub(crate) async fn cleanup(
+    airc: &airc_lib::Airc,
+    mode: Cleanup,
+) -> Result<(), Box<dyn std::error::Error>> {
     // A worktree belongs to its card wherever the card lives: read every
     // subscribed room, or a card claimed outside the current room reads as
     // an orphan and its worktree is never reclaimed (card 3ed41b1b).
@@ -924,53 +1021,12 @@ pub async fn run_cleanup(
         return Ok(());
     }
 
-    // Collect classifications. Pure-function classifier lives below so
-    // every disposition gets a unit test.
-    let mut classifications: Vec<WorktreeClassification> = Vec::new();
-    for entry in std::fs::read_dir(&lease_root)? {
-        let entry = entry?;
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let basename = entry.file_name().to_string_lossy().to_string();
-        let Some(short) = parse_worktree_short_id(&basename) else {
-            continue;
-        };
-        let matched = worktree_card(&cards, &short);
-        let card = match matched {
-            WorktreeCard::One(card) => Some(card.clone()),
-            WorktreeCard::NoCard | WorktreeCard::Ambiguous => None,
-        };
-        let card_state = card.as_ref().map(|c| c.state);
-        let pr_number = card
-            .as_ref()
-            .and_then(|c| c.pull_request.as_ref().map(|pr| pr.number));
-        let repo = card.as_ref().map(|c| c.repo.to_string());
-
-        eprintln!(
-            "checking worktree {}: {}",
-            classifications.len() + 1,
-            path.display()
-        );
-        let (effective, dirty_status, mut disposition) =
-            classify_worktree_path(&path, card_state.as_ref());
-        if matches!(matched, WorktreeCard::Ambiguous) {
-            disposition = Disposition::SkipAmbiguousCard;
-        }
-
-        classifications.push(WorktreeClassification {
-            short,
-            card_id: card.as_ref().map(|c| c.card_id),
-            path: effective,
-            card_state,
-            pr_number,
-            repo,
-            dirty_status,
-            disposition,
-        });
-    }
-
+    let mut classifications =
+        scan_checkouts(lease_root.clone(), cards, mode, classify_worktree_path).await?;
+    let (dry_run, force) = match mode {
+        Cleanup::Manual { dry_run, force } => (dry_run, force),
+        Cleanup::Reconcile => (false, true),
+    };
     // Sort: Removable first (most actionable), then KeepActive, then
     // SkipX (least urgent, but still surface). Inside each bucket sort
     // by short id for determinism.
@@ -1050,7 +1106,7 @@ pub async fn run_cleanup(
             failed += 1;
             continue;
         };
-        match retire_under_lifecycle(&airc, card_id, &c.path, &lease_root, None).await {
+        match retire_under_lifecycle(airc, card_id, &c.path, &lease_root, None).await {
             Ok(outcome) => {
                 removed += 1;
                 if let Some(retained) = outcome.retained_branch {
@@ -1116,7 +1172,8 @@ pub(crate) enum Disposition {
 }
 
 /// Which card a worktree belongs to, by the 8-hex short id its directory carries.
-pub(crate) enum WorktreeCard<'a> {
+#[derive(Clone, Copy)]
+enum WorktreeCard<'a> {
     NoCard,
     One(&'a airc_work::WorkCard),
     /// Two distinct cards share the short id — reading every subscribed room
@@ -1125,19 +1182,29 @@ pub(crate) enum WorktreeCard<'a> {
     Ambiguous,
 }
 
-/// Match `short` against every card read; the same card seen twice is one match.
-pub(crate) fn worktree_card<'a>(cards: &'a [airc_work::WorkCard], short: &str) -> WorktreeCard<'a> {
-    let mut found: Option<&airc_work::WorkCard> = None;
-    for card in cards.iter().filter(|c| c.card_id.shown() == short) {
-        match found {
-            Some(first) if first.card_id != card.card_id => return WorktreeCard::Ambiguous,
-            Some(_) => {}
-            None => found = Some(card),
-        }
-    }
-    found.map_or(WorktreeCard::NoCard, WorktreeCard::One)
-}
+/// Index the board once per scan. Duplicate evidence must never unmask a collision.
+struct WorktreeCards<'a>(std::collections::HashMap<String, WorktreeCard<'a>>);
 
+impl<'a> WorktreeCards<'a> {
+    fn new(cards: &'a [airc_work::WorkCard]) -> Self {
+        let mut index = Self(std::collections::HashMap::with_capacity(cards.len()));
+        for card in cards {
+            index
+                .0
+                .entry(card.card_id.shown())
+                .and_modify(|prior| {
+                    if matches!(prior, WorktreeCard::One(first) if first.card_id != card.card_id) {
+                        *prior = WorktreeCard::Ambiguous;
+                    }
+                })
+                .or_insert(WorktreeCard::One(card));
+        }
+        index
+    }
+    fn lookup(&self, short: &str) -> WorktreeCard<'a> {
+        self.0.get(short).copied().unwrap_or(WorktreeCard::NoCard)
+    }
+}
 impl Disposition {
     /// Sort key: lower → earlier in the printed table.
     fn display_priority(self) -> u8 {
@@ -3181,6 +3248,91 @@ mod tests {
     // short id shared by a Closed card and an active one matched whichever came first,
     // and the active card's worktree could be removed. A collision matches neither.
     #[test]
+    fn manual_cleanup_keeps_every_disposition_visible() {
+        let manual = Cleanup::Manual {
+            dry_run: true,
+            force: false,
+        };
+        assert!(manual.needs_probe(None));
+        assert!(manual.needs_probe(Some(CardState::InProgress)));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn startup_scan_only_probes_unique_terminal_cards_without_blocking_requests() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cards = Vec::new();
+        for (n, state) in [
+            (1, CardState::Closed),
+            (2, CardState::Merged),
+            (3, CardState::InProgress),
+            (4, CardState::Closed),
+            (4, CardState::InProgress),
+        ] {
+            let mut card = make_card(state, None, None, None);
+            card.card_id = WorkCardId::from_u128((n << 96) | cards.len() as u128);
+            std::fs::create_dir_all(tmp.path().join(card.card_id.shown())).unwrap();
+            cards.push(card);
+        }
+        std::fs::create_dir(tmp.path().join("ffffffff")).unwrap();
+        let (started, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let (respond, ack) = std::sync::mpsc::channel();
+        let scan = scan_checkouts(
+            tmp.path().to_owned(),
+            cards,
+            Cleanup::Reconcile,
+            move |path, state| {
+                started.send(()).unwrap();
+                ack.recv_timeout(std::time::Duration::from_secs(3))
+                    .expect("the async worker must stay responsive during a Git probe");
+                (
+                    path.to_owned(),
+                    DirtyStatus::Clean,
+                    classify_worktree(state, &DirtyStatus::Clean),
+                )
+            },
+        );
+        let (result, ()) = tokio::join!(scan, async {
+            while requests.recv().await.is_some() {
+                respond.send(()).unwrap();
+            }
+        });
+        let mut rows = result.unwrap();
+        rows.sort_by_key(|row| row.short.clone());
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].card_state, Some(CardState::Closed));
+        assert_eq!(rows[1].card_state, Some(CardState::Merged));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn dropping_startup_stops_after_the_inflight_probe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let card = make_card(CardState::Closed, None, None, None);
+        for suffix in ["-one", "-two"] {
+            std::fs::create_dir(tmp.path().join(format!("{}{suffix}", card.card_id.shown())))
+                .unwrap();
+        }
+        let (sent, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let mut scan = Box::pin(scan_checkouts(
+            tmp.path().to_owned(),
+            vec![card],
+            Cleanup::Reconcile,
+            move |path, _| {
+                sent.send(()).unwrap();
+                let _ = wait.recv_timeout(std::time::Duration::from_secs(3));
+                (path.to_owned(), DirtyStatus::Dirty, Disposition::SkipDirty)
+            },
+        ));
+        tokio::select! {
+            _ = &mut scan => panic!("walk finished before shutdown"),
+            started = seen.recv() => assert_eq!(started,Some(())),
+        }
+        drop(scan);
+        release.send(()).unwrap();
+        assert_eq!(seen.recv().await, None);
+    }
+
+    #[test]
     fn worktree_card_fails_closed_on_a_short_id_two_cards_share() {
         let id = |n: u128| WorkCardId::from_u128(n);
         let mut closed = make_card(CardState::Closed, None, None, None);
@@ -3196,15 +3348,15 @@ mod tests {
 
         let both = [closed.clone(), active];
         assert!(matches!(
-            worktree_card(&both, &short),
+            WorktreeCards::new(&both).lookup(&short),
             WorktreeCard::Ambiguous
         ));
         let once = [closed.clone(), closed.clone()];
         assert!(
-            matches!(worktree_card(&once, &short), WorktreeCard::One(c) if c.card_id == closed.card_id)
+            matches!(WorktreeCards::new(&once).lookup(&short), WorktreeCard::One(c) if c.card_id == closed.card_id)
         );
         assert!(matches!(
-            worktree_card(&once, "00000000"),
+            WorktreeCards::new(&once).lookup("00000000"),
             WorktreeCard::NoCard
         ));
     }
