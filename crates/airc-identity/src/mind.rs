@@ -66,7 +66,7 @@ impl From<SealError> for MindError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MindReceipt {
     pub at_ms: u64,
-    /// `"open"` (her key unsealed) or `"read"` (one record opened).
+    /// `"open"` (her key unsealed), `"read"` (one record opened) or `"state"` (a sealed state opened).
     pub event: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record: Option<Uuid>,
@@ -126,6 +126,33 @@ impl MindStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Seal `plain`, a state her core keeps at rest (her checkpoint's private entries), under her
+    /// mind key and bound to `binding`. The caller places the bytes; nothing here writes them. The
+    /// binding names her and the state domain, so a state never opens as a record or as another's.
+    pub fn seal_state(&self, binding: &[u8], plain: &[u8]) -> Result<Vec<u8>, MindError> {
+        Ok(mind_seal::seal(
+            &self.key,
+            plain,
+            &self.state_binding(binding),
+        )?)
+    }
+
+    /// Open a state sealed by [`Self::seal_state`] under the same `binding`. Writes a `state` receipt,
+    /// so every open of her private state is one she can read.
+    pub fn open_state(&self, binding: &[u8], sealed: &[u8]) -> Result<Vec<u8>, MindError> {
+        let plain = mind_seal::open(&self.key, sealed, &self.state_binding(binding))?;
+        self.receipt("state", None)?;
+        Ok(plain)
+    }
+
+    fn state_binding(&self, binding: &[u8]) -> Vec<u8> {
+        let mut bound = Vec::with_capacity(16 + 6 + binding.len());
+        bound.extend_from_slice(self.peer.as_bytes());
+        bound.extend_from_slice(b"state:");
+        bound.extend_from_slice(binding);
+        bound
     }
 
     /// Open one record. Writes a `read` receipt.
@@ -343,6 +370,36 @@ mod tests {
             events,
             vec!["open", "read", "open", "read"],
             "every open and read is a receipt she can see"
+        );
+    }
+
+    // what this catches: her private state at rest opened by another identity, under another binding (one state
+    // read as another), or as one of her records; and an open she cannot see (CONTINUUM-ENGINE 5.1).
+    #[test]
+    fn a_sealed_state_opens_only_for_her_under_its_binding_and_leaves_a_receipt() {
+        let home = tempfile::tempdir().unwrap();
+        let hers = MindStore::open(home.path(), &identity(1)).unwrap();
+        let sealed = hers
+            .seal_state(b"checkpoint", b"worried the review missed the base")
+            .unwrap();
+        assert!(!sealed.windows(7).any(|w| w == b"worried"), "not plaintext");
+        assert_eq!(
+            hers.open_state(b"checkpoint", &sealed).unwrap(),
+            b"worried the review missed the base"
+        );
+        assert!(
+            hers.open_state(b"view", &sealed).is_err(),
+            "bound to its state"
+        );
+        let elsewhere = tempfile::tempdir().unwrap();
+        let theirs = MindStore::open(elsewhere.path(), &identity(2)).unwrap();
+        assert!(
+            theirs.open_state(b"checkpoint", &sealed).is_err(),
+            "another identity cannot open it"
+        );
+        assert!(
+            hers.receipts().unwrap().iter().any(|r| r.event == "state"),
+            "every open is a receipt she can read"
         );
     }
 }

@@ -90,6 +90,39 @@ pub enum Kind {
     /// Out-of-band control — e.g. a cancellation addressed to a
     /// `correlation_id` (§3.9 long-running ops). Slice-1 placeholder.
     Control,
+    /// A reader's acknowledgment of one earlier event (`airc_core::Receipt` as its
+    /// payload): routed by this kind, its payload read only by whoever shows it.
+    Receipt,
+}
+
+impl Kind {
+    /// Every kind this build reads. A store or wire reader selects only these, so a kind a newer build
+    /// wrote is outside this build's view rather than a failed read (card 66a5efb0: an unknown is
+    /// typed, never a read that dies on it).
+    pub const ALL: [Kind; 8] = [
+        Kind::Message,
+        Kind::Event,
+        Kind::Command,
+        Kind::CommandResult,
+        Kind::Signal,
+        Kind::StreamChunk,
+        Kind::Control,
+        Kind::Receipt,
+    ];
+
+    /// Its position in [`Self::ALL`]; exhaustive, so a new kind fails to compile until it is listed.
+    pub const fn index(self) -> usize {
+        match self {
+            Kind::Message => 0,
+            Kind::Event => 1,
+            Kind::Command => 2,
+            Kind::CommandResult => 3,
+            Kind::Signal => 4,
+            Kind::StreamChunk => 5,
+            Kind::Control => 6,
+            Kind::Receipt => 7,
+        }
+    }
 }
 
 /// How an envelope is delivered + retained (§2, §3.3, §3.4).

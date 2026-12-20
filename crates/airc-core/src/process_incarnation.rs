@@ -91,6 +91,42 @@ impl Incarnation {
             Observed::Unobservable(unobservable) => Liveness::Unknown(unobservable),
         }
     }
+
+    /// The process that started this one, as it is now. A process whose parent already exited reads
+    /// its adopter (pid 1 on unix), which [`Self::adopted`] names.
+    pub fn parent() -> Observed {
+        match os::parent_pid() {
+            Ok(pid) => Self::observe(pid),
+            Err(reason) => Observed::Unobservable(Unobservable {
+                pid: std::process::id(),
+                reason,
+            }),
+        }
+    }
+
+    /// Whether this is the system's adopter of orphans rather than a process that started anyone:
+    /// a child whose parent reads as this was orphaned before it looked.
+    pub fn adopted(&self) -> bool {
+        self.pid <= 1
+    }
+
+    /// Blocks until this incarnation has ended, woken by the OS when it exits; never a poll. The
+    /// exit watch is opened first and the incarnation checked after, so a pid that was reused
+    /// before the watch opened is seen as ended rather than watched as someone else.
+    pub fn wait_ended(&self) -> Result<(), Unobservable> {
+        let unobservable = |reason| Unobservable {
+            pid: self.pid,
+            reason,
+        };
+        let Some(watch) = os::ExitWatch::open(self.pid).map_err(unobservable)? else {
+            return Ok(());
+        };
+        match self.liveness() {
+            Liveness::Ended => Ok(()),
+            Liveness::Unknown(unobservable) => Err(unobservable),
+            Liveness::Running => watch.wait().map_err(unobservable),
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -102,6 +138,9 @@ mod os;
 #[cfg(windows)]
 #[path = "process_incarnation/windows.rs"]
 mod os;
+#[cfg(unix)]
+#[path = "process_incarnation/unix.rs"]
+mod unix;
 
 #[cfg(test)]
 #[path = "process_incarnation/tests.rs"]

@@ -137,6 +137,22 @@ pub async fn run_show(
             "pull_request: {}#{} head={} base={}",
             pr.repo, pr.number, pr.head, pr.base
         );
+        // What its CI says at the PR's head: the same read a resident's work/get makes.
+        match airc_lib::card_checks::ChecksAtHead::default()
+            .read(card)
+            .await
+        {
+            Some(checks) => {
+                if let Some(said) = checks.said() {
+                    println!("checks: {said}");
+                } else if let airc_lib::card_checks::CardChecks::Unread { why } = &checks {
+                    println!("checks: unread ({why})");
+                } else {
+                    println!("checks: passed");
+                }
+            }
+            None => println!("checks: none (the card has ended)"),
+        }
     }
     if let Some(parent) = card.reviews {
         println!("reviews: {parent}");

@@ -49,6 +49,7 @@ impl Frame {
         let kind = match kind {
             FrameKind::Addressed => return Err(NotTranscribable),
             FrameKind::Message => TranscriptKind::Message,
+            FrameKind::Receipt => TranscriptKind::Receipt,
             FrameKind::Event => {
                 if envelope
                     .body
@@ -179,6 +180,16 @@ mod tests {
             frame.into_transcript_event().unwrap().kind,
             TranscriptKind::System,
             "event-kind preserves as system rather than message"
+        );
+
+        // A read receipt is its own kind, never an event told apart by a header or its body
+        // (card bc947b16).
+        let mut frame = message_frame();
+        frame.kind = FrameKind::Receipt;
+        frame.envelope.body = None;
+        assert_eq!(
+            frame.into_transcript_event().unwrap().kind,
+            TranscriptKind::Receipt
         );
 
         let mut frame = message_frame();

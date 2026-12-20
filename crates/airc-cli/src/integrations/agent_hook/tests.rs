@@ -5,7 +5,7 @@ use airc_core::{
 use airc_lib::Airc;
 use serde_json::json;
 
-use super::render::{render_digest, render_raw, summarize_body, DIGEST_BODY_BYTES};
+use super::render::{original_time, render_digest, render_raw, summarize_body, DIGEST_BODY_BYTES};
 use super::{consumer_id, delivery_context, delivery_end, DeliverySelection};
 
 const WINDOW: airc_lib::AddressedWindow = airc_lib::AddressedWindow {
@@ -45,6 +45,67 @@ fn lease_renewals_do_not_bury_peer_messages_and_remain_in_raw_output() {
         "codex-hook"
     )
     .contains("claim_heartbeat failed"));
+}
+
+// what this catches (card bc947b16; Codex's review of airc#1757): a receipt is reported to its sender as its
+// own line, never counted as an unread message, and says only what its kind attests. A transport's
+// `Delivered` or a consumer's `Applied` reported as "was shown" tells a sender its message was read when it
+// was not; a payload naming another peer than its sender attests nothing; the time is the receipt's own.
+#[test]
+fn a_receipt_says_what_its_kind_attests_and_is_never_an_unread_message() {
+    let of = EventId::from_u128(0xf2763dd0_725c_4c0c_a6d5_8ab19e599faf);
+    let receipt_of = |kind, as_sender: bool| {
+        let mut receipt = event(Body::text("placeholder"));
+        receipt.kind = TranscriptKind::Receipt;
+        receipt.occurred_at_ms = 86_400_000 * 400; // published long after it was made
+        let payload = airc_core::Receipt {
+            event_id: of,
+            peer_id: if as_sender {
+                receipt.peer_id
+            } else {
+                airc_core::PeerId::new()
+            },
+            client_id: airc_core::ClientId::new(),
+            kind,
+            received_at_ms: 1,
+        };
+        receipt.body = Some(Body::Binary(payload.encode().unwrap()));
+        receipt
+    };
+    let line =
+        |receipt: &TranscriptEvent| render_digest(std::slice::from_ref(receipt), 4, "claude-hook");
+    let read = receipt_of(airc_core::ReceiptKind::Read, true);
+    let alone = line(&read);
+    assert!(
+        alone.starts_with("AIRC read: ")
+            && alone.contains("was shown f2763dd0-725c-4c0c-a6d5-8ab19e599faf"),
+        "{alone}"
+    );
+    assert!(!alone.contains("unread"), "{alone}");
+    assert!(
+        alone.ends_with(&format!("[{}]", original_time(1))),
+        "the receipt's own time: {alone}"
+    );
+    for (kind, says) in [
+        (airc_core::ReceiptKind::Delivered, "AIRC delivered: "),
+        (airc_core::ReceiptKind::Applied, "AIRC applied: "),
+    ] {
+        let other = line(&receipt_of(kind, true));
+        assert!(
+            other.starts_with(says) && !other.contains("shown"),
+            "{other}"
+        );
+    }
+    let forged = line(&receipt_of(airc_core::ReceiptKind::Read, false));
+    assert!(
+        forged.contains("attests nothing") && !forged.contains("was shown"),
+        "{forged}"
+    );
+    let both = render_digest(&[event(Body::text("review #6334")), read], 4, "claude-hook");
+    assert!(
+        both.starts_with("AIRC: 1 unread") && both.ends_with(&alone),
+        "{both}"
+    );
 }
 
 // what this catches: a mesh-carried WebRTC answer, forwarded by LAN peers, put an ICE password in
@@ -537,11 +598,31 @@ async fn burst_larger_than_a_turn_becomes_bounded_history_and_keeps_its_requests
     append(&airc, room, 10, Body::text("after"), false, false).await;
     let next = airc.prepare_agent_delivery("burst", 3, 3).await.unwrap();
     assert!(!next.has_history(), "settled once both were emitted");
-    assert_eq!(
-        lamports(next.live_events()),
-        [10],
-        "delivered live, promptly"
-    );
+    // The turn that showed requests 6 and 3 answered each with a read receipt (card bc947b16):
+    // those are this agent's own sends on the live page, beside the arrival.
+    let (receipts, arrivals): (Vec<TranscriptEvent>, Vec<TranscriptEvent>) = next
+        .live_events()
+        .iter()
+        .cloned()
+        .partition(|e| e.kind == TranscriptKind::Receipt);
+    let mut answered: Vec<String> = receipts
+        .iter()
+        .map(|e| match &e.body {
+            Some(Body::Binary(bytes)) => airc_core::Receipt::decode(bytes)
+                .unwrap()
+                .event_id
+                .to_string(),
+            other => panic!("a receipt carries its typed payload, got {other:?}"),
+        })
+        .collect();
+    answered.sort();
+    let mut asked = vec![
+        EventId::from_u128(3).to_string(),
+        EventId::from_u128(6).to_string(),
+    ];
+    asked.sort();
+    assert_eq!(answered, asked, "each shown request answered once");
+    assert_eq!(lamports(&arrivals), [10], "delivered live, promptly");
 }
 
 fn event(body: Body) -> TranscriptEvent {
