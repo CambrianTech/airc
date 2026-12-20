@@ -172,6 +172,11 @@ pub struct BackfillResponse {
     /// records as covered once the page is ingested. `None` for an empty page.
     #[serde(default)]
     pub newest: Option<airc_bus::Cursor>,
+    /// The generation of the responder's history: minted once in the store that
+    /// holds its transcript, so a replaced transcript answers with another one.
+    /// Positions recorded under one generation mean nothing under the next.
+    #[serde(default)]
+    pub history: Option<uuid::Uuid>,
 }
 
 /// First contact with a responder fetches only frames this recent; what lies
@@ -237,6 +242,24 @@ fn decode_page(
     if !response.coverage {
         return Err(AircError::Transport(
             "backfill peer does not report page positions; coverage cannot be recorded".to_string(),
+        ));
+    }
+    // Positions that disagree with each other are refused before any frame is
+    // ingested or any map is touched: a page that examined envelopes names its
+    // newest, and a continuation never lies above it.
+    let consistent = match (response.newest, response.next_before) {
+        (None, _) => !response.truncated && response.frames.is_empty(),
+        (Some(_), None) => true,
+        (Some(newest), Some(next_before)) => !newest.is_before(&next_before),
+    };
+    if !consistent {
+        return Err(AircError::Transport(
+            "backfill reply positions are inconsistent".to_string(),
+        ));
+    }
+    if response.history.is_none() {
+        return Err(AircError::Transport(
+            "backfill reply names no history generation".to_string(),
         ));
     }
     if response.channel != request.channel {
@@ -415,6 +438,7 @@ impl Airc {
         let sink = self.inbound_frame_sink().ok_or_else(|| {
             AircError::Transport("backfill owner history is unavailable".to_string())
         })?;
+        let history = pass::history_generation(sink.as_ref()).await?;
         let limit = request.limit.clamp(1, DEFAULT_BACKFILL_LIMIT);
         let mut raw = sink
             .backfill_page(request.channel, request.before, limit + 1)
@@ -456,6 +480,7 @@ impl Airc {
             next_before,
             coverage: true,
             newest,
+            history: Some(history),
         })
     }
 }
@@ -537,6 +562,7 @@ mod tests {
             )),
             coverage: true,
             newest: None,
+            history: None,
         };
         let decoded: BackfillResponse =
             serde_json::from_value(serde_json::to_value(&full).unwrap()).unwrap();
@@ -632,6 +658,7 @@ mod tests {
             next_before: Some(cursor),
             coverage: true,
             newest: Some(cursor),
+            history: Some(uuid::Uuid::from_u128(7)),
         };
         assert!(decode_page(serde_json::to_value(&response).unwrap(), &request).is_ok());
         request.before = Some(cursor);
@@ -643,6 +670,17 @@ mod tests {
         request.before = None;
         response.next_before = Some(cursor);
         response.coverage = false;
+        assert!(decode_page(serde_json::to_value(&response).unwrap(), &request).is_err());
+        // positions that disagree are refused before anything is ingested: a
+        // truncated page with no newest position, and a reply with no history
+        // generation (Codex's review of #1759: head_walked would read the first
+        // as an empty history and drop the map)
+        response.coverage = true;
+        assert!(decode_page(serde_json::to_value(&response).unwrap(), &request).is_ok());
+        response.newest = None;
+        assert!(decode_page(serde_json::to_value(&response).unwrap(), &request).is_err());
+        response.newest = Some(cursor);
+        response.history = None;
         assert!(decode_page(serde_json::to_value(&response).unwrap(), &request).is_err());
         response.truncated = false;
         response.channel = RoomId::new();

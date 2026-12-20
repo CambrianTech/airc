@@ -901,6 +901,10 @@ impl InboundFrameSink for ControlledHistory {
         self.inner.backfill_channels().await
     }
 
+    fn history_store(&self) -> Option<Arc<dyn EventStore>> {
+        self.inner.history_store()
+    }
+
     async fn backfill_page(
         &self,
         channel: airc_core::RoomId,
@@ -1095,6 +1099,10 @@ impl InboundFrameSink for ObservedInbound {
 
     async fn backfill_channels(&self) -> Result<Vec<airc_core::RoomId>, String> {
         self.inner.backfill_channels().await
+    }
+
+    fn history_store(&self) -> Option<Arc<dyn EventStore>> {
+        self.inner.history_store()
     }
 
     async fn backfill_page(

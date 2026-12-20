@@ -65,13 +65,32 @@ pub enum HeadOutcome {
 /// The durable map for one `(responder, channel)`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Coverage {
+    /// The generation of the responder's history these positions belong to.
+    history: Option<uuid::Uuid>,
     head: Option<Cursor>,
     /// Newest first; never overlapping, because each is cut from below the head
     /// at the moment the head moves past it.
     holes: Vec<Hole>,
+    /// Which end the next hole page is asked from. Kept with the map, because a
+    /// link that drops after one hole page per connection would otherwise ask
+    /// the newest hole every time and never reach the oldest.
+    oldest_next: bool,
 }
 
 impl Coverage {
+    /// Bind the map to the history generation a page was answered from. A map
+    /// bound to another generation describes a transcript that no longer
+    /// exists: it is dropped, and `true` says the page must not be recorded
+    /// against it.
+    pub fn bind(&mut self, history: uuid::Uuid) -> bool {
+        let replaced = self.history.is_some_and(|bound| bound != history);
+        if replaced {
+            *self = Self::default();
+        }
+        self.history = Some(history);
+        replaced
+    }
+
     /// The newest responder position this node has ingested up to.
     pub fn head(&self) -> Option<Cursor> {
         self.head
@@ -94,11 +113,11 @@ impl Coverage {
             (None, None) => return HeadOutcome::Current,
             (Some(head), Some(newest)) if newest == head => return HeadOutcome::Current,
             (Some(_), None) => {
-                *self = Self::default();
+                self.forget_positions();
                 return HeadOutcome::Reset;
             }
             (Some(head), Some(newest)) if newest.is_before(&head) => {
-                *self = Self::default();
+                self.forget_positions();
                 outcome = HeadOutcome::Reset;
             }
             (None, Some(_)) | (Some(_), Some(_)) => {}
@@ -124,12 +143,19 @@ impl Coverage {
         outcome
     }
 
+    fn forget_positions(&mut self) {
+        self.head = None;
+        self.holes.clear();
+        self.oldest_next = false;
+    }
+
     /// Record a page asked inside `self.holes()[index]`. Returns whether the hole
     /// still has pages to walk.
     pub fn hole_walked(&mut self, index: usize, page: &Walked) -> bool {
         let Some(hole) = self.holes.get_mut(index) else {
             return false;
         };
+        self.oldest_next = !self.oldest_next;
         let reached_edge = match page.next_before {
             None => true,
             Some(next_before) => hole
@@ -153,19 +179,19 @@ impl Coverage {
         false
     }
 
-    /// The hole to ask next, alternating the newest and the oldest open one so
+    /// The hole to ask next: the newest and the oldest open one take turns, so
     /// neither a long outage nor a run of short ones starves the other.
-    pub fn next_hole(&self, turn: usize) -> Option<usize> {
+    pub fn next_hole(&self) -> Option<usize> {
         let mut open = self
             .holes
             .iter()
             .enumerate()
             .filter(|(_, hole)| !hole.dormant)
             .map(|(index, _)| index);
-        if turn.is_multiple_of(2) {
-            open.next()
-        } else {
+        if self.oldest_next {
             open.next_back()
+        } else {
+            open.next()
         }
     }
 
@@ -270,8 +296,7 @@ mod tests {
         assert_eq!(holes.len(), 2);
         assert_eq!((holes[0].after, holes[0].top), (Some(at(500)), at(800)));
         assert_eq!((holes[1].after, holes[1].top), (Some(at(100)), at(400)));
-        assert_eq!(map.next_hole(0), Some(0));
-        assert_eq!(map.next_hole(1), Some(1));
+        assert_eq!(map.next_hole(), Some(0));
         // a head page that reaches the old head opens nothing
         assert_eq!(
             map.head_walked(&page(950, Some(880)), FLOOR),
@@ -282,6 +307,44 @@ mod tests {
             map.head_walked(&page(950, Some(880)), FLOOR),
             HeadOutcome::Current
         );
+    }
+
+    // what this catches: a flapping link starving the oldest stretch (Codex's
+    // review of #1759). Each connection manages one hole page and opens a fresh
+    // gap; the end to ask next is part of the stored map, so the oldest hole
+    // gets every second page whatever the connections do.
+    #[test]
+    fn short_reconnects_still_reach_the_oldest_hole() {
+        let mut map = Coverage::default();
+        map.head_walked(&page(100, None), FLOOR);
+        map.head_walked(&page(500, Some(400)), FLOOR);
+        let mut asked_oldest = 0;
+        for round in 0..6u64 {
+            // a new connection: the head moved, a fresh gap opened above the rest
+            let newest = 1_000 + round * 100;
+            map.head_walked(&page(newest, Some(newest - 50)), FLOOR);
+            let stored = serde_json::to_string(&map).unwrap();
+            map = serde_json::from_str(&stored).unwrap();
+            let index = map.next_hole().unwrap();
+            let oldest = map.holes().len() - 1;
+            if index == oldest {
+                asked_oldest += 1;
+            }
+            let hole = &map.holes()[index];
+            let step = Cursor::new(
+                Seq::new(1, hole.before.seq.counter - 10),
+                EventId::from_u128(0),
+            );
+            // one page, then the link drops
+            map.hole_walked(
+                index,
+                &Walked {
+                    newest: Some(step),
+                    next_before: Some(step),
+                },
+            );
+        }
+        assert_eq!(asked_oldest, 3, "the oldest hole took every second page");
     }
 
     // what this catches: a duplicate page certifying coverage. Walking the same
@@ -296,9 +359,9 @@ mod tests {
             next_before: Some(at(500)),
         };
         assert!(map.hole_walked(0, &repeated));
-        let once = map.clone();
+        let once = map.holes().to_vec();
         assert!(map.hole_walked(0, &repeated));
-        assert_eq!(map, once);
+        assert_eq!(map.holes(), once);
     }
 
     // what this catches: a first contact claiming a whole history it only
@@ -323,7 +386,7 @@ mod tests {
             (hole.after, hole.top, hole.before),
             (None, at(700), at(700))
         );
-        assert_eq!(map.next_hole(0), None, "a dormant stretch takes no turns");
+        assert_eq!(map.next_hole(), None, "a dormant stretch takes no turns");
 
         assert_eq!(
             map.reopen(Some(FLOOR)),
@@ -380,7 +443,24 @@ mod tests {
             next_before: None,
         };
         assert_eq!(map.head_walked(&gone, FLOOR), HeadOutcome::Reset);
-        assert_eq!(map, Coverage::default());
+        assert_eq!((map.head(), map.holes().len()), (None, 0));
+    }
+
+    // what this catches: positions surviving a replaced transcript. A page from
+    // another history generation drops the map, mid-hole included, and says the
+    // page may not be recorded; the first binding and a matching one keep it.
+    #[test]
+    fn a_page_from_another_history_generation_drops_the_map() {
+        let (first, second) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+        let mut map = Coverage::default();
+        assert!(!map.bind(first));
+        map.head_walked(&page(900, Some(700)), FLOOR);
+        assert!(!map.bind(first));
+        assert_eq!(map.holes().len(), 1);
+        assert!(map.bind(second));
+        assert_eq!(map.head(), None);
+        assert!(map.holes().is_empty());
+        assert!(!map.bind(second));
     }
 
     // what this catches: the map not surviving a daemon restart. It is written
