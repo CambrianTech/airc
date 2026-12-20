@@ -89,6 +89,7 @@ async fn boot_linked(config: RoutedForwarderConfig) -> LinkedMachine {
 /// below its floor (an untruncated first page covers the whole history and
 /// records nothing below it).
 async fn seed_more_than_a_page(machine: &Machine, channel: airc_core::RoomId, from: PeerId) {
+    use airc_bus::envelope::{DeliveryClass, Envelope, Kind};
     for n in 0..airc_lib::backfill::BACKFILL_PAGE + 50 {
         let env = Envelope::new(
             channel,
