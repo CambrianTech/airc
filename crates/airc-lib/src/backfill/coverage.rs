@@ -162,10 +162,10 @@ impl Coverage {
             .enumerate()
             .filter(|(_, hole)| !hole.dormant)
             .map(|(index, _)| index);
-        if turn % 2 == 0 {
+        if turn.is_multiple_of(2) {
             open.next()
         } else {
-            open.last()
+            open.next_back()
         }
     }
 

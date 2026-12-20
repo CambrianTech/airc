@@ -535,6 +535,8 @@ mod tests {
                 airc_bus::Seq::new(3, 7),
                 EventId::from_u128(8),
             )),
+            coverage: true,
+            newest: None,
         };
         let decoded: BackfillResponse =
             serde_json::from_value(serde_json::to_value(&full).unwrap()).unwrap();
@@ -628,11 +630,19 @@ mod tests {
             truncated: true,
             cursor_paging: true,
             next_before: Some(cursor),
+            coverage: true,
+            newest: Some(cursor),
         };
         assert!(decode_page(serde_json::to_value(&response).unwrap(), &request).is_ok());
         request.before = Some(cursor);
         assert!(decode_page(serde_json::to_value(&response).unwrap(), &request).is_err());
         response.next_before = None;
+        assert!(decode_page(serde_json::to_value(&response).unwrap(), &request).is_err());
+        // a responder that does not report page positions is refused, never read
+        // as a page whose coverage cannot be recorded
+        request.before = None;
+        response.next_before = Some(cursor);
+        response.coverage = false;
         assert!(decode_page(serde_json::to_value(&response).unwrap(), &request).is_err());
         response.truncated = false;
         response.channel = RoomId::new();
