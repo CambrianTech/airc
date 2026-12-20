@@ -22,8 +22,9 @@ pub enum EventsAction {
     /// time. The daemon's recovery owner does the fetching; this prints where
     /// the request stands and returns. Safe to repeat.
     Backfill {
-        /// The peer whose history is asked for again.
-        #[arg(long)]
+        /// The peer whose history is asked for again (`--peer` is a global
+        /// option of this CLI with another meaning).
+        #[arg(long = "from")]
         peer: uuid::Uuid,
         /// The room, by name or id. This scope must be subscribed to it.
         #[arg(long)]

@@ -451,7 +451,7 @@ fn events_backfill_asks_the_running_daemon_and_refuses_an_unsubscribed_room() {
         "claude",
         "claude:main",
         &[
-            "events", "backfill", "--peer", &stranger, "--room", "general", "--json",
+            "events", "backfill", "--from", &stranger, "--room", "general", "--json",
         ],
     ))
     .unwrap();
@@ -468,7 +468,7 @@ fn events_backfill_asks_the_running_daemon_and_refuses_an_unsubscribed_room() {
         &[
             "events",
             "backfill",
-            "--peer",
+            "--from",
             &stranger,
             "--room",
             "never-joined-room",
