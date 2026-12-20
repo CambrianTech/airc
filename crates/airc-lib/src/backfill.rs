@@ -65,6 +65,16 @@
 //! capability echo prevents an older responder from silently ignoring this
 //! cursor and returning the same tail as if history were exhausted.
 //!
+//! ## Coverage is a durable map, never one pass
+//!
+//! A pass that restarts at the responder's newest end can only ever cover what
+//! fits in one pass: on 2026-12-16 a node was unreachable for eleven hours and
+//! a claim published in them was still absent four days later. So the asker
+//! keeps, per `(responder, channel)`, the newest responder position it has
+//! ingested up to and every stretch below it not walked yet
+//! ([`Coverage`]), written after each durably ingested page. A reconnect or a
+//! restart continues those stretches; nothing is covered by a duplicate.
+//!
 //! ## The answer is signed forward frames
 //!
 //! The responder projects each envelope onto the wire exactly as the forwarder
@@ -74,7 +84,6 @@
 //! the same channel remap, the same trust. Backfill cannot introduce anything a
 //! live relay could not.
 
-use std::collections::VecDeque;
 use std::time::Duration;
 
 use airc_core::headers::Headers;
@@ -84,6 +93,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::AircError;
 use crate::Airc;
+
+mod coverage;
+mod pass;
+
+pub use coverage::{Coverage, HeadOutcome, Hole, Walked};
 
 /// Header marking a command-bus request as a backfill ask. Present on the
 /// request; absent on the reply (the reply is correlated by the bus).
@@ -122,6 +136,11 @@ pub struct BackfillRequest {
     /// Never put the requester's local transcript cursor here.
     #[serde(default)]
     pub before: Option<airc_bus::Cursor>,
+    /// The asker keeps a [`Coverage`] map and needs each page's newest position.
+    /// Missing on older requests, which are refused: a page without it cannot
+    /// be recorded, so answering would present unrecorded history as recovered.
+    #[serde(default)]
+    pub coverage: bool,
 }
 
 /// The answered page.
@@ -146,12 +165,19 @@ pub struct BackfillResponse {
     /// machine-local kinds leave no forwardable frames in this page.
     #[serde(default)]
     pub next_before: Option<airc_bus::Cursor>,
+    /// Echo of the coverage contract, absent on older responders.
+    #[serde(default)]
+    pub coverage: bool,
+    /// Position of the newest RAW envelope examined: what the asker's map
+    /// records as covered once the page is ingested. `None` for an empty page.
+    #[serde(default)]
+    pub newest: Option<airc_bus::Cursor>,
 }
 
-/// How far back a first ask reaches when nothing narrower is known.
+/// First contact with a responder fetches only frames this recent; what lies
+/// below stays in the asker's [`Coverage`] as unknown until a repair asks for it.
+/// Later gaps lie between two known positions and are fetched whole.
 pub const BACKFILL_LOOKBACK_MS: u64 = 24 * 60 * 60 * 1000;
-/// Pages walked per (peer, channel) per ask — bounds the cost of a long absence.
-pub const BACKFILL_MAX_PAGES: usize = 4;
 /// Frames per page; a page rides one reply event.
 pub const BACKFILL_PAGE: usize = 200;
 
@@ -206,6 +232,11 @@ fn decode_page(
         return Err(AircError::Transport(
             "backfill peer does not support responder cursor paging; history is incomplete"
                 .to_string(),
+        ));
+    }
+    if !response.coverage {
+        return Err(AircError::Transport(
+            "backfill peer does not report page positions; coverage cannot be recorded".to_string(),
         ));
     }
     if response.channel != request.channel {
@@ -265,6 +296,7 @@ impl Airc {
             until_ms,
             cursor_paging: true,
             before: None,
+            coverage: true,
         };
         self.request_backfill_page(peer, &room, request, deadline)
             .await
@@ -369,6 +401,12 @@ impl Airc {
                     .to_string(),
             ));
         }
+        if !request.coverage {
+            return Err(AircError::Transport(
+                "backfill requires the coverage contract; an unrecorded page is not recovery"
+                    .to_string(),
+            ));
+        }
         if request.since.is_some() {
             return Err(AircError::Transport(
                 "requester transcript cursor cannot select responder history".to_string(),
@@ -391,6 +429,7 @@ impl Airc {
         } else {
             None
         };
+        let newest = raw.last().map(|env| env.cursor());
         // Continue from the raw owner cursor, NOT the oldest returned frame:
         // time filters and machine-local kinds may yield an empty full page.
         let mut frames = Vec::with_capacity(raw.len());
@@ -415,140 +454,9 @@ impl Airc {
             frames,
             cursor_paging: true,
             next_before,
+            coverage: true,
+            newest,
         })
-    }
-}
-
-/// Continuation belongs to one room in one peer's bounded catch-up pass.
-/// Keep it while other rooms advance, without creating another recovery task.
-struct ChannelBackfill {
-    channel: RoomId,
-    room: Option<crate::Room>,
-    before: Option<airc_bus::Cursor>,
-    pages: usize,
-    delivered: usize,
-}
-
-impl Airc {
-    /// Advance one page through the ordinary inbound owner. A pending room goes
-    /// behind the other rooms before requesting its next (older) page.
-    async fn backfill_next_page(
-        &self,
-        peer: PeerId,
-        progress: &mut ChannelBackfill,
-        sink: &dyn crate::router_bridge::InboundFrameSink,
-        since_ms: u64,
-    ) -> Result<bool, AircError> {
-        if progress.room.is_none() {
-            progress.room = Some(self.backfill_dispatch_room(progress.channel).await?);
-        }
-        let room = progress.room.as_ref().ok_or_else(|| {
-            AircError::Transport("backfill dispatch room is unavailable".to_string())
-        })?;
-        let response = self
-            .request_backfill_page(
-                peer,
-                room,
-                BackfillRequest {
-                    channel: progress.channel,
-                    since: None,
-                    limit: BACKFILL_PAGE,
-                    since_ms: Some(since_ms),
-                    until_ms: None,
-                    cursor_paging: true,
-                    before: progress.before,
-                },
-                Duration::from_secs(30),
-            )
-            .await?;
-        progress.pages += 1;
-        for frame in &response.frames {
-            use crate::router_bridge::InboundDeliveryVerdict as V;
-            match sink.deliver(frame).await {
-                V::Delivered | V::DeliveredRemapped(_) => progress.delivered += 1,
-                V::UnknownChannel => {
-                    return Err(AircError::Transport(format!(
-                        "backfill incomplete after {} frames: local channel is unbound",
-                        progress.delivered
-                    )));
-                }
-                V::Failed(error) => {
-                    return Err(AircError::Transport(format!(
-                        "backfill incomplete after {} frames: {error}",
-                        progress.delivered
-                    )));
-                }
-            }
-        }
-        if !response.truncated {
-            return Ok(true);
-        }
-        progress.before = response.next_before;
-        if progress.pages == BACKFILL_MAX_PAGES {
-            return Err(AircError::Transport(format!(
-                "backfill incomplete: page budget {BACKFILL_MAX_PAGES} reached after {} frames; next_before={:?}",
-                progress.delivered, progress.before
-            )));
-        }
-        Ok(false)
-    }
-
-    /// On an authenticated connection, ask what this node missed on every
-    /// subscribed channel, one page per room in round-robin order. A busy room
-    /// cannot consume its whole history budget before quiet rooms get a turn.
-    /// Each pass retains the bounded recent-history policy.
-    /// Never fails the caller — a peer that cannot answer is logged, not fatal.
-    pub(crate) async fn backfill_all_from_peer(&self, peer: PeerId) {
-        let Some(sink) = self.inbound_frame_sink() else {
-            tracing::warn!(target: "airc::backfill", %peer, "backfill skipped: no owner history boundary");
-            return;
-        };
-        let channels = match sink.backfill_channels().await {
-            Ok(channels) => channels,
-            Err(error) => {
-                tracing::warn!(target: "airc::backfill", %peer, %error, "backfill skipped: owner room bindings unavailable");
-                return;
-            }
-        };
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0); // JUSTIFIED unwrap_or: a broken clock asks from the epoch = everything the page bound allows
-        let since_ms = now_ms.saturating_sub(BACKFILL_LOOKBACK_MS);
-        let mut pending: VecDeque<_> = channels
-            .into_iter()
-            .map(|channel| ChannelBackfill {
-                channel,
-                room: None,
-                before: None,
-                pages: 0,
-                delivered: 0,
-            })
-            .collect();
-        while let Some(mut progress) = pending.pop_front() {
-            let channel = progress.channel;
-            match self
-                .backfill_next_page(peer, &mut progress, sink.as_ref(), since_ms)
-                .await
-            {
-                Ok(false) => pending.push_back(progress),
-                Ok(true) => tracing::info!(
-                    target: "airc::backfill",
-                    %peer,
-                    %channel,
-                    delivered = progress.delivered,
-                    since_ms,
-                    "finished bounded recent-history backfill; older history is outside this pass"
-                ),
-                Err(error) => tracing::warn!(
-                    target: "airc::backfill",
-                    %peer,
-                    %channel,
-                    %error,
-                    "backfill did not complete"
-                ),
-            }
-        }
     }
 }
 
@@ -569,6 +477,7 @@ mod tests {
             until_ms: None,
             cursor_paging: true,
             before: None,
+            coverage: true,
         }
     }
 

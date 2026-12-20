@@ -1,0 +1,284 @@
+//! One peer's catch-up pass: every subscribed channel's [`Coverage`] map is
+//! read from the store, advanced one page per turn, and written back after each
+//! page this node durably ingested.
+//!
+//! A turn asks the responder's newest end once (the head page), then the map's
+//! open holes, alternating the newest and the oldest. Channels take turns round
+//! robin, so one busy room cannot hold the others back, and one page is in
+//! flight per peer, which is the bound on load. The pass ends when no channel
+//! has an open hole, or when the session does: a page that fails writes
+//! nothing, so the same page is asked again by the next pass, after a
+//! reconnect or a restart alike.
+
+use std::collections::VecDeque;
+use std::time::Duration;
+
+use airc_core::{PeerId, RoomId};
+use airc_store::StoredScopedState;
+
+use super::coverage::{Coverage, HeadOutcome, Walked};
+use super::{BackfillRequest, BACKFILL_LOOKBACK_MS, BACKFILL_PAGE};
+use crate::error::AircError;
+use crate::router_bridge::{InboundDeliveryVerdict, InboundFrameSink};
+use crate::Airc;
+
+/// The stored form's version. A row of another version is not read: the map
+/// then starts as a first contact, which claims less and fetches again.
+const COVERAGE_FORMAT: u32 = 1;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredCoverage {
+    format: u32,
+    map: Coverage,
+}
+
+fn scope_of(responder: PeerId) -> String {
+    format!("backfill:{responder}")
+}
+
+/// One channel's place in the pass.
+struct ChannelPass {
+    channel: RoomId,
+    room: Option<crate::Room>,
+    map: Coverage,
+    /// The stored row's write counter; each write is one past the last.
+    version: i64,
+    head_asked: bool,
+    turn: usize,
+    delivered: usize,
+}
+
+/// What a turn asks for.
+enum Ask {
+    Head,
+    Hole(usize),
+}
+
+impl Airc {
+    /// The stored map for `(responder, channel)`, and its write counter.
+    pub async fn backfill_coverage(
+        &self,
+        responder: PeerId,
+        channel: RoomId,
+    ) -> Result<(Coverage, i64), AircError> {
+        let row = self
+            .event_store()
+            .get_scoped_state(&scope_of(responder), &channel.to_string())
+            .await
+            .map_err(AircError::from)?;
+        let Some(row) = row else {
+            return Ok((Coverage::default(), 0));
+        };
+        match serde_json::from_str::<StoredCoverage>(&row.value_json) {
+            Ok(stored) if stored.format == COVERAGE_FORMAT => Ok((stored.map, row.version)),
+            Ok(_) | Err(_) => {
+                tracing::warn!(
+                    target: "airc::backfill",
+                    %responder,
+                    %channel,
+                    "stored coverage is not this build's form; starting as a first contact"
+                );
+                Ok((Coverage::default(), row.version))
+            }
+        }
+    }
+
+    async fn store_backfill_coverage(
+        &self,
+        responder: PeerId,
+        progress: &mut ChannelPass,
+    ) -> Result<(), AircError> {
+        let value_json = serde_json::to_string(&StoredCoverage {
+            format: COVERAGE_FORMAT,
+            map: progress.map.clone(), // cold: one small map per ingested page
+        })
+        .map_err(|error| AircError::Crypto(format!("backfill coverage encode: {error}")))?;
+        progress.version += 1;
+        self.event_store()
+            .set_scoped_state(StoredScopedState {
+                scope_key: scope_of(responder),
+                key: progress.channel.to_string(),
+                value_json,
+                version: progress.version,
+                updated_at_ms: crate::time::now_ms()
+                    .map_err(|error| AircError::Transport(format!("clock: {error}")))?
+                    as i64,
+                updated_by: Some(self.peer_id().to_string()),
+            })
+            .await
+            .map_err(AircError::from)
+    }
+
+    /// One page of one channel. `Ok(true)` when the channel has nothing left to
+    /// ask in this pass.
+    async fn backfill_turn(
+        &self,
+        peer: PeerId,
+        progress: &mut ChannelPass,
+        sink: &dyn InboundFrameSink,
+        first_contact_floor_ms: u64,
+    ) -> Result<bool, AircError> {
+        let ask = if !progress.head_asked {
+            Ask::Head
+        } else {
+            match progress.map.next_hole(progress.turn) {
+                Some(index) => Ask::Hole(index),
+                None => return Ok(true),
+            }
+        };
+        let (before, since_ms, until_ms) = match ask {
+            Ask::Head => (None, None, None),
+            Ask::Hole(index) => {
+                let hole = &progress.map.holes()[index];
+                (Some(hole.before), hole.floor_ms, hole.ceiling_ms)
+            }
+        };
+        if progress.room.is_none() {
+            progress.room = Some(self.backfill_dispatch_room(progress.channel).await?);
+        }
+        let room = progress.room.as_ref().ok_or_else(|| {
+            AircError::Transport("backfill dispatch room is unavailable".to_string())
+        })?;
+        let response = self
+            .request_backfill_page(
+                peer,
+                room,
+                BackfillRequest {
+                    channel: progress.channel,
+                    since: None,
+                    limit: BACKFILL_PAGE,
+                    since_ms,
+                    until_ms,
+                    cursor_paging: true,
+                    before,
+                    coverage: true,
+                },
+                Duration::from_secs(30),
+            )
+            .await?;
+        for frame in &response.frames {
+            match sink.deliver(frame).await {
+                InboundDeliveryVerdict::Delivered
+                | InboundDeliveryVerdict::DeliveredRemapped(_) => progress.delivered += 1,
+                InboundDeliveryVerdict::UnknownChannel => {
+                    return Err(AircError::Transport(format!(
+                        "backfill page not ingested after {} frames: local channel is unbound",
+                        progress.delivered
+                    )));
+                }
+                InboundDeliveryVerdict::Failed(error) => {
+                    return Err(AircError::Transport(format!(
+                        "backfill page not ingested after {} frames: {error}",
+                        progress.delivered
+                    )));
+                }
+            }
+        }
+        // Every frame of the page is in this node's durable transcript: only now
+        // may the map say so.
+        let walked = Walked {
+            newest: response.newest,
+            next_before: if response.truncated {
+                response.next_before
+            } else {
+                None
+            },
+        };
+        match ask {
+            Ask::Head => {
+                progress.head_asked = true;
+                match progress.map.head_walked(&walked, first_contact_floor_ms) {
+                    HeadOutcome::Current => {}
+                    HeadOutcome::Advanced => self.store_backfill_coverage(peer, progress).await?,
+                    HeadOutcome::Reset => {
+                        tracing::warn!(
+                            target: "airc::backfill",
+                            %peer,
+                            channel = %progress.channel,
+                            "the responder's history is not the one recorded; coverage restarted"
+                        );
+                        self.store_backfill_coverage(peer, progress).await?;
+                    }
+                }
+            }
+            Ask::Hole(index) => {
+                progress.map.hole_walked(index, &walked);
+                progress.turn += 1;
+                self.store_backfill_coverage(peer, progress).await?;
+            }
+        }
+        Ok(progress.map.next_hole(progress.turn).is_none())
+    }
+
+    /// On an authenticated connection, bring this node's record of `peer`'s
+    /// history forward on every subscribed channel: the newest end first, then
+    /// every stretch still open from earlier passes.
+    /// Never fails the caller: a peer that cannot answer is logged, and what it
+    /// did not answer stays open in the map.
+    pub(crate) async fn backfill_all_from_peer(&self, peer: PeerId) {
+        let Some(sink) = self.inbound_frame_sink() else {
+            tracing::warn!(target: "airc::backfill", %peer, "backfill skipped: no owner history boundary");
+            return;
+        };
+        let channels = match sink.backfill_channels().await {
+            Ok(channels) => channels,
+            Err(error) => {
+                tracing::warn!(target: "airc::backfill", %peer, %error, "backfill skipped: owner room bindings unavailable");
+                return;
+            }
+        };
+        let first_contact_floor_ms = match crate::time::now_ms() {
+            Ok(now_ms) => now_ms.saturating_sub(BACKFILL_LOOKBACK_MS),
+            Err(error) => {
+                tracing::warn!(target: "airc::backfill", %peer, %error, "backfill skipped: the clock is before the epoch");
+                return;
+            }
+        };
+        let mut pending = VecDeque::with_capacity(channels.len());
+        for channel in channels {
+            match self.backfill_coverage(peer, channel).await {
+                Ok((map, version)) => pending.push_back(ChannelPass {
+                    channel,
+                    room: None,
+                    map,
+                    version,
+                    head_asked: false,
+                    turn: 0,
+                    delivered: 0,
+                }),
+                Err(error) => tracing::warn!(
+                    target: "airc::backfill",
+                    %peer,
+                    %channel,
+                    %error,
+                    "backfill skipped for a channel: its coverage could not be read"
+                ),
+            }
+        }
+        while let Some(mut progress) = pending.pop_front() {
+            let channel = progress.channel;
+            match self
+                .backfill_turn(peer, &mut progress, sink.as_ref(), first_contact_floor_ms)
+                .await
+            {
+                Ok(false) => pending.push_back(progress),
+                Ok(true) => tracing::info!(
+                    target: "airc::backfill",
+                    %peer,
+                    %channel,
+                    delivered = progress.delivered,
+                    unknown_below_floor = progress.map.holes().len(),
+                    "backfill reached every open stretch of this channel"
+                ),
+                Err(error) => tracing::warn!(
+                    target: "airc::backfill",
+                    %peer,
+                    %channel,
+                    %error,
+                    open = progress.map.holes().len(),
+                    "backfill did not complete; the unwalked stretches stay recorded"
+                ),
+            }
+        }
+    }
+}
