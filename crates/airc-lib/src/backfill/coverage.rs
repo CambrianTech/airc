@@ -94,14 +94,13 @@ pub struct Coverage {
     oldest_next: bool,
 }
 
-/// The exclusive position directly above `position`: the owner's counter is
-/// unique within an epoch and the nil event id sorts first, so no envelope lies
-/// between the two and every later one is at or above it.
+/// The exclusive position directly above every envelope stamped with
+/// `position`'s sequence number: the same number with the greatest event id,
+/// which no envelope carries. Nothing is added to the counter, so there is no
+/// value it can overflow at (Codex's review of #1759 at a53434d0), and
+/// envelopes that tie on the number are all below it.
 fn just_after(position: Cursor) -> Cursor {
-    Cursor::new(
-        airc_bus::Seq::new(position.seq.epoch, position.seq.counter + 1),
-        airc_core::EventId::from_u128(0),
-    )
+    Cursor::new(position.seq, airc_core::EventId::from_u128(u128::MAX))
 }
 
 impl Coverage {
@@ -539,7 +538,13 @@ mod tests {
                 dormant: true
             }]
         );
-        assert!(at(50).is_before(&just_after(at(50))) && !at(51).is_before(&just_after(at(50))));
+        // the pinned top is above every envelope with that number, ties on the
+        // number included, below the next number, and exists at the last counter
+        let top = just_after(at(50));
+        let tied = Cursor::new(Seq::new(1, 50), EventId::from_u128(u128::MAX - 1));
+        assert!(at(50).is_before(&top) && tied.is_before(&top) && !at(51).is_before(&top));
+        let last = Cursor::new(Seq::new(1, u64::MAX), EventId::from_u128(9));
+        assert!(last.is_before(&just_after(last)));
         // the same newest position again changes nothing
         let stored = all_old.clone();
         assert_eq!(
