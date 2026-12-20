@@ -61,9 +61,9 @@ pub(super) fn parent_pid() -> Result<u32, String> {
     // SAFETY: CreateToolhelp32Snapshot returns a handle or INVALID_HANDLE_VALUE; it is closed below.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
-        // SAFETY: GetLastError reads this thread's last error, set by the call above.
         return Err(format!(
             "CreateToolhelp32Snapshot failed with error {}",
+            // SAFETY: GetLastError reads this thread's last error, set by the call above.
             unsafe { GetLastError() }
         ));
     }
