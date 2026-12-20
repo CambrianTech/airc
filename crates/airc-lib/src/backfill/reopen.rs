@@ -44,25 +44,29 @@ pub(crate) struct Asked {
     pub history: Option<uuid::Uuid>,
 }
 
-type Rooms = HashMap<RoomId, Asked>;
+/// One entry per room AND history generation. Requests against different
+/// generations of one room are never merged and never replace each other:
+/// which of them is current is the pass owner's to say, from the map it holds
+/// (the order they were asked in says nothing: a deferred one returns after a
+/// fresh one, and a standing read of the old record can finish after a newer).
+type Rooms = HashMap<(RoomId, Option<uuid::Uuid>), Floor>;
 
-/// Keep one entry per room: at the lower floor when both were asked against
-/// the same history, otherwise the newer request alone.
+/// Keep one entry per room and generation, at the lower floor.
 fn lower(rooms: &mut Rooms, channel: RoomId, asked: Asked) {
-    let since_ms = match rooms.get(&channel) {
-        Some(held) if held.history == asked.history => match held.since_ms {
-            Some(held) => asked.since_ms.map(|since| since.min(held)),
-            None => None,
-        },
-        Some(_) | None => asked.since_ms,
+    let key = (channel, asked.history);
+    let since_ms = match rooms.get(&key) {
+        Some(Some(held)) => asked.since_ms.map(|since| since.min(*held)),
+        Some(None) => None,
+        None => asked.since_ms,
     };
-    rooms.insert(
-        channel,
-        Asked {
-            since_ms,
-            history: asked.history,
-        },
-    );
+    rooms.insert(key, since_ms);
+}
+
+fn requests(rooms: Rooms) -> Vec<(RoomId, Asked)> {
+    rooms
+        .into_iter()
+        .map(|((channel, history), since_ms)| (channel, Asked { since_ms, history }))
+        .collect()
 }
 
 #[derive(Default)]
@@ -112,7 +116,7 @@ impl Reopens {
         self.queues()
             .asked
             .remove(&peer)
-            .map(|rooms| rooms.into_iter().collect())
+            .map(requests)
             .unwrap_or_default() // nothing asked = nothing to apply
     }
 
@@ -134,7 +138,7 @@ impl Reopens {
             return;
         };
         let asked = queues.asked.entry(peer).or_default();
-        for (channel, request) in deferred {
+        for (channel, request) in requests(deferred) {
             lower(asked, channel, request);
         }
     }
@@ -158,16 +162,34 @@ mod tests {
     // a transcript nobody asked that of), and the replacement being announced
     // on every call instead of once.
     #[test]
-    fn a_request_against_another_history_replaces_the_held_one_and_is_told_once() {
+    fn requests_against_two_histories_are_kept_apart_and_a_replacement_is_told_once() {
         let (peer, room) = (PeerId::from_u128(1), RoomId::from_u128(2));
-        let reopens = Reopens::default();
-        reopens.ask(peer, room, at(None));
         let newer = Asked {
             since_ms: Some(400),
             history: Some(uuid::Uuid::from_u128(8)),
         };
-        reopens.ask(peer, room, newer);
-        assert_eq!(reopens.take(peer), vec![(room, newer)]);
+        // regression for Codex's review of #1759 at cb95b50b: a deferred
+        // unlimited request against the old history returned by pass_begins
+        // AFTER a fresh bounded one, and replaced it; the stale one was then
+        // voided and the fresh one silently lost. In either order both are
+        // handed to the owner, the fresh one with its own floor.
+        for stale_first in [true, false] {
+            let reopens = Reopens::default();
+            if stale_first {
+                reopens.ask(peer, room, at(None));
+                reopens.ask(peer, room, newer);
+            } else {
+                reopens.ask(peer, room, at(None));
+                assert_eq!(reopens.take(peer).len(), 1);
+                reopens.defer(peer, room, at(None));
+                reopens.ask(peer, room, newer);
+                reopens.pass_begins(peer);
+            }
+            let mut taken = reopens.take(peer);
+            taken.sort_by_key(|(_, asked)| asked.history);
+            assert_eq!(taken, vec![(room, at(None)), (room, newer)]);
+        }
+        let reopens = Reopens::default();
 
         assert!(reopens.tell_replaced(peer, room, newer.history));
         assert!(!reopens.tell_replaced(peer, room, newer.history));
