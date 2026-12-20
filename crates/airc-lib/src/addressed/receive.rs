@@ -96,7 +96,7 @@ impl Airc {
             AddressedWire::Sealed(sealed) => {
                 match state.sessions.open_from(from, &aad(from, me), &sealed) {
                     Ok(plaintext) => {
-                        state.heard_from(from);
+                        state.heard.from(from);
                         match SealedInner::from_plaintext(&plaintext) {
                             Ok(inner) => self.deliver_opened(VerifiedAddressed::opened(
                                 from, me, inner, deadline,

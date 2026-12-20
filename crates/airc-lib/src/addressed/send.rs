@@ -83,19 +83,16 @@ impl Airc {
         self.inner.addressed.sessions.has_session(peer)
     }
 
-    /// How many times this identity has had authenticated evidence of `peer`
-    /// (a session installed, a sealed frame opened). Only a higher count than
+    /// Watch the count of authenticated evidence of `peer` (a session installed
+    /// with it, a sealed frame from it opened). Only that peer changes it. Take
+    /// the receiver before reading [`Self::has_addressed_session`], so a change
+    /// between the read and the wait is not missed; only a count higher than
     /// one read earlier says the peer was heard from since.
-    pub(crate) fn addressed_evidence(&self, peer: airc_core::PeerId) -> u64 {
-        self.inner.addressed.heard_count(peer)
-    }
-
-    /// A receiver that changes whenever there is new evidence of ANY peer: a
-    /// wake, never a fact about one peer. Subscribe before reading
-    /// [`Self::has_addressed_session`] or [`Self::addressed_evidence`], so a
-    /// change between the read and the wait is not missed.
-    pub(crate) fn addressed_established(&self) -> tokio::sync::watch::Receiver<u64> {
-        self.inner.addressed.established.subscribe()
+    pub(crate) fn addressed_heard(
+        &self,
+        peer: airc_core::PeerId,
+    ) -> tokio::sync::watch::Receiver<u64> {
+        self.inner.addressed.heard.watch(peer)
     }
 
     /// An addressed session with `peer`, opened here by the one handshake owner

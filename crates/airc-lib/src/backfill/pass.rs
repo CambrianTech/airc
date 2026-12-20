@@ -330,6 +330,7 @@ impl Airc {
         &self,
         peer: PeerId,
         reply_within: Duration,
+        heard: &tokio::sync::watch::Receiver<u64>,
     ) -> PassEnd {
         let Some(sink) = self.inbound_frame_sink() else {
             tracing::warn!(target: "airc::backfill", %peer, "backfill skipped: no owner history boundary");
@@ -392,7 +393,7 @@ impl Airc {
         while let Some(mut progress) = pending.pop_front() {
             // Read before the page is sent: anything heard from the peer after
             // this, a late answer included, is newer than the silence.
-            let heard_before = self.addressed_evidence(peer);
+            let heard_before = *heard.borrow();
             if !self.backfill_session_ready(peer).await {
                 tracing::info!(
                     target: "airc::backfill",
