@@ -1731,9 +1731,8 @@ async fn a_silent_peer_costs_one_reply_deadline_and_a_healthy_peer_still_recover
         .say("history the silent peer serves only once it is heard from again")
         .await
         .expect("silent history");
-    let silent_forwarder =
-        RoutedForwarder::install(&silent.daemon.router(), RoutedForwarderConfig::default());
-    silent_forwarder.add_link(silent_gateway.clone()).await;
+    // No forwarder on the silent machine: it answers requests and starts no
+    // pass of its own, so nothing sealed arrives from it until the test sends it.
 
     let healthy = Machine::boot().await;
     healthy.pin_identity("fixture:silent-peer").await;
