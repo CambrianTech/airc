@@ -92,25 +92,27 @@ fn lands_in_default(view: &crate::gh_client::PrView) -> Result<(), TargetGap> {
     }
 }
 
-/// The verdict as far as the board alone can tell, free: the latest submission's recorded head,
-/// when its latest review by anyone but its author passed. A card that fails this costs no GitHub
-/// call (airc 315bf919 fetched a PR view for every Review card, ~60 a tick, and drained the
-/// account's API to 0/5000 on 2026-11-07; card 638e1453).
+/// The verdict as far as the board alone can tell, free: the board's own approval
+/// (`airc_work::approval_of`). A card that fails this costs no GitHub call (airc 315bf919 fetched a PR
+/// view for every Review card, ~60 a tick, and drained the account's API to 0/5000 on 2026-11-07;
+/// card 638e1453).
 fn board_verdict<'a>(
     submission: &'a WorkSubmission,
     reviews: impl Iterator<Item = &'a WorkSubmissionReview>,
 ) -> Result<&'a GitObjectId, VerdictGap> {
-    let submitted = submission.head.commit().ok_or(VerdictGap::HeadUnrecorded)?;
-    let latest = reviews
-        .filter(|review| {
-            review.submission_id == submission.submission_id
-                && review.reviewer != submission.publisher
-        })
-        .max_by_key(|review| review.reviewed_at_ms)
-        .ok_or(VerdictGap::NoIndependentReview)?;
-    match latest.outcome {
-        WorkReviewOutcome::Passed => Ok(submitted),
-        other => Err(VerdictGap::LatestReview(other)),
+    airc_work::approval_of(submission, reviews)
+        .map(|approved| approved.head)
+        .map_err(VerdictGap::from)
+}
+
+impl From<airc_work::ApprovalGap> for VerdictGap {
+    fn from(gap: airc_work::ApprovalGap) -> Self {
+        match gap {
+            airc_work::ApprovalGap::NoSubmission => Self::NoSubmission,
+            airc_work::ApprovalGap::HeadUnrecorded => Self::HeadUnrecorded,
+            airc_work::ApprovalGap::NoIndependentReview => Self::NoIndependentReview,
+            airc_work::ApprovalGap::LatestReview(outcome) => Self::LatestReview(outcome),
+        }
     }
 }
 

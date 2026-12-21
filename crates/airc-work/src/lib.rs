@@ -5,6 +5,7 @@
 //! issues/PRs are adapters that mirror these events; they are not the
 //! runtime source of truth.
 
+pub mod approval;
 pub mod codec;
 pub mod drain_policy;
 pub mod event;
@@ -21,6 +22,7 @@ mod shown_scope;
 
 pub use airc_blobs::MediaRef as SubmissionArtifact;
 
+pub use approval::{approval_of, Approval, ApprovalGap};
 pub use codec::{
     decode_work_event, encode_work_event, work_event_headers, work_event_subscription,
     WorkEventCodecError, BODY_HINT_FORGE_WORK_EVENT, BODY_HINT_FORGE_WORK_REVIEW,
