@@ -405,6 +405,7 @@ dependencies = [
  "async-trait",
  "base64",
  "bytes",
+ "ciborium",
  "dashmap",
  "ed25519-dalek",
  "fs2",
