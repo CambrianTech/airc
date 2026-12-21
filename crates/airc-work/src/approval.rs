@@ -52,7 +52,9 @@ pub fn approval_of<'a>(
             head,
             review,
         }),
-        other => Err(ApprovalGap::LatestReview(other)),
+        outcome @ (WorkReviewOutcome::Failed | WorkReviewOutcome::Unknown) => {
+            Err(ApprovalGap::LatestReview(outcome))
+        }
     }
 }
 
