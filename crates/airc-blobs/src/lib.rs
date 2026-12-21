@@ -32,10 +32,12 @@ use serde::{Deserialize, Serialize};
 pub mod fs;
 pub mod gc;
 pub mod hash;
+pub mod range;
 
 pub use fs::FsStore;
 pub use gc::{run as gc_run, GcReport, RetentionPolicy};
 pub use hash::ContentHash;
+pub use range::{Accepted, Assembly, AssemblyRefusal, Piece, PieceRefusal};
 
 // ─── Errors ───────────────────────────────────────────────────────────
 

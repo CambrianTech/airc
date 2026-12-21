@@ -47,7 +47,7 @@ impl FsStore {
     }
 
     /// Compute the on-disk path for a hash. Pure — no I/O.
-    fn path_for(&self, hash: &ContentHash) -> PathBuf {
+    pub(crate) fn path_for(&self, hash: &ContentHash) -> PathBuf {
         let hex = hash.to_hex();
         // hex is always 64 chars (sha256); slicing is safe
         let (fanout, rest) = hex.split_at(2);
