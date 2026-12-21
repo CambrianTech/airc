@@ -1,8 +1,8 @@
 use airc_core::PeerId;
 
 use crate::event::{
-    CardCreated, ClaimHeartbeat, PullRequestLinked, PullRequestMerged, WorkCardClaimed,
-    WorkSubmission, WorkSubmissionReview,
+    CardCreated, CardUpdated, ClaimHeartbeat, PullRequestLinked, PullRequestMerged,
+    WorkCardClaimed, WorkSubmission, WorkSubmissionReview,
 };
 use crate::ids::{ClaimId, RepoId, SubmissionId, WorkCardId, WorkReviewId};
 use crate::model::{BranchName, GitObjectId, Priority, PullRequestRef};
@@ -97,11 +97,24 @@ fn pull_request(number: u64) -> PullRequestRef {
 }
 
 fn merged(number: u64, by: u128) -> WorkEvent {
+    merged_at(number, by, 90)
+}
+
+fn merged_at(number: u64, by: u128, at_ms: u64) -> WorkEvent {
     WorkEvent::PullRequestMerged(PullRequestMerged {
         card_id: WorkCardId::from_u128(CARD),
         pull_request: pull_request(number),
         merged_by: PeerId::from_u128(by),
-        merged_at_ms: 90,
+        merged_at_ms: at_ms,
+    })
+}
+
+fn linked_at(number: u64, at_ms: u64) -> WorkEvent {
+    WorkEvent::PullRequestLinked(PullRequestLinked {
+        card_id: WorkCardId::from_u128(CARD),
+        pull_request: pull_request(number),
+        linked_by: PeerId::from_u128(OWNER),
+        linked_at_ms: at_ms,
     })
 }
 
@@ -111,12 +124,7 @@ fn log() -> Vec<WorkEvent> {
         created(CARD, None),
         claimed(CARD, CLAIM, OWNER, 20),
         submitted(),
-        WorkEvent::PullRequestLinked(PullRequestLinked {
-            card_id: WorkCardId::from_u128(CARD),
-            pull_request: pull_request(7),
-            linked_by: PeerId::from_u128(OWNER),
-            linked_at_ms: 40,
-        }),
+        linked_at(7, 40),
         created(REVIEW_CARD, Some(CARD)),
         claimed(REVIEW_CARD, REVIEW_CLAIM, REVIEWER, 25),
     ]
@@ -191,4 +199,33 @@ fn a_refused_claim_or_heartbeat_says_why_it_did_nothing() {
         folded(&mut board, &ghost),
         Fold::Unapplied(Unapplied::NotTheActiveClaim)
     );
+}
+
+// what this catches: an `Unchanged` fold skipping the bookkeeping the fold always did (Codex's review of b20f36de):
+// a repeated link or merge, including one corrected in time and one after an unrelated card update, still moves the
+// card's `updated_at_ms` exactly as before; only the news answer differs.
+#[test]
+fn a_repeated_link_or_merge_is_not_news_and_still_folds_its_time() {
+    let card = WorkCardId::from_u128(CARD);
+    let mut board = WorkBoardProjection::replay(log()).expect("test: replay");
+    assert_eq!(folded(&mut board, &linked_at(7, 50)), Fold::Unchanged);
+    assert_eq!(board.card(card).expect("test: card").updated_at_ms, 50);
+
+    assert_eq!(folded(&mut board, &merged_at(7, 11, 90)), Fold::Changed);
+    let update = WorkEvent::CardUpdated(CardUpdated {
+        claim_selection: None,
+        card_id: card,
+        title: Some("retitled".into()),
+        body: None,
+        priority: None,
+        updated_by: PeerId::from_u128(OWNER),
+        updated_at_ms: 95,
+    });
+    assert_eq!(folded(&mut board, &update), Fold::Changed);
+    assert_eq!(
+        folded(&mut board, &merged_at(7, 12, 91)),
+        Fold::Unchanged,
+        "corrected time, after an update"
+    );
+    assert_eq!(board.card(card).expect("test: card").updated_at_ms, 91);
 }

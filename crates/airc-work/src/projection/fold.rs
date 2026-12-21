@@ -1,12 +1,15 @@
 //! What one event did to the board when it was folded: the projection's own answer, so a consumer (a mind's
 //! perception, a wake) can tell news from a copy without comparing boards, counting history or reading actors.
 
-/// The outcome of folding one [`crate::WorkEvent`] into a [`super::WorkBoardProjection`].
+/// The outcome of folding one [`crate::WorkEvent`] into a [`super::WorkBoardProjection`]: whether the event is NEWS.
+/// It is never a storage dirty bit: an `Unchanged` fold may still move a timestamp, and an `Unapplied` one may record
+/// its refusal on the board. Every fold mutates the board exactly as it would without this answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fold {
-    /// The board changed: this event is news.
+    /// The event says something the board did not hold: news.
     Changed,
-    /// The board already held what this event says (a replay, or the same fact recorded again by another peer).
+    /// The board already held what this event says (a replay, or the same fact recorded again by another peer);
+    /// bookkeeping such as `updated_at_ms` still follows the event.
     Unchanged,
     /// A rule of the board left this event without its intended effect; why is typed.
     Unapplied(Unapplied),

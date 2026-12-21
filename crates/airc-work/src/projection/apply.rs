@@ -675,13 +675,16 @@ impl WorkBoardProjection {
         e: &PullRequestLinked,
     ) -> Result<Fold, ProjectionError> {
         let card = self.card_mut(e.card_id)?;
-        if card.state == CardState::Review && card.pull_request.as_ref() == Some(&e.pull_request) {
-            return Ok(Fold::Unchanged);
-        }
+        let unchanged =
+            card.state == CardState::Review && card.pull_request.as_ref() == Some(&e.pull_request);
         card.pull_request = Some(e.pull_request.clone());
         card.state = CardState::Review;
         card.updated_at_ms = e.linked_at_ms;
-        Ok(Fold::Changed)
+        Ok(if unchanged {
+            Fold::Unchanged
+        } else {
+            Fold::Changed
+        })
     }
 
     /// Card 09fddedd: supersede a card's linked PR with a successor.
@@ -724,14 +727,17 @@ impl WorkBoardProjection {
         e: &PullRequestMerged,
     ) -> Result<Fold, ProjectionError> {
         let card = self.card_mut(e.card_id)?;
-        if card.state == CardState::Merged && card.pull_request.as_ref() == Some(&e.pull_request) {
-            // The same merge recorded again, by this peer or another (card 35da3775).
-            return Ok(Fold::Unchanged);
-        }
+        // The same merge recorded again, by this peer or another, is not news (card 35da3775).
+        let unchanged =
+            card.state == CardState::Merged && card.pull_request.as_ref() == Some(&e.pull_request);
         card.pull_request = Some(e.pull_request.clone());
         card.state = CardState::Merged;
         card.updated_at_ms = e.merged_at_ms;
-        Ok(Fold::Changed)
+        Ok(if unchanged {
+            Fold::Unchanged
+        } else {
+            Fold::Changed
+        })
     }
 
     fn apply_hygiene_report_recorded(
