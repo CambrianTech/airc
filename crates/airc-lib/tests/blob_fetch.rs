@@ -3,6 +3,8 @@
 //! fetches the bytes in pieces, verified against the typed reference. Fail closed: a peer this account does not own is
 //! refused, and a revocation between pieces refuses the next.
 
+mod common;
+
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -63,15 +65,18 @@ fn commit(c: char) -> GitObjectId {
 
 /// The publisher stores `bytes` and submits them on a fresh card; the typed reference it published.
 async fn submit(pair: &Pair, bytes: &[u8]) -> MediaRef {
-    let store = pair.publisher.blob_store().expect("publisher store");
+    submit_as(&pair.publisher, &pair.room, bytes).await
+}
+
+async fn submit_as(publisher: &Airc, room: &airc_lib::room::Room, bytes: &[u8]) -> MediaRef {
+    let store = publisher.blob_store().expect("publisher store");
     let hash = store.put(bytes).expect("publisher stores the patch");
     let artifact = MediaRef {
         hash,
         size_bytes: bytes.len() as u64,
         mime: Some("text/x-patch".into()),
     };
-    let card_id = pair
-        .publisher
+    let card_id = publisher
         .create_work_card(CreateWorkCard::new(
             RepoId::new("acme/widgets").expect("repo"),
             "a patch to review",
@@ -79,17 +84,16 @@ async fn submit(pair: &Pair, bytes: &[u8]) -> MediaRef {
         ))
         .await
         .expect("card");
-    let claim_id = pair
-        .publisher
+    let claim_id = publisher
         .claim_work_card(ClaimWorkCard {
             card_id,
             ttl_ms: 600_000,
         })
         .await
         .expect("claim");
-    pair.publisher
+    publisher
         .submit_work_in(
-            &pair.room,
+            room,
             SubmitWork {
                 submission_id: SubmissionId::new(),
                 card_id,
@@ -251,6 +255,54 @@ async fn a_revocation_between_pieces_refuses_the_next_and_stores_nothing() {
         .exists(&ContentHash::from_bytes(&bytes))
         .expect("exists"));
     let _ = artifact;
+    fetching.shutdown().await;
+    serving.shutdown().await;
+}
+
+// what this catches: the way residents run. Each persona is its own scope attached to its node's daemon; a piece
+// request addressed to the publisher's scope must pass the daemon's addressed switch both ways, and the holder must
+// read the node's one trust store (wire_root), where the account's tiers live, not the scope's own empty home.
+#[tokio::test(flavor = "multi_thread")]
+async fn attached_scopes_fetch_through_their_daemon() {
+    let machine = common::Machine::boot().await;
+    machine.pin_identity("blob-fetch-attached").await;
+    let (publisher, reviewer) = machine.pair_in("blob-fetch-attached").await;
+    airc_trust::set_tier(
+        machine.wire_root(),
+        reviewer.peer_id(),
+        TrustTier::OwnMachine,
+    )
+    .await
+    .expect("reviewer's tier in the node's store");
+    let room = publisher
+        .subscriptions()
+        .await
+        .expect("subscriptions")
+        .into_iter()
+        .find(|subscription| subscription.name.as_str() == "blob-fetch-attached")
+        .expect("the room")
+        .as_room();
+    let bytes: Vec<u8> = (0..24_489u32).map(|i| (i * 13 % 241) as u8).collect();
+    let serving = publisher
+        .start_blob_fetcher()
+        .await
+        .expect("publisher fetcher");
+    let fetching = reviewer
+        .start_blob_fetcher()
+        .await
+        .expect("reviewer fetcher");
+    let artifact = submit_as(&publisher, &room, &bytes).await;
+    let settled = until(&mut fetching.stats(), |stats| {
+        stats.stored + stats.refused > 0
+    })
+    .await;
+    assert_eq!((settled.stored, settled.refused), (1, 0), "{settled:?}");
+    let held = reviewer
+        .blob_store()
+        .expect("reviewer store")
+        .get_verified(&artifact, artifact.size_bytes)
+        .expect("verified");
+    assert_eq!(held, bytes);
     fetching.shutdown().await;
     serving.shutdown().await;
 }
