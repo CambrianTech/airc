@@ -20,6 +20,7 @@ fn fixture_merge() -> ApprovedMerge {
         card_id: WorkCardId::from_u128(CARD),
         submission: SubmissionId::from_u128(SUBMISSION),
         head: commit('b'),
+        review: airc_work::WorkReviewId::from_u128(1),
         repo: "cambriantech/airc".into(),
         number: 7,
         base: branch("canary"),
@@ -88,6 +89,16 @@ fn a_merge_the_board_does_not_approve_is_refused_by_cause() {
         to_publish(&moved, &fixture_merge(), by()),
         Err(MergeUnrecorded::Unapproved { .. })
     ));
+    let mut repassed = approved_board();
+    folded(&mut repassed, &reviewed_as(2, WorkReviewOutcome::Failed));
+    folded(&mut repassed, &reviewed_as(3, WorkReviewOutcome::Passed));
+    assert!(
+        matches!(
+            to_publish(&repassed, &fixture_merge(), by()),
+            Err(MergeUnrecorded::Superseded { .. })
+        ),
+        "the gate's review 1 was revoked; the writer never substitutes today's pass 3"
+    );
     let mut relinked = approved_board();
     folded(&mut relinked, &linked_at(8, 50));
     assert!(matches!(
@@ -161,6 +172,7 @@ async fn a_real_board_without_an_independent_approval_records_nothing() {
         card_id,
         submission,
         head: commit('c'),
+        review: airc_work::WorkReviewId::new(),
         repo: "acme/widgets".into(),
         number: 7,
         base: branch("canary"),

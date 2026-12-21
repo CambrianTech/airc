@@ -127,3 +127,53 @@ fn a_reopened_card_still_approved_takes_its_merge() {
     );
     assert_eq!(card_state(&board), CardState::Merged);
 }
+
+// what this catches (Codex on 07636819): a merge citing a pass the board has since revoked (pass A, fail B, pass C)
+// applying because a later pass C approves the same work; and a self-pass cited beside a real independent pass being
+// credited. Exactly the cited review must be the board's approval: the card is left byte-identical otherwise, and the
+// merge citing C applies.
+#[test]
+fn only_the_review_that_approves_the_work_now_admits_its_merge() {
+    let mut board = WorkBoardProjection::replay(log().into_iter().chain([
+        reviewed(1),
+        reviewed_as(2, WorkReviewOutcome::Failed),
+        reviewed_as(3, WorkReviewOutcome::Passed),
+    ]))
+    .expect("test: replay");
+    let before = board.clone();
+    assert_eq!(
+        folded(&mut board, &approved_merged(7, 1, 11)),
+        Fold::Unapplied(Unapplied::Unapproved),
+        "pass A was revoked by B; C is the approval now"
+    );
+    assert_eq!(board, before);
+    assert_eq!(
+        folded(&mut board, &approved_merged(7, 3, 11)),
+        Fold::Changed
+    );
+    assert_eq!(
+        folded(&mut board, &approved_merged(7, 3, 12)),
+        Fold::Unchanged
+    );
+
+    const SELF_CARD: u128 = 17;
+    const SELF_CLAIM: u128 = 18;
+    let mut board = WorkBoardProjection::replay(log().into_iter().chain([
+        created(SELF_CARD, Some(CARD)),
+        claimed(SELF_CARD, SELF_CLAIM, OWNER, 26),
+        reviewed(1),
+        reviewed_by(4, OWNER, SELF_CARD, SELF_CLAIM, WorkReviewOutcome::Passed),
+    ]))
+    .expect("test: replay");
+    let before = board.clone();
+    assert_eq!(
+        folded(&mut board, &approved_merged(7, 4, 11)),
+        Fold::Unapplied(Unapplied::Unapproved),
+        "her own pass is not an approval, however late"
+    );
+    assert_eq!(board, before);
+    assert_eq!(
+        folded(&mut board, &approved_merged(7, 1, 11)),
+        Fold::Changed
+    );
+}

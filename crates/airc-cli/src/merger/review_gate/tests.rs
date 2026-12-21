@@ -109,8 +109,16 @@ fn only_a_passed_independent_review_at_the_prs_head_authorizes_a_merge() {
 #[test]
 fn a_merge_is_pinned_to_the_head_the_gate_judged() {
     let green = || crate::merger::GateResult::Green;
-    match card_gate(green(), Ok(()), Ok(()), Some(sha('b'))) {
-        CardGate::Merge(head) => assert_eq!(head.commit(), &sha('b')),
+    let approving = airc_work::WorkReviewId::from_uuid(uuid::Uuid::from_u128(105));
+    match card_gate(green(), Ok(approving), Ok(()), Some(sha('b'))) {
+        CardGate::Merge(head) => {
+            assert_eq!(head.commit(), &sha('b'));
+            assert_eq!(
+                head.review(),
+                approving,
+                "the merge records the review it was judged on"
+            );
+        }
         other => panic!("a passed verdict at a green head merges: {other:?}"),
     }
     let moved = Err(VerdictGap::HeadMoved {
@@ -121,11 +129,11 @@ fn a_merge_is_pinned_to_the_head_the_gate_judged() {
         matches!(card_gate(green(), moved, Ok(()), Some(sha('c'))), CardGate::NotReady(reason) if reason.contains("verdict at"))
     );
     assert!(matches!(
-        card_gate(green(), Ok(()), Ok(()), None),
+        card_gate(green(), Ok(approving), Ok(()), None),
         CardGate::NotReady(_)
     ));
     assert!(matches!(
-        card_gate(crate::merger::GateResult::NotReady("1 failing check(s)".into()), Ok(()), Ok(()), Some(sha('b'))),
+        card_gate(crate::merger::GateResult::NotReady("1 failing check(s)".into()), Ok(approving), Ok(()), Some(sha('b'))),
         CardGate::NotReady(reason) if reason.contains("failing")
     ));
     assert!(matches!(
@@ -174,13 +182,15 @@ fn a_pr_lands_only_into_its_repositorys_default_branch() {
     // A green, passed, pinned card still waits when stacked, and reconciles once already merged.
     let green = || crate::merger::GateResult::Green;
     assert!(matches!(
-        card_gate(green(), Ok(()), stacked.clone(), Some(sha('b'))),
+        card_gate(green(), Ok(airc_work::WorkReviewId::from_uuid(uuid::Uuid::from_u128(105))), stacked.clone(), Some(sha('b'))),
         CardGate::NotReady(reason) if reason.contains("stacked on fable/5805-collapse-log")
     ));
     assert!(matches!(
         card_gate(
             crate::merger::GateResult::AlreadyMerged { merged_at_ms: 7 },
-            Ok(()),
+            Ok(airc_work::WorkReviewId::from_uuid(uuid::Uuid::from_u128(
+                105
+            ))),
             stacked,
             Some(sha('b'))
         ),

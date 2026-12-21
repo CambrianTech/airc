@@ -6,7 +6,7 @@
 use super::fold::{Fold, Unapplied};
 use super::{ProjectionError, WorkBoardProjection};
 use crate::model::CardState;
-use crate::{ApprovedPullRequestMerged, WorkReviewOutcome};
+use crate::ApprovedPullRequestMerged;
 
 impl WorkBoardProjection {
     /// What folding `merge` does on this board, without folding it: the fold's own judgement, and the one a writer asks
@@ -36,16 +36,14 @@ impl WorkBoardProjection {
         {
             return Ok(Fold::Unapplied(Unapplied::Superseded));
         }
-        let cited = self.submission_review(merge.review_id);
-        if cited.is_none_or(|review| {
-            review.submission_id != merge.submission_id
-                || review.outcome != WorkReviewOutcome::Passed
-        }) {
+        if self.submission_review(merge.review_id).is_none() {
             return Ok(Fold::Unapplied(Unapplied::MissingEvidence));
         }
+        // Exactly the cited review must be the board's approval now: a pass revoked by a later failure and passed
+        // again by another review, or a self-pass cited beside an independent one, is not the approval it claims.
         Ok(match self.approval(card) {
-            Ok(_) => Fold::Changed,
-            Err(_) => Fold::Unapplied(Unapplied::Unapproved),
+            Ok(approval) if approval.review.review_id == merge.review_id => Fold::Changed,
+            Ok(_) | Err(_) => Fold::Unapplied(Unapplied::Unapproved),
         })
     }
 

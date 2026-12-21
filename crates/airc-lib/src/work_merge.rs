@@ -9,7 +9,7 @@ use airc_core::RoomId;
 use airc_work::model::{BranchName, GitObjectId};
 use airc_work::{
     ApprovalGap, ApprovedPullRequestMerged, Fold, SubmissionId, Unapplied, WorkBoardProjection,
-    WorkCardId, WorkEvent,
+    WorkCardId, WorkEvent, WorkReviewId,
 };
 
 use crate::{Airc, AircError};
@@ -23,6 +23,8 @@ pub struct ApprovedMerge {
     /// The reviewed submission, and the commit its review covered.
     pub submission: SubmissionId,
     pub head: GitObjectId,
+    /// The review the merge was approved on: the board's approval must still be exactly this review.
+    pub review: WorkReviewId,
     /// The pull request as the card links it: repository, number, approved base.
     pub repo: String,
     pub number: u64,
@@ -31,11 +33,11 @@ pub struct ApprovedMerge {
     pub merged_at_ms: u64,
 }
 
-/// What asking did.
+/// What asking did. Publishing is not applying: the fold applies the fact as of its place in the log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MergeRecorded {
-    /// This ask published the fact.
-    Recorded,
+    /// This ask published the fact, as this event; the board judged it applicable when it was published.
+    Published { event: airc_core::EventId },
     /// The board already reads this merge: nothing was published again.
     AlreadyRecorded,
 }
@@ -59,10 +61,11 @@ pub enum MergeUnrecorded {
         card_id: WorkCardId,
         gap: ApprovalGap,
     },
-    #[error("card {card_id}'s approved work is not submission {approved} at the head merged")]
+    #[error("card {card_id}'s approval is not review {review} of submission {approved} at the head merged")]
     Superseded {
         card_id: WorkCardId,
         approved: SubmissionId,
+        review: WorkReviewId,
     },
     #[error("the board refuses card {card_id}'s merge: {why:?}")]
     Refused { card_id: WorkCardId, why: Unapplied },
@@ -108,10 +111,14 @@ fn to_publish(
     let approval = board
         .approval(card)
         .map_err(|gap| MergeUnrecorded::Unapproved { card_id, gap })?;
-    if approval.submission.submission_id != merge.submission || approval.head != &merge.head {
+    if approval.submission.submission_id != merge.submission
+        || approval.head != &merge.head
+        || approval.review.review_id != merge.review
+    {
         return Err(MergeUnrecorded::Superseded {
             card_id,
             approved: merge.submission,
+            review: merge.review,
         });
     }
     let fact = ApprovedPullRequestMerged {
@@ -119,7 +126,7 @@ fn to_publish(
         pull_request: link.clone(),
         submission_id: merge.submission,
         head: merge.head.clone(),
-        review_id: approval.review.review_id,
+        review_id: merge.review,
         merged_by: by,
         merged_at_ms: merge.merged_at_ms,
     };
@@ -150,9 +157,10 @@ impl Airc {
         let Some(fact) = to_publish(&board, merge, self.peer_id())? else {
             return Ok(MergeRecorded::AlreadyRecorded);
         };
-        self.publish_work_event_in(&room, &WorkEvent::ApprovedPullRequestMerged(fact))
+        let event = self
+            .publish_work_event_in(&room, &WorkEvent::ApprovedPullRequestMerged(fact))
             .await?;
-        Ok(MergeRecorded::Recorded)
+        Ok(MergeRecorded::Published { event })
     }
 }
 

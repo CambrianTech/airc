@@ -84,14 +84,25 @@ pub fn reviewed(review: u128) -> WorkEvent {
 
 /// Review `review` of the submission by the independent reviewer, with `outcome`.
 pub fn reviewed_as(review: u128, outcome: WorkReviewOutcome) -> WorkEvent {
+    reviewed_by(review, REVIEWER, REVIEW_CARD, REVIEW_CLAIM, outcome)
+}
+
+/// Review `review` of the submission by `reviewer`, under its claim `review_claim` on `review_card`, with `outcome`.
+pub fn reviewed_by(
+    review: u128,
+    reviewer: u128,
+    review_card: u128,
+    review_claim: u128,
+    outcome: WorkReviewOutcome,
+) -> WorkEvent {
     WorkEvent::WorkSubmissionReviewed(WorkSubmissionReview {
         review_id: WorkReviewId::from_u128(review),
         card_id: WorkCardId::from_u128(CARD),
         submission_id: SubmissionId::from_u128(SUBMISSION),
         artifact: artifact(),
-        review_card_id: WorkCardId::from_u128(REVIEW_CARD),
-        review_claim_id: ClaimId::from_u128(REVIEW_CLAIM),
-        reviewer: PeerId::from_u128(REVIEWER),
+        review_card_id: WorkCardId::from_u128(review_card),
+        review_claim_id: ClaimId::from_u128(review_claim),
+        reviewer: PeerId::from_u128(reviewer),
         outcome,
         evidence: airc_blobs::MediaRef {
             hash: airc_blobs::ContentHash::from_bytes(b"verdict"),

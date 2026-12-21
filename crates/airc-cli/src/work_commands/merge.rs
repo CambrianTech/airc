@@ -170,6 +170,7 @@ pub(crate) async fn record_approved_and_reclaim(
             card_id: card.card_id,
             submission,
             head: head.commit().clone(),
+            review: head.review(),
             repo: pr.repo.to_string(),
             number: pr.number,
             base: pr.base.clone(),

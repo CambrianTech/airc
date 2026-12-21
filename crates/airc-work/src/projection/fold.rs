@@ -34,10 +34,10 @@ pub enum Unapplied {
     Settled,
     /// An approved merge of a link, submission or commit the card has moved past.
     Superseded,
-    /// An approved merge citing a review the board does not hold as a pass of that submission (not yet folded, or
-    /// not one).
+    /// An approved merge citing a review the board does not hold yet.
     MissingEvidence,
-    /// An approved merge of work whose latest independent review no longer passes it.
+    /// An approved merge citing a review that is not the board's approval of that work now (revoked, superseded by a
+    /// later review, a self-review, or not a pass).
     Unapproved,
     /// A manager-hat release by a peer who does not hold the hat.
     NotTheHolder,
