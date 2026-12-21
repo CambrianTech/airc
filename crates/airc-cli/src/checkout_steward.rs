@@ -25,6 +25,8 @@ fn terminal_card(event: &WorkEvent) -> Option<airc_lib::WorkCardId> {
             Some(changed.card_id)
         }
         WorkEvent::PullRequestMerged(merged) => Some(merged.card_id),
+        // Retirement re-reads the card under its lock, so an approved merge the fold refused retires nothing.
+        WorkEvent::ApprovedPullRequestMerged(merged) => Some(merged.card_id),
         _ => None,
     }
 }

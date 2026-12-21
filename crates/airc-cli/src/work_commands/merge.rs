@@ -90,11 +90,7 @@ pub async fn run_merge(
                 head: head.commit().clone(),
             })
             .await?;
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            mark_merged_and_reclaim(&airc, &room, card_uuid, pr.clone(), now_ms).await?;
+            record_approved_and_reclaim(&airc, &room, card, &pr, &head).await?;
             println!(
                 "merged: card={card_uuid} pr=#{n} repo={r}",
                 n = pr.number,
@@ -148,6 +144,54 @@ pub async fn run_merge(
 /// What a caller does next when `airc work merge` refuses a card that is not in
 /// Review. A settled card has nothing left to merge; only an unfinished one is
 /// told to open its PR (card b1633915: a Merged card was told to `state review`).
+/// Record a merge the gate approved as the board's approved fact (`Airc::record_approved_merge`: published only while
+/// the board approves the work merged), then retire the card's checkout. The approved counterpart of
+/// `mark_merged_and_reclaim`, for the two sites that merge on the gate's verdict; a PR found merged elsewhere is
+/// reconciled as an ordinary fact, which asserts no approval.
+pub(crate) async fn record_approved_and_reclaim(
+    airc: &airc_lib::Airc,
+    room: &airc_lib::Room,
+    card: &WorkCard,
+    pr: &airc_work::model::PullRequestRef,
+    head: &crate::merger::VerifiedHead,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let submission = card
+        .latest_submission()
+        .ok_or("the merged card has no submission: the gate approved none")?
+        .submission_id;
+    let merged_at_ms = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis(),
+    )?;
+    let recorded = airc
+        .record_approved_merge(&airc_lib::ApprovedMerge {
+            room: room.channel,
+            card_id: card.card_id,
+            submission,
+            head: head.commit().clone(),
+            review: head.review(),
+            repo: pr.repo.to_string(),
+            number: pr.number,
+            base: pr.base.clone(),
+            merged_at_ms,
+        })
+        .await?;
+    tracing::info!(
+        target: "airc::work::merge::reclaim",
+        card_id = %card.card_id,
+        ?recorded,
+        "worktree reclaim attempted after an approved merge",
+    );
+    if let Err(error) = cleanup_card_worktree(airc, card.card_id, None).await {
+        eprintln!(
+            "airc: worktree cleanup skipped for {} — {error}",
+            card.card_id
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn merge_refusal_next_step(card: &WorkCard) -> String {
     let id = card.card_id;
     let pr = card

@@ -5,9 +5,12 @@
 //! issues/PRs are adapters that mirror these events; they are not the
 //! runtime source of truth.
 
+pub mod approval;
 pub mod codec;
 pub mod drain_policy;
 pub mod event;
+#[cfg(any(test, feature = "test-fixtures"))]
+pub mod fixtures;
 pub mod goal;
 pub mod goal_event;
 pub mod ids;
@@ -21,6 +24,7 @@ mod shown_scope;
 
 pub use airc_blobs::MediaRef as SubmissionArtifact;
 
+pub use approval::{approval_of, Approval, ApprovalGap};
 pub use codec::{
     decode_work_event, encode_work_event, work_event_headers, work_event_subscription,
     WorkEventCodecError, BODY_HINT_FORGE_WORK_EVENT, BODY_HINT_FORGE_WORK_REVIEW,
@@ -34,10 +38,10 @@ pub use drain_policy::{
     PolicyInputs, PrStatus, PrTerminalState, ReportOnlyReason, DEFAULT_HEARTBEAT_STALE_MS,
 };
 pub use event::{
-    submission_review_card_id, AgentAvailabilityReported, CardCreated, CardStateChanged,
-    CardUpdated, ClaimHeartbeat, ClaimOrigin, ClaimReleased, GitBranchMoved, GitCommitObserved,
-    GitDirtyStateChanged, HygieneReportRecorded, LaneCreated, LaneStateChanged, ManagerHatClaimed,
-    ManagerHatReleased, PullRequestCheckSuiteChanged, PullRequestLinked,
+    submission_review_card_id, AgentAvailabilityReported, ApprovedPullRequestMerged, CardCreated,
+    CardStateChanged, CardUpdated, ClaimHeartbeat, ClaimOrigin, ClaimReleased, GitBranchMoved,
+    GitCommitObserved, GitDirtyStateChanged, HygieneReportRecorded, LaneCreated, LaneStateChanged,
+    ManagerHatClaimed, ManagerHatReleased, PullRequestCheckSuiteChanged, PullRequestLinked,
     PullRequestMergeStateChanged, PullRequestMerged, PullRequestRelinked,
     PullRequestReviewSubmitted, RejectedSubmission, RejectedWorkReview, SubmissionHead,
     SubmissionRejectionReason, SubmissionReviewRequested, WorkCardClaimed, WorkEvent,

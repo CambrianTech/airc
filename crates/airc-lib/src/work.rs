@@ -1434,7 +1434,7 @@ impl Airc {
     /// Room-targeted sibling of [`Airc::publish_work_event`]: the event
     /// frame is addressed to `room`'s channel, not the current room's, so
     /// board mutations land where the card actually lives.
-    async fn publish_work_event_in(
+    pub(crate) async fn publish_work_event_in(
         &self,
         room: &Room,
         event: &WorkEvent,

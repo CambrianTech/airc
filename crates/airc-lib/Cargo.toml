@@ -75,6 +75,7 @@ mock = ["tokio/net", "tokio/io-util"]
 [dev-dependencies]
 # Test binaries may open stores without installing a write admission.
 airc-store = { path = "../airc-store", features = ["test-fixtures"] }
+airc-work = { path = "../airc-work", features = ["test-fixtures"] }
 airc-daemon = { path = "../airc-daemon" }
 airc-protocol = { path = "../airc-protocol" }
 # A submission built whole in a unit test (its artifact is a blob reference).

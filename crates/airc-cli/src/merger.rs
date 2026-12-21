@@ -292,17 +292,9 @@ async fn perform_merge(
     })
     .await?;
 
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    // Card edf3670c (was card cdb477a2): same helper as
-    // `perform_reconcile` so the daemon's two terminal paths and the
-    // CLI's two terminal paths all agree. Before extraction, four
-    // sites duplicated this pair and the CLI half forgot the cleanup
-    // wire — recurring disk-full crash.
-    crate::work_commands::mark_merged_and_reclaim(airc, room, card.card_id, pr.clone(), now_ms)
-        .await
+    // The gate merged on the board's approval, so the fact is the approved one; the helper pairs it with the
+    // checkout's retirement, like `mark_merged_and_reclaim` for the reconcile path (card edf3670c).
+    crate::work_commands::record_approved_and_reclaim(airc, room, card, pr, head).await
 }
 
 /// Acquire a non-blocking exclusive lock at `<home>/merger.lock`.
