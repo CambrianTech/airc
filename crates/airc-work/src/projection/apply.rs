@@ -10,6 +10,8 @@ use crate::event::{
 use crate::ids::{WorkCardId, WorkspaceId};
 use crate::model::{CardState, WorkCard, WorkspaceLease, WorkspaceStatus};
 
+use super::fold::{Fold, Unapplied};
+
 /// From this instant on, a takeover is on the record: a BARE claim by anyone else
 /// while the holder's claim stands is dropped, lapsed lease or not. Anyone may take
 /// a card at any time (Joel, 2026-10-06), and the SDK gate does it as a
@@ -54,7 +56,8 @@ impl WorkBoardProjection {
         Self::default()
     }
 
-    pub fn apply(&mut self, event: &WorkEvent) -> Result<(), ProjectionError> {
+    /// Fold `event` into the board and say what it did (a structural error is an `Err`).
+    pub fn apply(&mut self, event: &WorkEvent) -> Result<Fold, ProjectionError> {
         match event {
             WorkEvent::CardCreated(e) => self.apply_card_created(e),
             WorkEvent::CardUpdated(e) => self.apply_card_updated(e),
@@ -63,44 +66,51 @@ impl WorkBoardProjection {
             WorkEvent::ClaimReleased(e) => self.apply_claim_released(e),
             WorkEvent::CardStateChanged(e) => self.apply_card_state_changed(e),
             WorkEvent::WorkSubmitted(e) => self.apply_work_submitted(e),
-            WorkEvent::SubmissionReviewRequested(e) => {
-                match e.validate_for_board(self) {
-                    Ok(()) => {
-                        if !self.cards.contains_key(&e.card.card_id) {
-                            self.apply_card_created(&e.card)?;
-                            self.review_requests.insert(e.card.card_id, e.clone());
-                        }
-                        // A retry preserves reviewer custody; acceptance clears a
-                        // prior refusal rather than presenting it as current.
-                        self.review_request_rejections.remove(&e.card.card_id);
+            WorkEvent::SubmissionReviewRequested(e) => match e.validate_for_board(self) {
+                Ok(()) => {
+                    // A retry preserves reviewer custody; acceptance clears a
+                    // prior refusal rather than presenting it as current.
+                    let cleared = self
+                        .review_request_rejections
+                        .remove(&e.card.card_id)
+                        .is_some();
+                    if self.cards.contains_key(&e.card.card_id) {
+                        return Ok(if cleared {
+                            Fold::Changed
+                        } else {
+                            Fold::Unchanged
+                        });
                     }
-                    Err(reason) => {
-                        self.review_request_rejections
-                            .insert(e.card.card_id, reason);
-                    }
+                    self.apply_card_created(&e.card)?;
+                    self.review_requests.insert(e.card.card_id, e.clone());
+                    Ok(Fold::Changed)
                 }
-                Ok(())
-            }
-            WorkEvent::WorkSubmissionReviewed(e) => {
-                match e.validate_for_board(self) {
-                    Ok(()) => {
-                        self.submission_reviews
-                            .entry(e.review_id)
-                            .or_insert_with(|| e.clone());
-                    }
-                    Err(reason) => {
-                        self.review_rejections.insert(e.card_id, e.rejected(reason));
-                    }
+                Err(reason) => {
+                    self.review_request_rejections
+                        .insert(e.card.card_id, reason);
+                    Ok(Fold::Unapplied(Unapplied::ReviewRequestRefused))
                 }
-                Ok(())
-            }
+            },
+            WorkEvent::WorkSubmissionReviewed(e) => match e.validate_for_board(self) {
+                Ok(()) => {
+                    if self.submission_reviews.contains_key(&e.review_id) {
+                        return Ok(Fold::Unchanged);
+                    }
+                    self.submission_reviews.insert(e.review_id, e.clone());
+                    Ok(Fold::Changed)
+                }
+                Err(reason) => {
+                    self.review_rejections.insert(e.card_id, e.rejected(reason));
+                    Ok(Fold::Unapplied(Unapplied::ReviewRefused))
+                }
+            },
             WorkEvent::ReviewRejected(e) => {
                 self.review_rejections.insert(e.card_id, e.clone());
-                Ok(())
+                Ok(Fold::Changed)
             }
             WorkEvent::SubmissionRejected(e) => {
                 self.card_mut(e.card_id)?.last_submission_rejection = Some(e.clone());
-                Ok(())
+                Ok(Fold::Changed)
             }
             WorkEvent::LaneCreated(e) => self.apply_lane_created(e),
             WorkEvent::LaneStateChanged(e) => self.apply_lane_state_changed(e),
@@ -115,16 +125,13 @@ impl WorkBoardProjection {
             WorkEvent::GitBranchMoved(e) => self.apply_git_branch_moved(e),
             WorkEvent::GitDirtyStateChanged(e) => self.apply_git_dirty_state_changed(e),
             WorkEvent::PullRequestCheckSuiteChanged(e) => {
-                self.apply_pull_request_check_suite_changed(e);
-                Ok(())
+                Ok(self.apply_pull_request_check_suite_changed(e))
             }
             WorkEvent::PullRequestReviewSubmitted(e) => {
-                self.apply_pull_request_review_submitted(e);
-                Ok(())
+                Ok(self.apply_pull_request_review_submitted(e))
             }
             WorkEvent::PullRequestMergeStateChanged(e) => {
-                self.apply_pull_request_merge_state_changed(e);
-                Ok(())
+                Ok(self.apply_pull_request_merge_state_changed(e))
             }
             WorkEvent::PullRequestLinked(e) => self.apply_pull_request_linked(e),
             WorkEvent::PullRequestRelinked(e) => self.apply_pull_request_relinked(e),
@@ -133,8 +140,7 @@ impl WorkBoardProjection {
             WorkEvent::ManagerHatClaimed(e) => self.apply_manager_hat_claimed(e),
             WorkEvent::ManagerHatReleased(e) => self.apply_manager_hat_released(e),
             WorkEvent::AgentAvailabilityReported(e) => {
-                self.apply_agent_availability_reported(e);
-                Ok(())
+                Ok(self.apply_agent_availability_reported(e))
             }
             // Slice C2a ships typed wire shapes only. Projection logic
             // (Goal materialization, dedup arbitration, derived Achieved
@@ -146,7 +152,7 @@ impl WorkBoardProjection {
             WorkEvent::GoalCreated(_)
             | WorkEvent::GoalAchieved(_)
             | WorkEvent::GoalAbandoned(_)
-            | WorkEvent::GoalDryTickRecorded(_) => Ok(()),
+            | WorkEvent::GoalDryTickRecorded(_) => Ok(Fold::Unapplied(Unapplied::NotProjected)),
         }
     }
 
@@ -165,10 +171,12 @@ impl WorkBoardProjection {
     /// rule shared by windowed replay AND incremental resume from a
     /// cached projection (card 1291173d) — the two paths stay
     /// semantically identical by construction.
-    pub fn apply_windowed(&mut self, event: &WorkEvent) -> Result<(), ProjectionError> {
+    pub fn apply_windowed(&mut self, event: &WorkEvent) -> Result<Fold, ProjectionError> {
         match self.apply(event) {
-            Ok(()) => Ok(()),
-            Err(error) if error.is_missing_window_anchor() => Ok(()),
+            Ok(fold) => Ok(fold),
+            Err(error) if error.is_missing_window_anchor() => {
+                Ok(Fold::Unapplied(Unapplied::OutsideWindow))
+            }
             Err(error) => Err(error),
         }
     }
@@ -248,7 +256,7 @@ impl WorkBoardProjection {
             .collect()
     }
 
-    fn apply_card_created(&mut self, e: &CardCreated) -> Result<(), ProjectionError> {
+    fn apply_card_created(&mut self, e: &CardCreated) -> Result<Fold, ProjectionError> {
         if self.cards.contains_key(&e.card_id) {
             return Err(ProjectionError::DuplicateCard(e.card_id));
         }
@@ -279,16 +287,20 @@ impl WorkBoardProjection {
                 lane.card_ids.push(e.card_id);
             }
         }
-        Ok(())
+        Ok(Fold::Changed)
     }
 
-    fn apply_card_claimed(&mut self, e: &WorkCardClaimed) -> Result<(), ProjectionError> {
+    fn apply_card_claimed(&mut self, e: &WorkCardClaimed) -> Result<Fold, ProjectionError> {
         let card = self.card_mut(e.card_id)?;
         if card
             .claim_expires_at_ms
             .is_some_and(|expires_at_ms| expires_at_ms > e.claimed_at_ms)
         {
-            return Ok(());
+            return Ok(if card.claim_id == Some(e.claim_id) {
+                Fold::Unchanged
+            } else {
+                Fold::Unapplied(Unapplied::LeaseLive)
+            });
         }
         if e.claimed_at_ms >= TAKEOVER_ON_RECORD_SINCE_MS
             && card.claim_id.is_some()
@@ -296,7 +308,7 @@ impl WorkBoardProjection {
             && !matches!(card.state, CardState::Merged | CardState::Closed)
         {
             // Her card stays hers while she is away; a stranger's claim is not a handover.
-            return Ok(());
+            return Ok(Fold::Unapplied(Unapplied::HeldByAnother));
         }
         card.state = CardState::Claimed;
         card.owner = Some(e.owner);
@@ -308,31 +320,31 @@ impl WorkBoardProjection {
         card.claim_expires_at_ms = Some(e.claimed_at_ms + e.ttl_ms);
         card.last_heartbeat_at_ms = Some(e.claimed_at_ms);
         card.updated_at_ms = e.claimed_at_ms;
-        Ok(())
+        Ok(Fold::Changed)
     }
 
     fn apply_work_submitted(
         &mut self,
         e: &crate::event::WorkSubmission,
-    ) -> Result<(), ProjectionError> {
+    ) -> Result<Fold, ProjectionError> {
         let card = self.card_mut(e.card_id)?;
         if card.submissions.iter().any(|prior| prior.same_candidate(e)) {
-            return Ok(());
+            return Ok(Fold::Unchanged);
         }
         if let Err(reason) = e.validate_for_card(card) {
             card.last_submission_rejection = Some(e.rejected(reason));
-        } else {
-            // Transcript order, not a caller-controlled wall clock, selects newest.
-            card.submissions.insert(0, e.clone());
-            card.updated_at_ms = card.updated_at_ms.max(e.submitted_at_ms);
-            if card.claim_id == Some(e.claim_id) {
-                renew_owner_lease(card, e.publisher, e.submitted_at_ms);
-            }
+            return Ok(Fold::Unapplied(Unapplied::SubmissionRefused));
         }
-        Ok(())
+        // Transcript order, not a caller-controlled wall clock, selects newest.
+        card.submissions.insert(0, e.clone());
+        card.updated_at_ms = card.updated_at_ms.max(e.submitted_at_ms);
+        if card.claim_id == Some(e.claim_id) {
+            renew_owner_lease(card, e.publisher, e.submitted_at_ms);
+        }
+        Ok(Fold::Changed)
     }
 
-    fn apply_claim_heartbeat(&mut self, e: &ClaimHeartbeat) -> Result<(), ProjectionError> {
+    fn apply_claim_heartbeat(&mut self, e: &ClaimHeartbeat) -> Result<Fold, ProjectionError> {
         let card = self.card_mut(e.card_id)?;
         // Idempotent-replay tolerance (closes work card c29506b8,
         // "Work board replay window must not fail on partial
@@ -345,15 +357,15 @@ impl WorkBoardProjection {
         // ghost claim is a no-op — refusing to project would just
         // poison the board for every downstream consumer.
         if card.claim_id != Some(e.claim_id) {
-            return Ok(());
+            return Ok(Fold::Unapplied(Unapplied::NotTheActiveClaim));
         }
         card.claim_expires_at_ms = Some(e.heartbeat_at_ms + e.ttl_ms);
         card.last_heartbeat_at_ms = Some(e.heartbeat_at_ms);
         card.updated_at_ms = e.heartbeat_at_ms;
-        Ok(())
+        Ok(Fold::Changed)
     }
 
-    fn apply_claim_released(&mut self, e: &ClaimReleased) -> Result<(), ProjectionError> {
+    fn apply_claim_released(&mut self, e: &ClaimReleased) -> Result<Fold, ProjectionError> {
         let card = self.card_mut(e.card_id)?;
         // Two tolerant-replay branches that converge to the same
         // no-op (closes work card c29506b8). Both happen in real
@@ -372,7 +384,7 @@ impl WorkBoardProjection {
         //    consumer's board until the operator surgically
         //    rewrites the wire.
         if card.claim_id != Some(e.claim_id) {
-            return Ok(());
+            return Ok(Fold::Unapplied(Unapplied::NotTheActiveClaim));
         }
         card.state = match card.state {
             CardState::Claimed | CardState::InProgress | CardState::Blocked => CardState::Open,
@@ -382,7 +394,7 @@ impl WorkBoardProjection {
         };
         end_claim(card);
         card.updated_at_ms = e.released_at_ms;
-        Ok(())
+        Ok(Fold::Changed)
     }
 
     /// Card 5ac0a359 — apply an amendment to a card's editable fields.
@@ -398,7 +410,7 @@ impl WorkBoardProjection {
     /// Callers depending on causality between two updates should
     /// sequence them via lamport, the same way other event chains
     /// already do.
-    fn apply_card_updated(&mut self, e: &CardUpdated) -> Result<(), ProjectionError> {
+    fn apply_card_updated(&mut self, e: &CardUpdated) -> Result<Fold, ProjectionError> {
         let card = self.card_mut(e.card_id)?;
         if let Some(selection) = &e.claim_selection {
             if card.claim_id == Some(selection.claim_id)
@@ -431,11 +443,13 @@ impl WorkBoardProjection {
             card.priority = priority;
         }
         card.updated_at_ms = e.updated_at_ms;
-        Ok(())
+        Ok(Fold::Changed)
     }
 
-    fn apply_card_state_changed(&mut self, e: &CardStateChanged) -> Result<(), ProjectionError> {
+    fn apply_card_state_changed(&mut self, e: &CardStateChanged) -> Result<Fold, ProjectionError> {
         let card = self.card_mut(e.card_id)?;
+        let unchanged =
+            card.state == e.state && (e.state != CardState::Open || card.claim_id.is_none());
         card.state = e.state;
         card.updated_at_ms = e.changed_at_ms;
         if e.state == CardState::Open {
@@ -448,13 +462,17 @@ impl WorkBoardProjection {
             // A later release or heartbeat names a claim that is no longer active and is
             // the no-op `apply_claim_released` and `apply_claim_heartbeat` already make it.
             end_claim(card);
-            return Ok(());
+        } else {
+            renew_owner_lease(card, e.changed_by, e.changed_at_ms);
         }
-        renew_owner_lease(card, e.changed_by, e.changed_at_ms);
-        Ok(())
+        Ok(if unchanged {
+            Fold::Unchanged
+        } else {
+            Fold::Changed
+        })
     }
 
-    fn apply_lane_created(&mut self, e: &LaneCreated) -> Result<(), ProjectionError> {
+    fn apply_lane_created(&mut self, e: &LaneCreated) -> Result<Fold, ProjectionError> {
         if self.lanes.contains_key(&e.lane_id) {
             return Err(ProjectionError::DuplicateLane(e.lane_id));
         }
@@ -471,20 +489,23 @@ impl WorkBoardProjection {
                 updated_at_ms: e.created_at_ms,
             },
         );
-        Ok(())
+        Ok(Fold::Changed)
     }
 
-    fn apply_lane_state_changed(&mut self, e: &LaneStateChanged) -> Result<(), ProjectionError> {
+    fn apply_lane_state_changed(&mut self, e: &LaneStateChanged) -> Result<Fold, ProjectionError> {
         let lane = self
             .lanes
             .get_mut(&e.lane_id)
             .ok_or(ProjectionError::UnknownLane(e.lane_id))?;
         lane.state = e.state;
         lane.updated_at_ms = e.changed_at_ms;
-        Ok(())
+        Ok(Fold::Changed)
     }
 
-    fn apply_workspace_requested(&mut self, e: &WorkspaceRequested) -> Result<(), ProjectionError> {
+    fn apply_workspace_requested(
+        &mut self,
+        e: &WorkspaceRequested,
+    ) -> Result<Fold, ProjectionError> {
         if !self.cards.contains_key(&e.card_id) {
             return Err(ProjectionError::UnknownCard(e.card_id));
         }
@@ -508,68 +529,77 @@ impl WorkBoardProjection {
                 },
             },
         );
-        Ok(())
+        Ok(Fold::Changed)
     }
 
-    fn apply_workspace_allocated(&mut self, e: &WorkspaceAllocated) -> Result<(), ProjectionError> {
+    fn apply_workspace_allocated(
+        &mut self,
+        e: &WorkspaceAllocated,
+    ) -> Result<Fold, ProjectionError> {
         let workspace = self.workspace_mut(e.workspace_id)?;
         workspace.lease.path = e.path.clone();
         workspace.lease.status = WorkspaceStatus::Allocated;
         workspace.lease.heartbeat_at_ms = e.allocated_at_ms;
-        Ok(())
+        Ok(Fold::Changed)
     }
 
-    fn apply_workspace_heartbeat(&mut self, e: &WorkspaceHeartbeat) -> Result<(), ProjectionError> {
+    fn apply_workspace_heartbeat(
+        &mut self,
+        e: &WorkspaceHeartbeat,
+    ) -> Result<Fold, ProjectionError> {
         let workspace = self.workspace_mut(e.workspace_id)?;
         workspace.lease.status = WorkspaceStatus::Active;
         workspace.lease.disk_bytes = e.disk_bytes;
         workspace.lease.heartbeat_at_ms = e.heartbeat_at_ms;
-        Ok(())
+        Ok(Fold::Changed)
     }
 
-    fn apply_workspace_released(&mut self, e: &WorkspaceReleased) -> Result<(), ProjectionError> {
+    fn apply_workspace_released(&mut self, e: &WorkspaceReleased) -> Result<Fold, ProjectionError> {
         let workspace = self.workspace_mut(e.workspace_id)?;
         workspace.lease.status = WorkspaceStatus::Released;
         workspace.lease.released_at_ms = Some(e.released_at_ms);
-        Ok(())
+        Ok(Fold::Changed)
     }
 
     fn apply_workspace_pressure_reported(
         &mut self,
         e: &WorkspacePressureReported,
-    ) -> Result<(), ProjectionError> {
+    ) -> Result<Fold, ProjectionError> {
         // Workspace-id-keyed; intentionally tolerates pressure on
         // workspaces that don't yet have a lease record. Replaces
         // previous observation; the projection holds only the latest
         // reading per workspace.
         self.workspace_pressure.insert(e.workspace_id, e.clone());
-        Ok(())
+        Ok(Fold::Changed)
     }
 
     fn apply_workspace_drain_requested(
         &mut self,
         e: &WorkspaceDrainRequested,
-    ) -> Result<(), ProjectionError> {
+    ) -> Result<Fold, ProjectionError> {
         // Same workspace + same policy rule already pending = overwrite.
         // Two concurrent drains under the same rule is a policy bug;
         // the projection surfaces it by keeping the latest, not by
         // erroring (errors would hide the bug from observers).
         self.pending_drains
             .insert((e.workspace_id, e.policy_rule_id.clone()), e.clone());
-        Ok(())
+        Ok(Fold::Changed)
     }
 
     fn apply_workspace_drain_completed(
         &mut self,
         e: &WorkspaceDrainCompleted,
-    ) -> Result<(), ProjectionError> {
+    ) -> Result<Fold, ProjectionError> {
         self.pending_drains
             .remove(&(e.workspace_id, e.policy_rule_id.clone()));
         self.drain_history.push(e.clone());
-        Ok(())
+        Ok(Fold::Changed)
     }
 
-    fn apply_git_commit_observed(&mut self, e: &GitCommitObserved) -> Result<(), ProjectionError> {
+    fn apply_git_commit_observed(
+        &mut self,
+        e: &GitCommitObserved,
+    ) -> Result<Fold, ProjectionError> {
         let repo = self.repo_tracking_record(e.repo.clone());
         repo.observed_commits.push(e.clone());
         if let Some(branch) = &e.branch {
@@ -582,10 +612,10 @@ impl WorkBoardProjection {
                 },
             );
         }
-        Ok(())
+        Ok(Fold::Changed)
     }
 
-    fn apply_git_branch_moved(&mut self, e: &GitBranchMoved) -> Result<(), ProjectionError> {
+    fn apply_git_branch_moved(&mut self, e: &GitBranchMoved) -> Result<Fold, ProjectionError> {
         let repo = self.repo_tracking_record(e.repo.clone());
         repo.branches.insert(
             e.branch.clone(),
@@ -595,19 +625,19 @@ impl WorkBoardProjection {
                 updated_at_ms: e.moved_at_ms,
             },
         );
-        Ok(())
+        Ok(Fold::Changed)
     }
 
     fn apply_git_dirty_state_changed(
         &mut self,
         e: &GitDirtyStateChanged,
-    ) -> Result<(), ProjectionError> {
+    ) -> Result<Fold, ProjectionError> {
         let repo = self.repo_tracking_record(e.repo.clone());
         repo.dirty_states.push(e.clone());
-        Ok(())
+        Ok(Fold::Changed)
     }
 
-    fn apply_pull_request_check_suite_changed(&mut self, e: &PullRequestCheckSuiteChanged) {
+    fn apply_pull_request_check_suite_changed(&mut self, e: &PullRequestCheckSuiteChanged) -> Fold {
         self.pull_requests
             .entry(pull_request_key(
                 &e.pull_request.repo,
@@ -615,9 +645,10 @@ impl WorkBoardProjection {
             ))
             .and_modify(|record| record.apply_check(e))
             .or_insert_with(|| PullRequestRecord::from_check(e));
+        Fold::Changed
     }
 
-    fn apply_pull_request_review_submitted(&mut self, e: &PullRequestReviewSubmitted) {
+    fn apply_pull_request_review_submitted(&mut self, e: &PullRequestReviewSubmitted) -> Fold {
         self.pull_requests
             .entry(pull_request_key(
                 &e.pull_request.repo,
@@ -625,9 +656,10 @@ impl WorkBoardProjection {
             ))
             .and_modify(|record| record.apply_review(e))
             .or_insert_with(|| PullRequestRecord::from_review(e));
+        Fold::Changed
     }
 
-    fn apply_pull_request_merge_state_changed(&mut self, e: &PullRequestMergeStateChanged) {
+    fn apply_pull_request_merge_state_changed(&mut self, e: &PullRequestMergeStateChanged) -> Fold {
         self.pull_requests
             .entry(pull_request_key(
                 &e.pull_request.repo,
@@ -635,14 +667,21 @@ impl WorkBoardProjection {
             ))
             .and_modify(|record| record.apply_merge(e))
             .or_insert_with(|| PullRequestRecord::from_merge(e));
+        Fold::Changed
     }
 
-    fn apply_pull_request_linked(&mut self, e: &PullRequestLinked) -> Result<(), ProjectionError> {
+    fn apply_pull_request_linked(
+        &mut self,
+        e: &PullRequestLinked,
+    ) -> Result<Fold, ProjectionError> {
         let card = self.card_mut(e.card_id)?;
+        if card.state == CardState::Review && card.pull_request.as_ref() == Some(&e.pull_request) {
+            return Ok(Fold::Unchanged);
+        }
         card.pull_request = Some(e.pull_request.clone());
         card.state = CardState::Review;
         card.updated_at_ms = e.linked_at_ms;
-        Ok(())
+        Ok(Fold::Changed)
     }
 
     /// Card 09fddedd: supersede a card's linked PR with a successor.
@@ -669,34 +708,44 @@ impl WorkBoardProjection {
     fn apply_pull_request_relinked(
         &mut self,
         e: &PullRequestRelinked,
-    ) -> Result<(), ProjectionError> {
+    ) -> Result<Fold, ProjectionError> {
         let card = self.card_mut(e.card_id)?;
         if matches!(card.state, CardState::Merged | CardState::Closed) {
-            return Ok(());
+            return Ok(Fold::Unapplied(Unapplied::Settled));
         }
         card.pull_request = Some(e.new_pull_request.clone());
         card.state = CardState::Review;
         card.updated_at_ms = e.relinked_at_ms;
-        Ok(())
+        Ok(Fold::Changed)
     }
 
-    fn apply_pull_request_merged(&mut self, e: &PullRequestMerged) -> Result<(), ProjectionError> {
+    fn apply_pull_request_merged(
+        &mut self,
+        e: &PullRequestMerged,
+    ) -> Result<Fold, ProjectionError> {
         let card = self.card_mut(e.card_id)?;
+        if card.state == CardState::Merged && card.pull_request.as_ref() == Some(&e.pull_request) {
+            // The same merge recorded again, by this peer or another (card 35da3775).
+            return Ok(Fold::Unchanged);
+        }
         card.pull_request = Some(e.pull_request.clone());
         card.state = CardState::Merged;
         card.updated_at_ms = e.merged_at_ms;
-        Ok(())
+        Ok(Fold::Changed)
     }
 
     fn apply_hygiene_report_recorded(
         &mut self,
         e: &HygieneReportRecorded,
-    ) -> Result<(), ProjectionError> {
+    ) -> Result<Fold, ProjectionError> {
         self.hygiene_reports.push(e.report.clone());
-        Ok(())
+        Ok(Fold::Changed)
     }
 
-    fn apply_manager_hat_claimed(&mut self, e: &ManagerHatClaimed) -> Result<(), ProjectionError> {
+    fn apply_manager_hat_claimed(
+        &mut self,
+        e: &ManagerHatClaimed,
+    ) -> Result<Fold, ProjectionError> {
         self.manager_hats.insert(
             e.repo.clone(),
             ManagerHat {
@@ -706,22 +755,25 @@ impl WorkBoardProjection {
                 claimed_at_ms: e.claimed_at_ms,
             },
         );
-        Ok(())
+        Ok(Fold::Changed)
     }
 
     fn apply_manager_hat_released(
         &mut self,
         e: &ManagerHatReleased,
-    ) -> Result<(), ProjectionError> {
-        if let Some(hat) = self.manager_hats.get(&e.repo) {
-            if hat.manager == e.manager {
-                self.manager_hats.remove(&e.repo);
-            }
+    ) -> Result<Fold, ProjectionError> {
+        if self
+            .manager_hats
+            .get(&e.repo)
+            .is_some_and(|hat| hat.manager == e.manager)
+        {
+            self.manager_hats.remove(&e.repo);
+            return Ok(Fold::Changed);
         }
-        Ok(())
+        Ok(Fold::Unapplied(Unapplied::NotTheHolder))
     }
 
-    fn apply_agent_availability_reported(&mut self, e: &AgentAvailabilityReported) {
+    fn apply_agent_availability_reported(&mut self, e: &AgentAvailabilityReported) -> Fold {
         self.agent_availability.insert(
             format!("{}:{}", e.repo, e.peer),
             AgentAvailabilityRecord {
@@ -729,6 +781,7 @@ impl WorkBoardProjection {
                 expires_at_ms: e.reported_at_ms + e.ttl_ms,
             },
         );
+        Fold::Changed
     }
 
     fn card_mut(&mut self, card_id: WorkCardId) -> Result<&mut WorkCard, ProjectionError> {
