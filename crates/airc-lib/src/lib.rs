@@ -97,6 +97,7 @@ mod webrtc_verdict;
 pub mod work;
 pub(crate) mod work_board_cache;
 pub mod work_manager;
+pub mod work_merge;
 pub mod work_repository;
 pub mod work_roster;
 pub mod work_subscription;
@@ -236,6 +237,7 @@ pub use work_manager::{
     WorkManagerAgent, WorkManagerQuery, WorkManagerReason, WorkManagerRecommendation,
     WorkManagerRecommendationKind, WorkManagerStatus,
 };
+pub use work_merge::{ApprovedMerge, MergeRecorded, MergeUnrecorded};
 pub use work_roster::{WorkRosterQuery, WorkRosterRow, WorkRosterStatus};
 pub use work_subscription::{
     WorkEventFilter, HEADER_WORK_CARD_ID, HEADER_WORK_LANE_ID, HEADER_WORK_REPO,
