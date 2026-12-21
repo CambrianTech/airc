@@ -117,8 +117,8 @@ async fn until(
         .clone()
 }
 
-// what this catches: the whole path, publisher store to reviewer store: the reviewer's fetcher hears the submission
-// on its own (no command from anyone), fetches the 24,489-byte patch in pieces, and stores bytes that verify against
+// what this catches: the whole path, publisher store to reviewer store, both ways a want arises: a submission made
+// before the fetcher started (the start scan) and one made while it runs (the live event). No command from anyone; it fetches the 24,489-byte patch in pieces, and stores bytes that verify against
 // the typed reference; the publisher served every piece.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reviewer_node_fetches_a_submitted_patch_by_itself() {
@@ -148,8 +148,27 @@ async fn a_reviewer_node_fetches_a_submitted_patch_by_itself() {
         .get_verified(&artifact, artifact.size_bytes)
         .expect("verified");
     assert_eq!(held, bytes);
+    // a submission made while the fetcher runs arrives on the live event stream, not the start scan
+    let later: Vec<u8> = (0..5_000u32).map(|i| (i % 97) as u8).collect();
+    let live = submit(&pair, &later).await;
+    let settled = until(&mut fetching.stats(), |stats| {
+        stats.stored + stats.refused > 1
+    })
+    .await;
+    assert_eq!((settled.stored, settled.refused), (2, 0), "{settled:?}");
+    let held = pair
+        .reviewer
+        .blob_store()
+        .expect("reviewer store")
+        .get_verified(&live, live.size_bytes)
+        .expect("verified");
+    assert_eq!(held, later);
     let served = serving.stats().borrow().clone();
-    assert_eq!(served.bytes_served, bytes.len() as u64, "{served:?}");
+    assert_eq!(
+        served.bytes_served,
+        (bytes.len() + later.len()) as u64,
+        "{served:?}"
+    );
     fetching.shutdown().await;
     serving.shutdown().await;
 }
