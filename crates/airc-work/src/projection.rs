@@ -18,7 +18,9 @@ use crate::model::{
 };
 
 mod apply;
+mod fold;
 pub use apply::TAKEOVER_ON_RECORD_SINCE_MS;
+pub use fold::{Fold, Unapplied};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkBoardProjection {
