@@ -97,6 +97,7 @@ mod webrtc_verdict;
 pub mod work;
 pub(crate) mod work_board_cache;
 pub mod work_manager;
+pub mod work_merge;
 pub mod work_repository;
 pub mod work_roster;
 pub mod work_subscription;
@@ -262,6 +263,7 @@ pub use airc_work::{
     WorkCardId, WorkEvent, WorkspaceId, WorkspaceStatus, BODY_HINT_FORGE_WORK_EVENT,
     HEADER_FORGE_WORK_EVENT_KIND, HEADER_FORGE_WORK_REPO,
 };
+pub use work_merge::{ApprovedMerge, MergeRecorded, MergeUnrecorded};
 
 mod addressing;
 mod agent_delivery;

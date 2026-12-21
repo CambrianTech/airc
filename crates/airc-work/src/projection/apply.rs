@@ -136,6 +136,7 @@ impl WorkBoardProjection {
             WorkEvent::PullRequestLinked(e) => self.apply_pull_request_linked(e),
             WorkEvent::PullRequestRelinked(e) => self.apply_pull_request_relinked(e),
             WorkEvent::PullRequestMerged(e) => self.apply_pull_request_merged(e),
+            WorkEvent::ApprovedPullRequestMerged(e) => self.apply_approved_pull_request_merged(e),
             WorkEvent::HygieneReportRecorded(e) => self.apply_hygiene_report_recorded(e),
             WorkEvent::ManagerHatClaimed(e) => self.apply_manager_hat_claimed(e),
             WorkEvent::ManagerHatReleased(e) => self.apply_manager_hat_released(e),

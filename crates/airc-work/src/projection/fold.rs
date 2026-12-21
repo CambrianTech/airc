@@ -30,8 +30,15 @@ pub enum Unapplied {
     ReviewRequestRefused,
     /// A review the board refused; the refusal is recorded on the board.
     ReviewRefused,
-    /// A relink of a card already merged or closed.
+    /// A relink of a card already merged or closed, or an approved merge of a closed card.
     Settled,
+    /// An approved merge of a link, submission or commit the card has moved past.
+    Superseded,
+    /// An approved merge citing a review the board does not hold as a pass of that submission (not yet folded, or
+    /// not one).
+    MissingEvidence,
+    /// An approved merge of work whose latest independent review no longer passes it.
+    Unapproved,
     /// A manager-hat release by a peer who does not hold the hat.
     NotTheHolder,
     /// An event whose anchor (its card, lane or workspace) predates the replayed window.

@@ -12,6 +12,10 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+# Boards built from events for other crates' tests (src/fixtures.rs); never in a production build.
+test-fixtures = []
+
 [dependencies]
 airc-blobs = { path = "../airc-blobs" }
 airc-core = { path = "../airc-core" }
