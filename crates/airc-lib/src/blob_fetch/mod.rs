@@ -120,8 +120,10 @@ impl Airc {
     /// Start this scope's fetcher. The daemon host starts one per scope at startup and joins it at shutdown.
     pub async fn start_blob_fetcher(&self) -> Result<BlobFetcherHandle, AircError> {
         let store = Arc::new(self.blob_store()?);
+        // the node's one trust store, the one the daemon's addressed admission reads and the account registry's
+        // import writes OwnAccount into (account_registry.rs): a persona scope's own home holds no tiers
         let trust = Arc::new(
-            airc_trust::TrustStore::open(self.home())
+            airc_trust::TrustStore::open(self.wire_root())
                 .await
                 .map_err(|error| AircError::Transport(format!("blob fetcher trust: {error}")))?,
         );
