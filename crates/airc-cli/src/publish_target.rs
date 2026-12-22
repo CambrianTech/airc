@@ -3,7 +3,7 @@
 //! or by its name in that room (Joel, 2026-12-01: a name is how people and agents address each
 //! other; the id stays what the wire carries).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
@@ -84,6 +84,15 @@ pub enum RecipientRefusal {
         room: String,
         peers: Vec<PeerId>,
     },
+    /// One peer's card has it, but that peer is not in the room while peers with no published name
+    /// are: the name may be one of theirs, so the one card proves nothing (the M5, 2026-12-22: the
+    /// agent Cormac ran a nameless scope, and three `--to Cormac` went to an old persona card).
+    Unproven {
+        name: String,
+        room: String,
+        card: PeerId,
+        nameless: Vec<PeerId>,
+    },
 }
 
 impl std::fmt::Display for RecipientRefusal {
@@ -106,6 +115,19 @@ impl std::fmt::Display for RecipientRefusal {
                     f,
                     "{} peers are named {name} and #{room} does not tell them apart: {}; address one by its id: `--to <peer id>`",
                     peers.len(),
+                    ids.join(", ")
+                )
+            }
+            Self::Unproven {
+                name,
+                room,
+                card,
+                nameless,
+            } => {
+                let ids: Vec<String> = nameless.iter().map(ToString::to_string).collect();
+                write!(
+                    f,
+                    "the one card named {name} is {card}, which is not in #{room}, and #{room} holds peers with no published name ({}): {name} may be one of them; address the peer by its id (`--to <peer id>`), and a nameless peer publishes its name with `airc identity set --name <name>`",
                     ids.join(", ")
                 )
             }
@@ -137,10 +159,12 @@ pub(crate) async fn mesh_recipient(
     let mut known = Vec::new();
     for peer in airc_lib::peer_trust_snapshot(home).await? {
         if let Some(card) = airc.peer_identity_card(peer.peer_id).await? {
-            if !card.identity.name.is_empty() {
+            // A blank-only name is no name: it can never match, and its peer counts as nameless.
+            let name = card.identity.name.trim();
+            if !name.is_empty() {
                 known.push(KnownName {
                     peer: peer.peer_id,
-                    name: card.identity.name,
+                    name: name.to_string(),
                 });
             }
         }
@@ -170,7 +194,10 @@ fn resolve(
             named.push(entry.peer);
         }
     }
-    let here = |peer: &PeerId| present.iter().any(|member| member.peer_id == *peer);
+    // Keyed once: a room of hundreds is read in one pass, never rescanned per peer.
+    let here_ids: HashSet<PeerId> = present.iter().map(|member| member.peer_id).collect();
+    let carded: HashSet<PeerId> = known.iter().map(|entry| entry.peer).collect();
+    let here = |peer: &PeerId| here_ids.contains(peer);
     match named.as_slice() {
         [] => Err(RecipientRefusal::NoneNamed {
             name: name.to_string(),
@@ -182,7 +209,26 @@ fn resolve(
                 .into_iter()
                 .collect(),
         }),
-        [one] => Ok(*one),
+        [one] if here(one) => Ok(*one),
+        [one] => {
+            // Absent, and the room has peers whose names this node cannot read: the name is unproven.
+            let mut seen: HashSet<PeerId> = HashSet::new();
+            let nameless: Vec<PeerId> = present
+                .iter()
+                .map(|member| member.peer_id)
+                .filter(|peer| !carded.contains(peer) && seen.insert(*peer))
+                .collect();
+            if nameless.is_empty() {
+                Ok(*one)
+            } else {
+                Err(RecipientRefusal::Unproven {
+                    name: name.to_string(),
+                    room: room.to_string(),
+                    card: *one,
+                    nameless,
+                })
+            }
+        }
         several => match several
             .iter()
             .filter(|peer| here(peer))
@@ -262,6 +308,39 @@ mod tests {
             }
             other => panic!("two Codexes, neither present, is ambiguous, got {other:?}"),
         }
+    }
+
+    // what this catches (the M5, 2026-12-22): a name resolved to the one card that has it while that
+    // peer is absent and a nameless peer is present. The agent Cormac ran an unnamed scope, the only
+    // card named Cormac was an old persona's, and three sends went there unread. Absent with no
+    // nameless peer present still resolves (Codex's card held, 919b45ba), as does a present one.
+    #[test]
+    fn a_lone_absent_card_is_unproven_while_a_nameless_peer_is_present() {
+        let persona = PeerId::from_uuid(uuid::Uuid::new_v4());
+        let agent = PeerId::from_uuid(uuid::Uuid::new_v4());
+        let atlas = PeerId::from_uuid(uuid::Uuid::new_v4());
+        let cards = vec![known(persona, "Cormac"), known(atlas, "Atlas")];
+        let room = [member(atlas, Some("Atlas")), member(agent, None)];
+        assert_eq!(
+            resolve("Cormac", &cards, &room, "continuum"),
+            Err(RecipientRefusal::Unproven {
+                name: "Cormac".into(),
+                room: "continuum".into(),
+                card: persona,
+                nameless: vec![agent],
+            })
+        );
+        assert_eq!(
+            resolve("Cormac", &cards, &room[..1], "continuum"),
+            Ok(persona),
+            "no nameless peer present"
+        );
+        let with_persona = [member(persona, Some("Cormac")), member(agent, None)];
+        assert_eq!(
+            resolve("Cormac", &cards, &with_persona, "continuum"),
+            Ok(persona),
+            "the card's peer is present"
+        );
     }
 
     // what this catches: a handle read as the wrong kind (an id taken as a name, so it resolves
