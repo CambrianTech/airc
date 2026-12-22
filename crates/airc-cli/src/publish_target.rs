@@ -3,7 +3,7 @@
 //! or by its name in that room (Joel, 2026-12-01: a name is how people and agents address each
 //! other; the id stays what the wire carries).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
@@ -159,10 +159,12 @@ pub(crate) async fn mesh_recipient(
     let mut known = Vec::new();
     for peer in airc_lib::peer_trust_snapshot(home).await? {
         if let Some(card) = airc.peer_identity_card(peer.peer_id).await? {
-            if !card.identity.name.is_empty() {
+            // A blank-only name is no name: it can never match, and its peer counts as nameless.
+            let name = card.identity.name.trim();
+            if !name.is_empty() {
                 known.push(KnownName {
                     peer: peer.peer_id,
-                    name: card.identity.name,
+                    name: name.to_string(),
                 });
             }
         }
@@ -192,7 +194,10 @@ fn resolve(
             named.push(entry.peer);
         }
     }
-    let here = |peer: &PeerId| present.iter().any(|member| member.peer_id == *peer);
+    // Keyed once: a room of hundreds is read in one pass, never rescanned per peer.
+    let here_ids: HashSet<PeerId> = present.iter().map(|member| member.peer_id).collect();
+    let carded: HashSet<PeerId> = known.iter().map(|entry| entry.peer).collect();
+    let here = |peer: &PeerId| here_ids.contains(peer);
     match named.as_slice() {
         [] => Err(RecipientRefusal::NoneNamed {
             name: name.to_string(),
@@ -207,14 +212,12 @@ fn resolve(
         [one] if here(one) => Ok(*one),
         [one] => {
             // Absent, and the room has peers whose names this node cannot read: the name is unproven.
-            let mut nameless: Vec<PeerId> = Vec::new();
-            for member in present {
-                if !known.iter().any(|entry| entry.peer == member.peer_id)
-                    && !nameless.contains(&member.peer_id)
-                {
-                    nameless.push(member.peer_id);
-                }
-            }
+            let mut seen: HashSet<PeerId> = HashSet::new();
+            let nameless: Vec<PeerId> = present
+                .iter()
+                .map(|member| member.peer_id)
+                .filter(|peer| !carded.contains(peer) && seen.insert(*peer))
+                .collect();
             if nameless.is_empty() {
                 Ok(*one)
             } else {
