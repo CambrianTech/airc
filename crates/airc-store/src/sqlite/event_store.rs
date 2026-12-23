@@ -629,4 +629,18 @@ impl EventStore for SqliteEventStore {
     async fn machine_leases(&self, limit: u64) -> Result<Vec<crate::StoredLease>, StoreError> {
         SqliteEventStore::machine_leases(self, limit).await
     }
+
+    async fn record_checkout_retirement(
+        &self,
+        retirement: crate::StoredCheckoutRetirement,
+    ) -> Result<crate::RetirementRecorded, StoreError> {
+        SqliteEventStore::record_checkout_retirement(self, retirement).await
+    }
+
+    async fn checkout_retirement(
+        &self,
+        instance: uuid::Uuid,
+    ) -> Result<Option<crate::StoredCheckoutRetirement>, StoreError> {
+        SqliteEventStore::checkout_retirement(self, instance).await
+    }
 }

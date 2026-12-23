@@ -640,5 +640,6 @@ async fn runtime_cursor_upserts_by_consumer_id() {
     }
 }
 
+mod checkout_retirements;
 mod machine_leases;
 mod peer_state;

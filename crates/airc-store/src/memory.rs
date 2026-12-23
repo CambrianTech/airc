@@ -13,6 +13,7 @@ use crate::beacon::StoredBeacon;
 use crate::error::StoreError;
 use crate::history_count::CountHistory;
 use crate::local_identity::StoredLocalIdentity;
+use crate::checkout_retirement::{RetirementRecorded, StoredCheckoutRetirement};
 use crate::machine_lease::{LeaseAcquire, StoredLease};
 use crate::mesh_identity::StoredMeshIdentity;
 use crate::refresh_lock::{StoredRefreshLock, StoredRefreshLockOutcome};
@@ -51,6 +52,7 @@ pub struct InMemoryEventStore {
     beacons: Mutex<BTreeMap<(String, Uuid), StoredBeacon>>,
     refresh_locks: Mutex<BTreeMap<String, StoredRefreshLock>>,
     machine_leases: Mutex<BTreeMap<String, StoredLease>>,
+    checkout_retirements: Mutex<BTreeMap<Uuid, StoredCheckoutRetirement>>,
     scoped_state: Mutex<BTreeMap<(String, String), StoredScopedState>>,
 }
 
@@ -65,6 +67,7 @@ impl InMemoryEventStore {
             beacons: Mutex::new(BTreeMap::new()),
             refresh_locks: Mutex::new(BTreeMap::new()),
             machine_leases: Mutex::new(BTreeMap::new()),
+            checkout_retirements: Mutex::new(BTreeMap::new()),
             scoped_state: Mutex::new(BTreeMap::new()),
         }
     }
@@ -511,6 +514,34 @@ impl EventStore for InMemoryEventStore {
             .map_err(|_| StoreError::LockPoisoned)?;
         let limit = usize::try_from(limit).unwrap_or(usize::MAX); // unwrap_or: a limit past the address space is no limit
         Ok(leases.values().take(limit).cloned().collect())
+    }
+
+    async fn record_checkout_retirement(
+        &self,
+        retirement: StoredCheckoutRetirement,
+    ) -> Result<RetirementRecorded, StoreError> {
+        let mut retirements = self
+            .checkout_retirements
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?;
+        match retirements.get(&retirement.instance) {
+            Some(stored) => Ok(stored.answer(&retirement)),
+            None => {
+                retirements.insert(retirement.instance, retirement);
+                Ok(RetirementRecorded::Recorded)
+            }
+        }
+    }
+
+    async fn checkout_retirement(
+        &self,
+        instance: Uuid,
+    ) -> Result<Option<StoredCheckoutRetirement>, StoreError> {
+        let retirements = self
+            .checkout_retirements
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?;
+        Ok(retirements.get(&instance).cloned())
     }
 }
 
