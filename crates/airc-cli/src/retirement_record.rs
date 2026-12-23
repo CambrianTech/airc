@@ -5,8 +5,6 @@
 //! lock. By then the checkout is gone, so nothing here can fail the retirement: every outcome is a
 //! [`Record`], and the ones that leave no row say plainly that the checkout's attachments stay.
 
-use std::path::Path;
-
 use airc_lib::checkout_retirement::{self, Retired, Unrecorded};
 
 /// Whether a removed checkout's retirement is on record in the machine's store.
@@ -35,19 +33,13 @@ impl Record {
 }
 
 /// Record `retired`, a retirement that has already removed its checkout.
-pub(crate) async fn write(home: &Path, retired: Retired) -> Record {
-    match in_machine_store(home, retired).await {
+/// `ledger` is the machine's store as the session already holds it
+/// (`checkout_retirement::ledger`): nothing is opened here.
+pub(crate) async fn write(ledger: &dyn airc_store::EventStore, retired: Retired) -> Record {
+    match checkout_retirement::record(ledger, retired).await {
         Ok(()) => Record::Recorded,
         Err(why) => Record::Unrecorded(why),
     }
-}
-
-async fn in_machine_store(home: &Path, retired: Retired) -> Result<(), Unrecorded> {
-    let store = airc_store::SqliteEventStore::open_path(
-        &airc_lib::machine_account_home(home).join("events.sqlite"),
-    )
-    .await?;
-    checkout_retirement::record(&store, retired).await
 }
 
 #[cfg(test)]
@@ -74,13 +66,12 @@ mod tests {
     // already recorded for another card is refused as unrecorded and the first row stays.
     #[tokio::test]
     async fn a_second_card_on_a_recorded_instance_is_unrecorded() {
-        airc_lib::store_admission::install();
-        let home = tempfile::tempdir().unwrap();
+        let ledger = airc_store::SqliteEventStore::in_memory().await.unwrap();
         assert!(matches!(
-            write(home.path(), retired(1, 10)).await,
+            write(&ledger, retired(1, 10)).await,
             Record::Recorded
         ));
-        let refused = write(home.path(), retired(1, 11)).await;
+        let refused = write(&ledger, retired(1, 11)).await;
         assert!(
             matches!(&refused, Record::Unrecorded(Unrecorded::Conflicting(first)) if first.card == uuid::Uuid::from_u128(10)),
             "{refused:?}"

@@ -84,6 +84,13 @@ pub enum Unrecorded {
     Conflicting(StoredCheckoutRetirement),
 }
 
+/// The machine's store, as this session already holds it open: where retirements are recorded and
+/// read. One handle for the session, so recording costs a write, never an open or a migration
+/// check per checkout.
+pub fn ledger(airc: &crate::Airc) -> &dyn EventStore {
+    airc.coordinator_store()
+}
+
 /// Record `retired` in the machine's store. Call it after the removal succeeded and before the
 /// card's lifecycle lock is released.
 pub async fn record(store: &dyn EventStore, retired: Retired) -> Result<(), Unrecorded> {

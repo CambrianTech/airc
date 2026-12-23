@@ -115,9 +115,9 @@ fn bound_to(path: &Path, card: &WorkCard) -> Result<Option<CheckoutIdentity>, Re
 
 /// Retire `card_id`'s checkout at `path` under `root`. `found` is every card with that id on the
 /// boards the caller read while holding the card's lifecycle lock, which it holds until this
-/// returns.
+/// returns. `ledger` is the machine's store the session holds open.
 pub(crate) async fn retire(
-    home: &Path,
+    ledger: &dyn airc_store::EventStore,
     card_id: WorkCardId,
     found: Vec<WorkCard>,
     path: PathBuf,
@@ -146,7 +146,7 @@ pub(crate) async fn retire(
                 retained_branch: retirement.retained_branch.clone(),
                 at_ms,
             };
-            retirement_record::write(home, retired).await
+            retirement_record::write(ledger, retired).await
         }
     };
     Ok(retirement)
@@ -170,6 +170,8 @@ mod tests {
         path: PathBuf,
         repo: RepoId,
         card: WorkCardId,
+        /// The machine's store, opened once as a session holds it.
+        ledger: airc_store::SqliteEventStore,
     }
 
     fn git(dir: &Path, args: &[&str]) -> String {
@@ -177,7 +179,7 @@ mod tests {
     }
 
     impl Checkout {
-        fn new() -> Self {
+        async fn new() -> Self {
             airc_lib::store_admission::install();
             let temp = tempfile::tempdir().unwrap();
             let (home, repo_dir) = (temp.path().join("home"), temp.path().join("repo"));
@@ -191,6 +193,7 @@ mod tests {
                 &repo_dir,
                 &["update-ref", "refs/remotes/origin/canary", "HEAD"],
             );
+            let ledger = airc_lib::machine_account_home(&home).join("events.sqlite");
             let mut checkout = Self {
                 root: home.join(".airc").join("worktrees"),
                 path: PathBuf::new(),
@@ -199,6 +202,9 @@ mod tests {
                 repo_dir,
                 repo: RepoId::new("Example/repo").unwrap(),
                 card: WorkCardId::from_uuid(uuid::Uuid::now_v7()),
+                ledger: airc_store::SqliteEventStore::open_path(&ledger)
+                    .await
+                    .unwrap(),
             };
             checkout.path = checkout.claim();
             checkout
@@ -254,12 +260,11 @@ mod tests {
 
         async fn retire(
             &self,
-            home: &Path,
             card_id: WorkCardId,
             found: Vec<WorkCard>,
         ) -> Result<Retirement, Box<dyn std::error::Error>> {
             super::retire(
-                home,
+                &self.ledger,
                 card_id,
                 found,
                 self.path.clone(),
@@ -273,12 +278,7 @@ mod tests {
             &self,
             instance: checkout_retirement::CheckoutIdentity,
         ) -> Option<airc_store::StoredCheckoutRetirement> {
-            let store = airc_store::SqliteEventStore::open_path(
-                &airc_lib::machine_account_home(&self.home).join("events.sqlite"),
-            )
-            .await
-            .unwrap();
-            checkout_retirement::retirement_of(&store, instance.instance)
+            checkout_retirement::retirement_of(&self.ledger, instance.instance)
                 .await
                 .unwrap()
         }
@@ -290,7 +290,7 @@ mod tests {
     // Each leaves the checkout in place and no row.
     #[tokio::test]
     async fn a_checkout_that_is_not_provably_this_finished_cards_is_retained_and_unrecorded() {
-        let f = Checkout::new();
+        let f = Checkout::new().await;
         let stamp = f.stamp();
         let done = || f.card(CardState::Merged);
         let other = WorkCardId::from_uuid(uuid::Uuid::now_v7());
@@ -313,7 +313,7 @@ mod tests {
             (f.card, vec![elsewhere], "is stamped for"),
         ];
         for (card_id, found, why) in cases {
-            let refused = f.retire(&f.home, card_id, found).await.unwrap_err();
+            let refused = f.retire(card_id, found).await.unwrap_err();
             assert!(refused.to_string().contains(why), "{why}: {refused}");
             assert!(f.path.exists(), "{why}: the checkout stays");
         }
@@ -321,7 +321,7 @@ mod tests {
         let base = git(&f.path, &["rev-parse", CREATION_BASE_REF]);
         git(&f.path, &["commit", "--allow-empty", "-m", "moved"]);
         git(&f.path, &["update-ref", CREATION_BASE_REF, "HEAD"]);
-        let refused = f.retire(&f.home, f.card, vec![done()]).await.unwrap_err();
+        let refused = f.retire(f.card, vec![done()]).await.unwrap_err();
         assert!(refused.to_string().contains("unreadable"), "{refused}");
         assert!(f.path.exists(), "an unreadable stamp retains the checkout");
         git(&f.path, &["update-ref", CREATION_BASE_REF, &base]);
@@ -334,7 +334,7 @@ mod tests {
     // a retirement and is recorded with that diagnostic.
     #[tokio::test]
     async fn a_reclaimed_checkout_is_recorded_under_its_first_instance_with_its_kept_branch() {
-        let f = Checkout::new();
+        let f = Checkout::new().await;
         let stamp = f.stamp();
         assert_eq!(f.claim(), f.path, "a re-claim reuses the checkout");
         assert_eq!(f.stamp(), stamp, "and its stamp");
@@ -354,7 +354,7 @@ mod tests {
             ..f.card(CardState::Merged)
         };
 
-        let outcome = f.retire(&f.home, f.card, vec![done]).await.unwrap();
+        let outcome = f.retire(f.card, vec![done]).await.unwrap();
         assert!(!f.path.exists(), "removed");
         assert!(
             matches!(outcome.record, Record::Recorded),
@@ -378,7 +378,7 @@ mod tests {
     #[tokio::test]
     async fn no_evidence_is_retained_and_legacy_evidence_binds_only_by_its_repository() {
         use airc_lib::work_worktree::ALLOCATION_REF;
-        let theirs = Checkout::new();
+        let theirs = Checkout::new().await;
         let stamp = theirs.stamp();
         git(&theirs.path, &["update-ref", "-d", ALLOCATION_REF]);
         assert_eq!(
@@ -391,10 +391,7 @@ mod tests {
                 card_id: card,
                 ..theirs.card(CardState::Merged)
             };
-            let refused = theirs
-                .retire(&theirs.home, card, vec![done])
-                .await
-                .unwrap_err();
+            let refused = theirs.retire(card, vec![done]).await.unwrap_err();
             assert!(
                 refused.to_string().contains("no allocation evidence"),
                 "{refused}"
@@ -403,7 +400,7 @@ mod tests {
         }
         assert_eq!(theirs.recorded(stamp).await, None);
 
-        let legacy = Checkout::new();
+        let legacy = Checkout::new().await;
         let stamp = legacy.stamp();
         let evidence = git(&legacy.path, &["cat-file", "blob", ALLOCATION_REF]);
         let mut fields: serde_json::Value = serde_json::from_str(&evidence).unwrap();
@@ -424,7 +421,7 @@ mod tests {
             ..legacy.card(CardState::Merged)
         };
         let refused = legacy
-            .retire(&legacy.home, legacy.card, vec![elsewhere])
+            .retire(legacy.card, vec![elsewhere])
             .await
             .unwrap_err();
         assert!(
@@ -434,10 +431,7 @@ mod tests {
         assert!(legacy.path.exists());
         // The finished card has no pull request: nothing but the path binds them.
         let unbound = vec![legacy.card(CardState::Closed)];
-        let refused = legacy
-            .retire(&legacy.home, legacy.card, unbound)
-            .await
-            .unwrap_err();
+        let refused = legacy.retire(legacy.card, unbound).await.unwrap_err();
         assert!(
             refused.to_string().contains("only its path binds"),
             "{refused}"
@@ -458,7 +452,7 @@ mod tests {
             ..legacy.card(CardState::Merged)
         };
         let refused = legacy
-            .retire(&legacy.home, legacy.card, vec![wrong_card])
+            .retire(legacy.card, vec![wrong_card])
             .await
             .unwrap_err();
         assert!(
@@ -470,10 +464,7 @@ mod tests {
             pull_request: pr("fixture/fix"),
             ..legacy.card(CardState::Merged)
         }];
-        let outcome = legacy
-            .retire(&legacy.home, legacy.card, done)
-            .await
-            .unwrap();
+        let outcome = legacy.retire(legacy.card, done).await.unwrap();
         assert!(
             matches!(outcome.record, Record::Unstamped),
             "{:?}",
@@ -483,30 +474,42 @@ mod tests {
         assert_eq!(legacy.recorded(stamp).await, None);
     }
 
-    // what this catches (Codex on continuum 8f4d85b9): the record write failing after the
-    // checkout is already gone. The retirement still succeeded, says REMOVED BUT UNRECORDED
-    // through its typed outcome, and no row exists for anything to be reclaimed on.
+    // what this catches (Codex on continuum 8f4d85b9): the record write refused after the
+    // checkout is already gone. The retirement still succeeded, reports REMOVED BUT UNRECORDED
+    // through its typed outcome, and the store holds no row for this retirement.
     #[tokio::test]
-    async fn a_record_write_that_fails_after_removal_is_removed_but_unrecorded() {
-        let f = Checkout::new();
+    async fn a_record_write_refused_after_removal_is_removed_but_unrecorded() {
+        let f = Checkout::new().await;
         let stamp = f.stamp();
-        // A home whose machine store cannot be opened: its database path is a directory.
-        let broken = f.home.parent().unwrap().join("broken");
-        std::fs::create_dir_all(airc_lib::machine_account_home(&broken).join("events.sqlite"))
+        // The machine's store already holds this instance as another card's retirement.
+        let another = WorkCardId::from_uuid(uuid::Uuid::now_v7());
+        let earlier = Retired {
+            identity: CheckoutIdentity {
+                card: another,
+                ..stamp.clone()
+            },
+            claim: None,
+            retained_branch: None,
+            at_ms: 1,
+        };
+        checkout_retirement::record(&f.ledger, earlier)
+            .await
             .unwrap();
+
         let outcome = f
-            .retire(&broken, f.card, vec![f.card(CardState::Closed)])
+            .retire(f.card, vec![f.card(CardState::Closed)])
             .await
             .unwrap();
         assert!(!f.path.exists(), "removed");
         assert!(
             matches!(
                 outcome.record,
-                Record::Unrecorded(checkout_retirement::Unrecorded::Store(_))
+                Record::Unrecorded(checkout_retirement::Unrecorded::Conflicting(_))
             ),
             "{:?}",
             outcome.record
         );
-        assert_eq!(f.recorded(stamp).await, None);
+        let row = f.recorded(stamp).await.expect("the earlier row");
+        assert_eq!(row.card, another.as_uuid(), "is untouched");
     }
 }

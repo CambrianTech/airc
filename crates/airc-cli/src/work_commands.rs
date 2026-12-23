@@ -742,7 +742,7 @@ async fn retire_under_lifecycle(
     // The lifecycle lock above is held until this returns: the board decision, the removal and
     // the record are one step under it.
     crate::terminal_retirement::retire(
-        airc.home(),
+        airc_lib::checkout_retirement::ledger(airc),
         card_id,
         found,
         path.to_path_buf(),
