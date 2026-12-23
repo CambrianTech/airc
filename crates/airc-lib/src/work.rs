@@ -2295,7 +2295,12 @@ mod tests {
 
     /// A work card created by a peer, as the frame this node receives: stamped by the
     /// peer's own clock, which is what the store keeps as the event's log position.
-    fn peer_card_frame(room: &Room, title: &str, lamport: u64, event_id: EventId) -> (WorkCardId, airc_protocol::Frame) {
+    fn peer_card_frame(
+        room: &Room,
+        title: &str,
+        lamport: u64,
+        event_id: EventId,
+    ) -> (WorkCardId, airc_protocol::Frame) {
         let card_id = WorkCardId::new();
         let peer = airc_core::PeerId::new();
         let created = WorkEvent::CardCreated(airc_work::CardCreated {
@@ -2338,7 +2343,8 @@ mod tests {
     // the log and absent from every later board until something forces a rebuild.
     // Both orders are covered: a lower lamport, and an equal lamport with a lower id.
     #[tokio::test]
-    async fn a_peers_event_received_after_the_cache_cursor_but_stamped_before_it_reaches_the_board() {
+    async fn a_peers_event_received_after_the_cache_cursor_but_stamped_before_it_reaches_the_board()
+    {
         let temp = tempfile::tempdir().unwrap();
         let airc = Airc::open_with_wire_root_for_test(
             &temp.path().join("home"),
@@ -2357,16 +2363,33 @@ mod tests {
         // The first read snapshots the board at the tip.
         let board = airc.project_room_work_board(&room, 64).await.unwrap();
         assert_eq!(board.snapshot().cards.len(), 1);
-        let tip = airc.room_latest_cursor(&room).await.unwrap().expect("the room has events");
+        let tip = airc
+            .room_latest_cursor(&room)
+            .await
+            .unwrap()
+            .expect("the room has events");
 
-        let (behind, frame) = peer_card_frame(&room, "stamped a second behind", tip.lamport - 1_000, EventId::new());
+        let (behind, frame) = peer_card_frame(
+            &room,
+            "stamped a second behind",
+            tip.lamport - 1_000,
+            EventId::new(),
+        );
         airc.append_received_frame(frame).await;
         let lower_id = EventId::from_u128(0);
         let (tied, frame) = peer_card_frame(&room, "same stamp, lower id", tip.lamport, lower_id);
         airc.append_received_frame(frame).await;
 
-        let logged = airc.room_transcripts_since(&room, &zero_transcript_cursor(), 64).await.unwrap();
-        assert!(logged.iter().any(|event| event.lamport == tip.lamport - 1_000), "the log holds the late event");
+        let logged = airc
+            .room_transcripts_since(&room, &zero_transcript_cursor(), 64)
+            .await
+            .unwrap();
+        assert!(
+            logged
+                .iter()
+                .any(|event| event.lamport == tip.lamport - 1_000),
+            "the log holds the late event"
+        );
 
         let board = airc.project_room_work_board(&room, 64).await.unwrap();
         assert_eq!(
