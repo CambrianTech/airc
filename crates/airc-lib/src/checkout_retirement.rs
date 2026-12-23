@@ -35,8 +35,9 @@ pub struct CheckoutIdentity {
 pub enum Stamped {
     /// Allocated by airc with a stamp.
     Identified(CheckoutIdentity),
-    /// Valid allocation evidence from before stamps existed. It names a repository, no card.
-    Legacy { repo: RepoId },
+    /// Valid allocation evidence from before stamps existed. It names a repository and the
+    /// branch the checkout was allocated on, and no card.
+    Legacy { repo: RepoId, branch: String },
     /// A git checkout with no allocation evidence at all: airc's allocator did not record it.
     NoEvidence,
 }
@@ -49,6 +50,7 @@ pub fn identity_of(checkout: &Path) -> Result<Stamped, String> {
         Some(evidence) => match evidence.checkout {
             None => Stamped::Legacy {
                 repo: evidence.repo,
+                branch: evidence.requested_branch,
             },
             Some(stamp) => Stamped::Identified(CheckoutIdentity {
                 instance: stamp.instance,

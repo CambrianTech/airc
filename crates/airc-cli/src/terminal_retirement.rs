@@ -9,8 +9,9 @@
 //!   unreadable stamp or one naming another card or repository retains the checkout: a path under
 //!   the managed root is not proof of whose checkout it is. A checkout with no allocation
 //!   evidence is retained too: nothing binds it to any card, and a deleted evidence ref must not
-//!   make another card's checkout removable. Valid evidence from before stamps names only a
-//!   repository: that must be the card's, and the retirement then leaves no record.
+//!   make another card's checkout removable. Valid evidence from before stamps names a
+//!   repository and a branch and no card: the repository must be the card's, the branch must be
+//!   the head of the card's pull request when it has one, and the retirement leaves no record.
 //!
 //! After the removal the retirement is put on record ([`crate::retirement_record`]).
 
@@ -39,6 +40,8 @@ pub(crate) enum Retained {
     NoEvidence,
     #[error("the checkout was allocated for {allocated}, not {repo}; retained")]
     AnotherRepository { allocated: RepoId, repo: RepoId },
+    #[error("the checkout was allocated on {allocated}, not the card's pull request head {head}; retained")]
+    AnotherBranch { allocated: String, head: String },
     #[error(
         "the checkout is stamped for {} card {}, not {repo} card {card}; retained",
         .stamped.repo, .stamped.card
@@ -77,11 +80,19 @@ fn bound_to(path: &Path, card: &WorkCard) -> Result<Option<CheckoutIdentity>, Re
         // evidence nothing says this is the card's checkout, and deleting the evidence must
         // never make another card's checkout removable.
         Stamped::NoEvidence => Err(Retained::NoEvidence),
-        Stamped::Legacy { repo } if repo == card.repo => Ok(None),
-        Stamped::Legacy { repo } => Err(Retained::AnotherRepository {
+        Stamped::Legacy { repo, .. } if repo != card.repo => Err(Retained::AnotherRepository {
             allocated: repo,
             repo: card.repo.clone(),
         }),
+        // The card's pull request, when it has one, names the branch its work was on: a legacy
+        // checkout allocated on another branch is another card's work at this card's path.
+        Stamped::Legacy { branch, .. } => match &card.pull_request {
+            Some(pr) if pr.head.as_str() != branch => Err(Retained::AnotherBranch {
+                allocated: branch,
+                head: pr.head.as_str().to_owned(),
+            }),
+            _ => Ok(None),
+        },
         Stamped::Identified(identity)
             if (identity.card, &identity.repo) == (card.card_id, &card.repo) =>
         {
@@ -397,7 +408,8 @@ mod tests {
         assert_eq!(
             checkout_retirement::identity_of(&legacy.path).unwrap(),
             Stamped::Legacy {
-                repo: legacy.repo.clone()
+                repo: legacy.repo.clone(),
+                branch: "fixture/fix".to_owned(),
             }
         );
         let elsewhere = WorkCard {
@@ -413,7 +425,33 @@ mod tests {
             "{refused}"
         );
         assert!(legacy.path.exists());
-        let done = vec![legacy.card(CardState::Merged)];
+        // Same repository, another card's work: the finished card's pull request is on another
+        // branch than the one this checkout was allocated on.
+        let pr = |head: &str| {
+            Some(airc_work::model::PullRequestRef {
+                repo: legacy.repo.clone(),
+                number: 1,
+                head: airc_work::model::BranchName::new(head).unwrap(),
+                base: airc_work::model::BranchName::new("canary").unwrap(),
+            })
+        };
+        let wrong_card = WorkCard {
+            pull_request: pr("other/work"),
+            ..legacy.card(CardState::Merged)
+        };
+        let refused = legacy
+            .retire(&legacy.home, legacy.card, vec![wrong_card])
+            .await
+            .unwrap_err();
+        assert!(
+            refused.to_string().contains("allocated on fixture/fix"),
+            "{refused}"
+        );
+        assert!(legacy.path.exists());
+        let done = vec![WorkCard {
+            pull_request: pr("fixture/fix"),
+            ..legacy.card(CardState::Merged)
+        }];
         let outcome = legacy
             .retire(&legacy.home, legacy.card, done)
             .await
