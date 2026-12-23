@@ -235,7 +235,7 @@ fn a_checkout_instance_is_minted_once_kept_on_reuse_and_new_at_the_same_path() {
         let identity = crate::checkout_retirement::identity_of(&path)
             .unwrap()
             .expect("a new checkout carries an instance");
-        assert_eq!(identity.repo, *spec.repo);
+        assert_eq!((&identity.repo, identity.card), (spec.repo, spec.card_id));
         assert_eq!(
             ensure_worktree(&spec).unwrap(),
             WorktreeOutcome::Reused(path.clone())
@@ -267,7 +267,7 @@ fn a_checkout_instance_is_minted_once_kept_on_reuse_and_new_at_the_same_path() {
 
         // A tree allocated before instances existed: its evidence has no such field.
         let legacy = AllocationEvidence {
-            instance: None,
+            checkout: None,
             ..allocation_evidence(&path).unwrap().unwrap()
         };
         let bytes = serde_json::to_vec(&legacy).unwrap();
@@ -275,7 +275,7 @@ fn a_checkout_instance_is_minted_once_kept_on_reuse_and_new_at_the_same_path() {
         assert_eq!(
             decode_allocation_evidence(&bytes, &legacy.creation_sha)
                 .unwrap()
-                .instance,
+                .checkout,
             None,
             "it decodes with none, and is never given one"
         );

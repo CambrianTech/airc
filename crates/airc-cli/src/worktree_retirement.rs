@@ -1,7 +1,7 @@
 //! Retire managed, terminal worktrees without losing their branch history.
 use std::path::Path;
 
-fn git(path: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn git(path: &Path, args: &[&str]) -> Result<String, String> {
     let out = airc_core::process::background("git")
         .arg("-C")
         .arg(path)
@@ -560,7 +560,6 @@ mod tests {
             }
         }
     }
-
     /// A citizen's card clone, shaped as `airc_lib::work_worktree::ensure_card_clone` makes it: a
     /// shared clone of airc's mirror (`<airc>/mirrors/...`) under the managed root, on its card
     /// branch, pushed to the mirror it tracks.

@@ -1,6 +1,6 @@
 //! Worktree-private immutable allocation metadata, published with its creation anchor.
 use super::{creation_base, CREATION_BASE_REF};
-use airc_work::RepoId;
+use airc_work::{RepoId, WorkCardId};
 use std::path::Path;
 
 /// Worktree-private ref containing the JSON allocation blob.
@@ -14,25 +14,38 @@ pub struct AllocationEvidence {
     pub integration_base: Option<String>,
     pub start_ref: String,
     pub creation_sha: String,
-    /// This checkout's own identity, minted once when it is created and carried by its evidence
-    /// through an adoption or migration. A checkout made again at the same path is another
-    /// instance. `None`: a tree allocated before instances existed. It is never given one
-    /// afterwards, so its retirement leaves no record and nothing is reclaimed on its account.
+    /// What this checkout is, stamped once when it is created and carried by its evidence through
+    /// a re-claim, an adoption or a migration. `None`: a tree allocated before checkouts were
+    /// stamped. It is never stamped afterwards, so its retirement leaves no record and nothing is
+    /// reclaimed on its account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instance: Option<CheckoutInstance>,
+    pub checkout: Option<Stamp>,
 }
 
-/// One checkout's identity (see [`AllocationEvidence::instance`]).
+/// A checkout's stamp: its own identity and the card it was made for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Stamp {
+    /// A checkout made again at the same path is another instance.
+    pub instance: CheckoutInstance,
+    pub card: WorkCardId,
+}
+
+impl Stamp {
+    /// A new checkout's stamp.
+    pub(super) fn mint(card: WorkCardId) -> Self {
+        Self {
+            instance: CheckoutInstance(uuid::Uuid::now_v7()),
+            card,
+        }
+    }
+}
+
+/// One checkout's identity (see [`Stamp::instance`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(transparent)]
 pub struct CheckoutInstance(uuid::Uuid);
 
 impl CheckoutInstance {
-    /// A new checkout's identity.
-    pub(super) fn mint() -> Self {
-        Self(uuid::Uuid::now_v7())
-    }
-
     pub fn as_uuid(self) -> uuid::Uuid {
         self.0
     }

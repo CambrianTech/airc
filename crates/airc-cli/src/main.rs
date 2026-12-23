@@ -94,6 +94,7 @@ mod staleness;
 mod state_cli;
 mod state_commands;
 mod store_commands;
+mod terminal_retirement;
 #[cfg(test)]
 mod test_env;
 mod transport_cli;

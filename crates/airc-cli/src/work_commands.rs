@@ -732,40 +732,24 @@ async fn retire_under_lifecycle(
             }
         },
     };
-    let card = airc
+    let found: Vec<airc_work::WorkCard> = airc
         .work_boards_in_subscribed_rooms()
         .await?
         .iter()
         .flat_map(|board| board.snapshot().cards)
-        .find(|card| card.card_id == card_id)
-        .filter(|card| matches!(card.state, CardState::Merged | CardState::Closed));
-    let Some(card) = card else {
-        return Err(
-            format!("{card_id} is no longer Merged or Closed on the board; retained").into(),
-        );
-    };
-    // Blocking git and directory removal run on the blocking pool, never the daemon's runtime
-    // (Cormac on #1694); the lifecycle lock above is held until this function returns.
-    let (path, root) = (path.to_path_buf(), root.to_path_buf());
-    let (identity, mut retirement) = tokio::task::spawn_blocking(move || {
-        // The checkout's own identity is read while it still exists: once it is removed there
-        // is nothing to read it from, and it is never reconstructed from the path.
-        let identity = airc_lib::checkout_retirement::identity_of(&path);
-        crate::worktree_retirement::retire(&path, &root).map(|retirement| (identity, retirement))
-    })
-    .await??;
-    retirement.record = crate::retirement_record::write(
+        .filter(|card| card.card_id == card_id)
+        .collect();
+    // The lifecycle lock above is held until this returns: the board decision, the removal and
+    // the record are one step under it.
+    crate::terminal_retirement::retire(
         airc.home(),
-        identity,
-        crate::retirement_record::For {
-            card: card_id,
-            claim: card.claim_id,
-        },
-        retirement.retained_branch.clone(),
+        card_id,
+        found,
+        path.to_path_buf(),
+        root.to_path_buf(),
         now_ms(),
     )
-    .await;
-    Ok(retirement)
+    .await
 }
 
 /// Spawn a sibling review card for `parent_id` if one doesn't already

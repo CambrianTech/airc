@@ -5,7 +5,8 @@
 //! missing path. The order is the contract:
 //!
 //! 1. under the card's lifecycle lock and before anything is removed, [`identity_of`] reads the
-//!    checkout's own allocation evidence (its instance and repository);
+//!    checkout's own allocation evidence (its instance, repository and card), and the caller
+//!    retains the checkout unless that names the card and repository it is retiring;
 //! 2. the retirement removes the checkout;
 //! 3. still under the lock, [`record`] writes the row to the machine's store.
 //!
@@ -25,15 +26,17 @@ use crate::work_worktree::{allocation_evidence, CheckoutInstance};
 pub struct CheckoutIdentity {
     pub instance: CheckoutInstance,
     pub repo: RepoId,
+    pub card: WorkCardId,
 }
 
 /// The identity `checkout` carries. `None`: it was allocated before instances existed, or by
 /// something other than airc; its retirement is not recordable.
 pub fn identity_of(checkout: &Path) -> Result<Option<CheckoutIdentity>, String> {
     Ok(allocation_evidence(checkout)?.and_then(|evidence| {
-        evidence.instance.map(|instance| CheckoutIdentity {
-            instance,
+        evidence.checkout.map(|stamp| CheckoutIdentity {
+            instance: stamp.instance,
             repo: evidence.repo,
+            card: stamp.card,
         })
     }))
 }
@@ -42,7 +45,6 @@ pub fn identity_of(checkout: &Path) -> Result<Option<CheckoutIdentity>, String> 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Retired {
     pub identity: CheckoutIdentity,
-    pub card: WorkCardId,
     /// The card's claim on the board when the checkout was retired.
     pub claim: Option<ClaimId>,
     /// The diagnostic of a retirement that removed the checkout and kept its branch.
@@ -68,7 +70,7 @@ pub async fn record(store: &dyn EventStore, retired: Retired) -> Result<(), Unre
     let row = StoredCheckoutRetirement {
         instance: retired.identity.instance.as_uuid(),
         repo: retired.identity.repo.to_string(),
-        card: retired.card.as_uuid(),
+        card: retired.identity.card.as_uuid(),
         claim: retired.claim.map(ClaimId::as_uuid),
         retained_branch: retired.retained_branch,
         retired_at_ms: retired.at_ms,
