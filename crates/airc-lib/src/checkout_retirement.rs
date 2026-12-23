@@ -29,16 +29,32 @@ pub struct CheckoutIdentity {
     pub card: WorkCardId,
 }
 
-/// The identity `checkout` carries. `None`: it was allocated before instances existed, or by
-/// something other than airc; its retirement is not recordable.
-pub fn identity_of(checkout: &Path) -> Result<Option<CheckoutIdentity>, String> {
-    Ok(allocation_evidence(checkout)?.and_then(|evidence| {
-        evidence.checkout.map(|stamp| CheckoutIdentity {
-            instance: stamp.instance,
-            repo: evidence.repo,
-            card: stamp.card,
-        })
-    }))
+/// What a checkout's allocation evidence says about its identity. The two ways of having none
+/// are different facts and stay different.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stamped {
+    /// Allocated by airc with a stamp.
+    Identified(CheckoutIdentity),
+    /// Valid allocation evidence from before stamps existed.
+    Legacy,
+    /// A git checkout with no allocation evidence at all: airc's allocator did not record it.
+    NoEvidence,
+}
+
+/// Read `checkout`'s stamp. `Err`: it is not a readable git checkout, or its evidence does not
+/// decode or does not match its creation anchor.
+pub fn identity_of(checkout: &Path) -> Result<Stamped, String> {
+    Ok(match allocation_evidence(checkout)? {
+        None => Stamped::NoEvidence,
+        Some(evidence) => match evidence.checkout {
+            None => Stamped::Legacy,
+            Some(stamp) => Stamped::Identified(CheckoutIdentity {
+                instance: stamp.instance,
+                repo: evidence.repo,
+                card: stamp.card,
+            }),
+        },
+    })
 }
 
 /// A retirement that removed its checkout, as it is recorded.

@@ -232,18 +232,30 @@ fn a_checkout_instance_is_minted_once_kept_on_reuse_and_new_at_the_same_path() {
             start_point: Some("main"),
         };
         let path = ensure_worktree(&spec).unwrap().path().to_owned();
-        let identity = crate::checkout_retirement::identity_of(&path)
-            .unwrap()
-            .expect("a new checkout carries an instance");
+        use crate::checkout_retirement::{identity_of, Stamped};
+        let stamped = |path: &std::path::Path| match identity_of(path).unwrap() {
+            Stamped::Identified(identity) => identity,
+            other => panic!("a checkout the allocator made is stamped: {other:?}"),
+        };
+        let identity = stamped(&path);
         assert_eq!((&identity.repo, identity.card), (spec.repo, spec.card_id));
         assert_eq!(
             ensure_worktree(&spec).unwrap(),
             WorktreeOutcome::Reused(path.clone())
         );
         assert_eq!(
-            crate::checkout_retirement::identity_of(&path).unwrap(),
-            Some(identity.clone()),
+            stamped(&path),
+            identity,
             "a re-claim reuses the checkout and its instance"
+        );
+        assert_eq!(
+            identity_of(&repo).unwrap(),
+            Stamped::NoEvidence,
+            "a checkout the allocator never recorded"
+        );
+        assert!(
+            identity_of(tmp.path()).is_err(),
+            "what is not a git checkout is an error, not an absence"
         );
 
         git(
@@ -257,9 +269,7 @@ fn a_checkout_instance_is_minted_once_kept_on_reuse_and_new_at_the_same_path() {
             WorktreeOutcome::Created(path.clone()),
             "the same path"
         );
-        let remade = crate::checkout_retirement::identity_of(&path)
-            .unwrap()
-            .expect("the remade checkout carries its own");
+        let remade = stamped(&path);
         assert_ne!(
             remade.instance, identity.instance,
             "and is another instance"

@@ -18,6 +18,8 @@ pub(crate) enum Record {
     /// The checkout was never stamped (allocated before stamps existed): there is nothing to key
     /// a record by, and none is made up.
     Unstamped,
+    /// The checkout had no allocation evidence at all: airc's allocator never recorded it.
+    NoEvidence,
     /// Removed, and the record was refused.
     Unrecorded(Unrecorded),
 }
@@ -27,19 +29,16 @@ impl Record {
     pub(crate) fn report(&self, card: airc_lib::WorkCardId) {
         let why = match self {
             Record::Recorded | Record::NotAttempted => return,
-            Record::Unstamped => "it was never stamped with an instance".to_owned(),
+            Record::Unstamped => "its allocation predates instance stamps".to_owned(),
+            Record::NoEvidence => "it carried no allocation evidence".to_owned(),
             Record::Unrecorded(why) => why.to_string(),
         };
         eprintln!("airc: {card} checkout REMOVED BUT UNRECORDED: {why}; its attachments stay");
     }
 }
 
-/// Record `retired`, a retirement that has already removed its checkout; `None` is a checkout that
-/// carried no stamp.
-pub(crate) async fn write(home: &Path, retired: Option<Retired>) -> Record {
-    let Some(retired) = retired else {
-        return Record::Unstamped;
-    };
+/// Record `retired`, a retirement that has already removed its checkout.
+pub(crate) async fn write(home: &Path, retired: Retired) -> Record {
     match in_machine_store(home, retired).await {
         Ok(()) => Record::Recorded,
         Err(why) => Record::Unrecorded(why),
@@ -75,18 +74,16 @@ mod tests {
     }
 
     // what this catches: an instance mismatch. A second checkout reporting an instance that is
-    // already recorded for another card is refused as unrecorded and the first row stays; and a
-    // checkout that was never stamped is not given a made-up instance.
+    // already recorded for another card is refused as unrecorded and the first row stays.
     #[tokio::test]
-    async fn a_second_card_on_a_recorded_instance_is_unrecorded_and_an_unstamped_one_has_no_row() {
+    async fn a_second_card_on_a_recorded_instance_is_unrecorded() {
         airc_lib::store_admission::install();
         let home = tempfile::tempdir().unwrap();
-        assert!(matches!(write(home.path(), None).await, Record::Unstamped));
         assert!(matches!(
-            write(home.path(), Some(retired(1, 10))).await,
+            write(home.path(), retired(1, 10)).await,
             Record::Recorded
         ));
-        let refused = write(home.path(), Some(retired(1, 11))).await;
+        let refused = write(home.path(), retired(1, 11)).await;
         assert!(
             matches!(&refused, Record::Unrecorded(Unrecorded::Conflicting(first)) if first.card == uuid::Uuid::from_u128(10)),
             "{refused:?}"
