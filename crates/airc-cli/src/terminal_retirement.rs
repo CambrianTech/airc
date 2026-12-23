@@ -7,9 +7,10 @@
 //! - that card is Merged or Closed;
 //! - the checkout's own stamp, if it has one, names this card and this card's repository. An
 //!   unreadable stamp or one naming another card or repository retains the checkout: a path under
-//!   the managed root is not proof of whose checkout it is. A checkout with valid evidence from
-//!   before stamps, or with no allocation evidence, is retired as it always was and leaves no
-//!   record; the two are reported apart.
+//!   the managed root is not proof of whose checkout it is. A checkout with no allocation
+//!   evidence is retained too: nothing binds it to any card, and a deleted evidence ref must not
+//!   make another card's checkout removable. Valid evidence from before stamps names only a
+//!   repository: that must be the card's, and the retirement then leaves no record.
 //!
 //! After the removal the retirement is put on record ([`crate::retirement_record`]).
 
@@ -32,6 +33,12 @@ pub(crate) enum Retained {
     NotTerminal(WorkCardId),
     #[error("the checkout's allocation evidence is unreadable ({0}); retained")]
     Unidentified(String),
+    #[error(
+        "the checkout carries no allocation evidence, so nothing binds it to a card; retained"
+    )]
+    NoEvidence,
+    #[error("the checkout was allocated for {allocated}, not {repo}; retained")]
+    AnotherRepository { allocated: RepoId, repo: RepoId },
     #[error(
         "the checkout is stamped for {} card {}, not {repo} card {card}; retained",
         .stamped.repo, .stamped.card
@@ -61,19 +68,31 @@ fn terminal(card_id: WorkCardId, mut found: Vec<WorkCard>) -> Result<WorkCard, R
     }
 }
 
-/// The stamp of the checkout at `path`, when it is not another card's or repository's checkout.
-fn stamped_for(path: &Path, card: &WorkCard) -> Result<Stamped, Retained> {
-    let stamped = checkout_retirement::identity_of(path).map_err(Retained::Unidentified)?;
-    if let Stamped::Identified(identity) = &stamped {
-        if (identity.card, &identity.repo) != (card.card_id, &card.repo) {
-            return Err(Retained::NotThisCards {
-                stamped: identity.clone(),
-                repo: card.repo.clone(),
-                card: card.card_id,
-            });
+/// The identity to record for the checkout at `path`, once its own evidence binds it to `card`
+/// as far as that evidence goes. `None`: legacy evidence, which names the card's repository and
+/// no instance to record under.
+fn bound_to(path: &Path, card: &WorkCard) -> Result<Option<CheckoutIdentity>, Retained> {
+    match checkout_retirement::identity_of(path).map_err(Retained::Unidentified)? {
+        // Location under the managed root and git recoverability are not custody: without
+        // evidence nothing says this is the card's checkout, and deleting the evidence must
+        // never make another card's checkout removable.
+        Stamped::NoEvidence => Err(Retained::NoEvidence),
+        Stamped::Legacy { repo } if repo == card.repo => Ok(None),
+        Stamped::Legacy { repo } => Err(Retained::AnotherRepository {
+            allocated: repo,
+            repo: card.repo.clone(),
+        }),
+        Stamped::Identified(identity)
+            if (identity.card, &identity.repo) == (card.card_id, &card.repo) =>
+        {
+            Ok(Some(identity))
         }
+        Stamped::Identified(stamped) => Err(Retained::NotThisCards {
+            stamped,
+            repo: card.repo.clone(),
+            card: card.card_id,
+        }),
     }
-    Ok(stamped)
 }
 
 /// Retire `card_id`'s checkout at `path` under `root`. `found` is every card with that id on the
@@ -92,18 +111,17 @@ pub(crate) async fn retire(
     // Blocking git and directory removal run on the blocking pool, never the daemon's runtime
     // (Cormac on #1694). The stamp is read while the checkout still exists: once it is removed
     // there is nothing to read it from, and it is never reconstructed from the path.
-    let (stamped, mut retirement) = tokio::task::spawn_blocking(
+    let (identity, mut retirement) = tokio::task::spawn_blocking(
         move || -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
-            let stamped = stamped_for(&path, &card)?;
-            Ok((stamped, worktree_retirement::retire(&path, &root)?))
+            let identity = bound_to(&path, &card)?;
+            Ok((identity, worktree_retirement::retire(&path, &root)?))
         },
     )
     .await?
     .map_err(|retained| retained as Box<dyn std::error::Error>)?;
-    retirement.record = match stamped {
-        Stamped::Legacy => retirement_record::Record::Unstamped,
-        Stamped::NoEvidence => retirement_record::Record::NoEvidence,
-        Stamped::Identified(identity) => {
+    retirement.record = match identity {
+        None => retirement_record::Record::Unstamped,
+        Some(identity) => {
             let retired = Retired {
                 identity,
                 claim,
@@ -334,26 +352,67 @@ mod tests {
         assert_eq!(row.retained_branch, Some(kept));
     }
 
-    // what this catches (Codex on #1766): the two ways a checkout has no stamp collapsing into
-    // one. Valid evidence from before stamps and no allocation evidence at all both retire as
-    // they did before stamps existed, each under its own outcome, and neither leaves a row.
+    // what this catches (Codex on #1766): deleting a checkout's evidence making it removable.
+    // Another card's clean, pushed checkout with its allocation ref removed sits at a path under
+    // the managed root and passes every git proof; nothing binds it to the finished card, so it
+    // survives and no row is written. Valid legacy evidence is a different fact: it retires only
+    // for a card of the repository it names, and leaves no row.
     #[tokio::test]
-    async fn a_legacy_and_an_unrecorded_checkout_retire_under_different_outcomes_with_no_row() {
+    async fn no_evidence_is_retained_and_legacy_evidence_binds_only_by_its_repository() {
         use airc_lib::work_worktree::ALLOCATION_REF;
+        let theirs = Checkout::new();
+        let stamp = theirs.stamp();
+        git(&theirs.path, &["update-ref", "-d", ALLOCATION_REF]);
+        assert_eq!(
+            checkout_retirement::identity_of(&theirs.path).unwrap(),
+            Stamped::NoEvidence
+        );
+        let mine = WorkCardId::from_uuid(uuid::Uuid::now_v7());
+        for card in [mine, theirs.card] {
+            let done = WorkCard {
+                card_id: card,
+                ..theirs.card(CardState::Merged)
+            };
+            let refused = theirs
+                .retire(&theirs.home, card, vec![done])
+                .await
+                .unwrap_err();
+            assert!(
+                refused.to_string().contains("no allocation evidence"),
+                "{refused}"
+            );
+            assert!(theirs.path.exists(), "the checkout survives");
+        }
+        assert_eq!(theirs.recorded(stamp).await, None);
+
         let legacy = Checkout::new();
         let stamp = legacy.stamp();
         let evidence = git(&legacy.path, &["cat-file", "blob", ALLOCATION_REF]);
         let mut fields: serde_json::Value = serde_json::from_str(&evidence).unwrap();
         fields.as_object_mut().unwrap().remove("checkout").unwrap();
-        let blob = legacy.path.join("legacy-evidence");
+        let blob = legacy.home.join("legacy-evidence");
         std::fs::write(&blob, fields.to_string()).unwrap();
         let object = git(&legacy.path, &["hash-object", "-w", blob.to_str().unwrap()]);
-        std::fs::remove_file(&blob).unwrap();
         git(&legacy.path, &["update-ref", ALLOCATION_REF, &object]);
         assert_eq!(
             checkout_retirement::identity_of(&legacy.path).unwrap(),
-            Stamped::Legacy
+            Stamped::Legacy {
+                repo: legacy.repo.clone()
+            }
         );
+        let elsewhere = WorkCard {
+            repo: RepoId::new("Example/other").unwrap(),
+            ..legacy.card(CardState::Merged)
+        };
+        let refused = legacy
+            .retire(&legacy.home, legacy.card, vec![elsewhere])
+            .await
+            .unwrap_err();
+        assert!(
+            refused.to_string().contains("allocated for Example/repo"),
+            "{refused}"
+        );
+        assert!(legacy.path.exists());
         let done = vec![legacy.card(CardState::Merged)];
         let outcome = legacy
             .retire(&legacy.home, legacy.card, done)
@@ -366,23 +425,6 @@ mod tests {
         );
         assert!(!legacy.path.exists());
         assert_eq!(legacy.recorded(stamp).await, None);
-
-        let bare = Checkout::new();
-        let stamp = bare.stamp();
-        git(&bare.path, &["update-ref", "-d", ALLOCATION_REF]);
-        assert_eq!(
-            checkout_retirement::identity_of(&bare.path).unwrap(),
-            Stamped::NoEvidence
-        );
-        let done = vec![bare.card(CardState::Merged)];
-        let outcome = bare.retire(&bare.home, bare.card, done).await.unwrap();
-        assert!(
-            matches!(outcome.record, Record::NoEvidence),
-            "{:?}",
-            outcome.record
-        );
-        assert!(!bare.path.exists());
-        assert_eq!(bare.recorded(stamp).await, None);
     }
 
     // what this catches (Codex on continuum 8f4d85b9): the record write failing after the

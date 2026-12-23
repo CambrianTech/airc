@@ -18,8 +18,6 @@ pub(crate) enum Record {
     /// The checkout was never stamped (allocated before stamps existed): there is nothing to key
     /// a record by, and none is made up.
     Unstamped,
-    /// The checkout had no allocation evidence at all: airc's allocator never recorded it.
-    NoEvidence,
     /// Removed, and the record was refused.
     Unrecorded(Unrecorded),
 }
@@ -30,7 +28,6 @@ impl Record {
         let why = match self {
             Record::Recorded | Record::NotAttempted => return,
             Record::Unstamped => "its allocation predates instance stamps".to_owned(),
-            Record::NoEvidence => "it carried no allocation evidence".to_owned(),
             Record::Unrecorded(why) => why.to_string(),
         };
         eprintln!("airc: {card} checkout REMOVED BUT UNRECORDED: {why}; its attachments stay");
