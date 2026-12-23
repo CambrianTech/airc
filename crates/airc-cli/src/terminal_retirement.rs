@@ -11,7 +11,8 @@
 //!   evidence is retained too: nothing binds it to any card, and a deleted evidence ref must not
 //!   make another card's checkout removable. Valid evidence from before stamps names a
 //!   repository and a branch and no card: the repository must be the card's, the branch must be
-//!   the head of the card's pull request when it has one, and the retirement leaves no record.
+//!   the head of the card's pull request, a card with no pull request retains it (only the path
+//!   would bind them), and the retirement leaves no record.
 //!
 //! After the removal the retirement is put on record ([`crate::retirement_record`]).
 
@@ -40,6 +41,10 @@ pub(crate) enum Retained {
     NoEvidence,
     #[error("the checkout was allocated for {allocated}, not {repo}; retained")]
     AnotherRepository { allocated: RepoId, repo: RepoId },
+    #[error(
+        "the checkout predates instance stamps and the card has no pull request, so only its path binds it to the card; retained"
+    )]
+    LegacyUnbound,
     #[error("the checkout was allocated on {allocated}, not the card's pull request head {head}; retained")]
     AnotherBranch { allocated: String, head: String },
     #[error(
@@ -87,11 +92,13 @@ fn bound_to(path: &Path, card: &WorkCard) -> Result<Option<CheckoutIdentity>, Re
         // The card's pull request, when it has one, names the branch its work was on: a legacy
         // checkout allocated on another branch is another card's work at this card's path.
         Stamped::Legacy { branch, .. } => match &card.pull_request {
+            // No pull request: the path alone would decide whose checkout this is.
+            None => Err(Retained::LegacyUnbound),
             Some(pr) if pr.head.as_str() != branch => Err(Retained::AnotherBranch {
                 allocated: branch,
                 head: pr.head.as_str().to_owned(),
             }),
-            _ => Ok(None),
+            Some(_) => Ok(None),
         },
         Stamped::Identified(identity)
             if (identity.card, &identity.repo) == (card.card_id, &card.repo) =>
@@ -422,6 +429,17 @@ mod tests {
             .unwrap_err();
         assert!(
             refused.to_string().contains("allocated for Example/repo"),
+            "{refused}"
+        );
+        assert!(legacy.path.exists());
+        // The finished card has no pull request: nothing but the path binds them.
+        let unbound = vec![legacy.card(CardState::Closed)];
+        let refused = legacy
+            .retire(&legacy.home, legacy.card, unbound)
+            .await
+            .unwrap_err();
+        assert!(
+            refused.to_string().contains("only its path binds"),
             "{refused}"
         );
         assert!(legacy.path.exists());
