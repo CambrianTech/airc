@@ -75,12 +75,12 @@ pub use account_registry::{StoredAccountRegistry, StoredAccountRegistryGistSenti
 pub use beacon::StoredBeacon;
 pub use bus_epoch_store::SqliteEpochStore;
 pub use bus_sink::SqliteDurableSink;
+pub use checkout_retirement::{RetirementRecorded, StoredCheckoutRetirement};
 pub use consumer_registry::{check_consumer_compatibility, ConsumerRegistration};
 pub use error::{AheadOfBinary, StoreError, AHEAD_OF_BINARY_DEFAULT_ADVICE};
 pub use history_count::CountHistory;
 pub use indexes::IndexReport;
 pub use local_identity::{StoredLocalIdentity, DEFAULT_AGENT_NAME};
-pub use checkout_retirement::{RetirementRecorded, StoredCheckoutRetirement};
 pub use machine_lease::{LeaseAcquire, StoredLease};
 pub use memory::InMemoryEventStore;
 pub use mesh_identity::StoredMeshIdentity;

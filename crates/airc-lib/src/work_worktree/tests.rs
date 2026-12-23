@@ -211,6 +211,77 @@ fn creation_base_is_pinned_per_worktree_and_never_inferred_on_reuse() {
     });
 }
 
+// what this catches (continuum card 8f4d85b9): a checkout's instance is the key its retirement is
+// recorded under, so it must be minted once, survive a re-claim that reuses the checkout, differ
+// for a checkout made again at the same path (or the old retirement would vouch for the new
+// tree), and never appear on a tree allocated before instances existed.
+#[test]
+fn a_checkout_instance_is_minted_once_kept_on_reuse_and_new_at_the_same_path() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+    temp_env::with_var("HOME", Some(&home), || {
+        let spec = WorktreeSpec {
+            card_id: card_id(),
+            repo: &RepoId::new("Example/repo").unwrap(),
+            clone_path: &repo,
+            branch: "first",
+            start_point: Some("main"),
+        };
+        let path = ensure_worktree(&spec).unwrap().path().to_owned();
+        let identity = crate::checkout_retirement::identity_of(&path)
+            .unwrap()
+            .expect("a new checkout carries an instance");
+        assert_eq!(identity.repo, *spec.repo);
+        assert_eq!(
+            ensure_worktree(&spec).unwrap(),
+            WorktreeOutcome::Reused(path.clone())
+        );
+        assert_eq!(
+            crate::checkout_retirement::identity_of(&path).unwrap(),
+            Some(identity.clone()),
+            "a re-claim reuses the checkout and its instance"
+        );
+
+        git(
+            &repo,
+            &["worktree", "remove", "--force", path.to_str().unwrap()],
+        );
+        git(&repo, &["branch", "-D", "first"]);
+        let again = ensure_worktree(&spec).unwrap();
+        assert_eq!(
+            again,
+            WorktreeOutcome::Created(path.clone()),
+            "the same path"
+        );
+        let remade = crate::checkout_retirement::identity_of(&path)
+            .unwrap()
+            .expect("the remade checkout carries its own");
+        assert_ne!(
+            remade.instance, identity.instance,
+            "and is another instance"
+        );
+
+        // A tree allocated before instances existed: its evidence has no such field.
+        let legacy = AllocationEvidence {
+            instance: None,
+            ..allocation_evidence(&path).unwrap().unwrap()
+        };
+        let bytes = serde_json::to_vec(&legacy).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("instance"));
+        assert_eq!(
+            decode_allocation_evidence(&bytes, &legacy.creation_sha)
+                .unwrap()
+                .instance,
+            None,
+            "it decodes with none, and is never given one"
+        );
+    });
+}
+
 #[test]
 fn default_allocation_uses_repository_policy_not_clone_head() {
     let tmp = tempfile::tempdir().unwrap();

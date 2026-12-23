@@ -687,6 +687,7 @@ pub(crate) async fn cleanup_card_worktree(
         let outcome =
             retire_under_lifecycle(airc, card_id, &resolve_worktree_path(&parent), &root, held)
                 .await?;
+        outcome.record.report(card_id);
         if let Some(retained) = outcome.retained_branch {
             return Err(retained.into());
         }
@@ -731,25 +732,40 @@ async fn retire_under_lifecycle(
             }
         },
     };
-    let terminal = airc
+    let card = airc
         .work_boards_in_subscribed_rooms()
         .await?
         .iter()
         .flat_map(|board| board.snapshot().cards)
         .find(|card| card.card_id == card_id)
-        .is_some_and(|card| matches!(card.state, CardState::Merged | CardState::Closed));
-    if !terminal {
+        .filter(|card| matches!(card.state, CardState::Merged | CardState::Closed));
+    let Some(card) = card else {
         return Err(
             format!("{card_id} is no longer Merged or Closed on the board; retained").into(),
         );
-    }
+    };
     // Blocking git and directory removal run on the blocking pool, never the daemon's runtime
-    // (Cormac on #1694); the lifecycle lock above is held until it returns.
+    // (Cormac on #1694); the lifecycle lock above is held until this function returns.
     let (path, root) = (path.to_path_buf(), root.to_path_buf());
-    Ok(
-        tokio::task::spawn_blocking(move || crate::worktree_retirement::retire(&path, &root))
-            .await??,
+    let (identity, mut retirement) = tokio::task::spawn_blocking(move || {
+        // The checkout's own identity is read while it still exists: once it is removed there
+        // is nothing to read it from, and it is never reconstructed from the path.
+        let identity = airc_lib::checkout_retirement::identity_of(&path);
+        crate::worktree_retirement::retire(&path, &root).map(|retirement| (identity, retirement))
+    })
+    .await??;
+    retirement.record = crate::retirement_record::write(
+        airc.home(),
+        identity,
+        crate::retirement_record::For {
+            card: card_id,
+            claim: card.claim_id,
+        },
+        retirement.retained_branch.clone(),
+        now_ms(),
     )
+    .await;
+    Ok(retirement)
 }
 
 /// Spawn a sibling review card for `parent_id` if one doesn't already
@@ -1109,6 +1125,7 @@ pub(crate) async fn cleanup(
         match retire_under_lifecycle(airc, card_id, &c.path, &lease_root, None).await {
             Ok(outcome) => {
                 removed += 1;
+                outcome.record.report(card_id);
                 if let Some(retained) = outcome.retained_branch {
                     eprintln!("checkout removed {}: {retained}", c.path.display());
                     retained_branches += 1;

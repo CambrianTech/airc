@@ -50,7 +50,8 @@ mod history;
 mod unanchored;
 
 pub use allocation::{
-    allocation_evidence, decode_allocation_evidence, AllocationEvidence, ALLOCATION_REF,
+    allocation_evidence, decode_allocation_evidence, AllocationEvidence, CheckoutInstance,
+    ALLOCATION_REF,
 };
 pub use history::complete_card_history;
 
@@ -275,6 +276,7 @@ pub fn ensure_worktree(spec: &WorktreeSpec<'_>) -> Result<WorktreeOutcome, Strin
         integration_base,
         start_ref,
         creation_sha: base.clone(),
+        instance: Some(CheckoutInstance::mint()),
     };
     allocation::record(&path, &evidence)?;
     init_submodules(&path)?;
@@ -554,6 +556,7 @@ pub fn ensure_card_clone(spec: &WorktreeSpec<'_>) -> Result<WorktreeOutcome, Str
         integration_base,
         start_ref,
         creation_sha: base,
+        instance: Some(CheckoutInstance::mint()),
     };
     init_submodules(staged)?;
     allocation::record(staged, &evidence)?;

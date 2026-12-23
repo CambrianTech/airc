@@ -9,6 +9,7 @@ pub struct Model {
     pub instance: Uuid,
     pub repo: String,
     pub card: Uuid,
+    pub claim: Option<Uuid>,
     pub retained_branch: Option<String>,
     pub retired_at_ms: i64,
 }

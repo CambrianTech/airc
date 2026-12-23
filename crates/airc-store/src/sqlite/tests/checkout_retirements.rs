@@ -8,6 +8,7 @@ fn retirement(instance: u128, repo: &str, card: u128) -> StoredCheckoutRetiremen
         instance: uuid::Uuid::from_u128(instance),
         repo: repo.into(),
         card: uuid::Uuid::from_u128(card),
+        claim: Some(uuid::Uuid::from_u128(card + 1)),
         retained_branch: None,
         retired_at_ms: 10,
     }
@@ -32,6 +33,7 @@ async fn a_retirement_is_recorded_once_and_never_rewritten(store: &dyn EventStor
         RetirementRecorded::Recorded
     );
     let later_report = StoredCheckoutRetirement {
+        claim: None,
         retained_branch: Some("kept".into()),
         retired_at_ms: 99,
         ..first.clone()
@@ -82,8 +84,10 @@ async fn the_memory_store_records_a_retirement_once() {
 
 #[tokio::test]
 async fn the_sqlite_store_records_a_retirement_once() {
-    a_retirement_is_recorded_once_and_never_rewritten(&SqliteEventStore::in_memory().await.unwrap())
-        .await;
+    a_retirement_is_recorded_once_and_never_rewritten(
+        &SqliteEventStore::in_memory().await.unwrap(),
+    )
+    .await;
 }
 
 // what this catches: evidence lost across a daemon restart, after which a retired checkout's
@@ -108,7 +112,10 @@ async fn a_retirement_survives_reopening_the_store() {
     }
     let reopened = SqliteEventStore::open_path(&path).await.unwrap();
     assert_eq!(
-        reopened.checkout_retirement(retired.instance).await.unwrap(),
+        reopened
+            .checkout_retirement(retired.instance)
+            .await
+            .unwrap(),
         Some(retired)
     );
 }

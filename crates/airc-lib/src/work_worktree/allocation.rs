@@ -14,6 +14,40 @@ pub struct AllocationEvidence {
     pub integration_base: Option<String>,
     pub start_ref: String,
     pub creation_sha: String,
+    /// This checkout's own identity, minted once when it is created and carried by its evidence
+    /// through an adoption or migration. A checkout made again at the same path is another
+    /// instance. `None`: a tree allocated before instances existed. It is never given one
+    /// afterwards, so its retirement leaves no record and nothing is reclaimed on its account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<CheckoutInstance>,
+}
+
+/// One checkout's identity (see [`AllocationEvidence::instance`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct CheckoutInstance(uuid::Uuid);
+
+impl CheckoutInstance {
+    /// A new checkout's identity.
+    pub(super) fn mint() -> Self {
+        Self(uuid::Uuid::now_v7())
+    }
+
+    pub fn as_uuid(self) -> uuid::Uuid {
+        self.0
+    }
+}
+
+impl From<uuid::Uuid> for CheckoutInstance {
+    fn from(id: uuid::Uuid) -> Self {
+        Self(id)
+    }
+}
+
+impl std::fmt::Display for CheckoutInstance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
 }
 
 /// Legacy trees without an allocation record return `None`; never backfill from HEAD.

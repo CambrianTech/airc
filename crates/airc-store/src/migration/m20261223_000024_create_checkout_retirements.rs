@@ -26,6 +26,7 @@ impl MigrationTrait for Migration {
                             .not_null(),
                     )
                     .col(ColumnDef::new(CheckoutRetirements::Card).uuid().not_null())
+                    .col(ColumnDef::new(CheckoutRetirements::Claim).uuid())
                     .col(ColumnDef::new(CheckoutRetirements::RetainedBranch).string())
                     .col(
                         ColumnDef::new(CheckoutRetirements::RetiredAtMs)
@@ -50,6 +51,7 @@ enum CheckoutRetirements {
     Instance,
     Repo,
     Card,
+    Claim,
     RetainedBranch,
     RetiredAtMs,
 }

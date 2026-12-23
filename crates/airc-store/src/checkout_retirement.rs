@@ -20,6 +20,9 @@ pub struct StoredCheckoutRetirement {
     pub repo: String,
     /// The card it was made for.
     pub card: Uuid,
+    /// The claim the card carried when its checkout was retired, read under the lifecycle lock.
+    /// `None`: the board showed the terminal card with no claim.
+    pub claim: Option<Uuid>,
     /// Set when the checkout was removed but git kept its branch: the diagnostic retirement gave.
     pub retained_branch: Option<String>,
     pub retired_at_ms: u64,
@@ -38,7 +41,7 @@ pub enum RetirementRecorded {
 
 impl StoredCheckoutRetirement {
     /// What `reported` finds against this row, already stored for the same instance: one rule for
-    /// both backends. When it was retired and what git said of its branch are the first report's.
+    /// both backends. When it was retired, under which claim, and what git said of its branch are the first report's.
     pub fn answer(&self, reported: &StoredCheckoutRetirement) -> RetirementRecorded {
         if (self.repo.as_str(), self.card) == (reported.repo.as_str(), reported.card) {
             RetirementRecorded::Recorded

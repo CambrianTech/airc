@@ -10,10 +10,10 @@ use airc_core::{PeerId, RoomId, TranscriptCursor, TranscriptEvent};
 use uuid::Uuid;
 
 use crate::beacon::StoredBeacon;
+use crate::checkout_retirement::{RetirementRecorded, StoredCheckoutRetirement};
 use crate::error::StoreError;
 use crate::history_count::CountHistory;
 use crate::local_identity::StoredLocalIdentity;
-use crate::checkout_retirement::{RetirementRecorded, StoredCheckoutRetirement};
 use crate::machine_lease::{LeaseAcquire, StoredLease};
 use crate::mesh_identity::StoredMeshIdentity;
 use crate::refresh_lock::{StoredRefreshLock, StoredRefreshLockOutcome};

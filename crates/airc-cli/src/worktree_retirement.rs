@@ -21,6 +21,9 @@ pub(crate) struct Retirement {
     /// The checkout was removed, but Git refused branch deletion. Preserve the
     /// diagnostic and recovery ref; this is partial completion, not a retryable checkout.
     pub(crate) retained_branch: Option<String>,
+    /// Whether the removal is on record in the machine's store. [`retire`] removes and leaves
+    /// this `NotAttempted`; the caller that holds the lifecycle lock writes the record and sets it.
+    pub(crate) record: crate::retirement_record::Record,
 }
 
 pub(crate) fn attached_branch(path: &Path) -> Result<Option<String>, String> {
@@ -193,6 +196,7 @@ fn retire_card_clone(path: &Path, mirror: &Path) -> Result<Retirement, String> {
     );
     Ok(Retirement {
         retained_branch: None,
+        record: crate::retirement_record::Record::NotAttempted,
     })
 }
 
@@ -240,7 +244,10 @@ fn retire_worktree(path: &Path) -> Result<Retirement, String> {
     if retained_branch.is_none() {
         println!("retired: {branch}; recovery: {recovery}");
     }
-    Ok(Retirement { retained_branch })
+    Ok(Retirement {
+        retained_branch,
+        record: crate::retirement_record::Record::NotAttempted,
+    })
 }
 
 /// Let `worktree remove` retire a worktree that initialized submodules. Git keeps
