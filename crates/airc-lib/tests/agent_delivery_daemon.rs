@@ -79,13 +79,67 @@ async fn switching_cursor_authority_refuses_existing_delivery_state() {
         .err()
         .unwrap()
         .to_string()
-        .contains("changed delivery scope/state"));
+        .contains("another cursor authority"));
     // Refusal preserves the daemon partition; a fresh daemon turn still opens.
     drop(
         daemon
             .prepare_agent_delivery("same-consumer", 8, 2)
             .await
             .unwrap(),
+    );
+}
+
+// what this catches: a session going deaf the moment it joins a room. A consumer's
+// state used to be refused on every later turn once its subscription changed, so a
+// request addressed to it, in the old room or the new one, never arrived and no one
+// was told (the M5's operator agent, 2026-12-24). The state follows the subscription.
+#[tokio::test]
+async fn joining_and_leaving_rooms_keeps_a_consumers_delivery_open() {
+    let machine = common::Machine::boot().await;
+    machine.pin_identity("delivery-rooms").await;
+    let airc = machine.attach("delivery-rooms-runtime").await;
+    airc.join("delivery-rooms-first").await.unwrap();
+    let turn = airc
+        .prepare_agent_delivery("consumer", 32, 8)
+        .await
+        .unwrap();
+    turn.acknowledge(0, false).await.unwrap();
+
+    // a room joined after the consumer's state was written: its traffic is live from here
+    airc.join("delivery-rooms-second").await.unwrap();
+    let in_new = airc.say("asked in the room joined since").await.unwrap();
+    airc.join("delivery-rooms-first").await.unwrap();
+    let in_old = airc.say("asked in the room held all along").await.unwrap();
+    let turn = airc
+        .prepare_agent_delivery("consumer", 32, 8)
+        .await
+        .unwrap();
+    let live: Vec<_> = turn.live_events().iter().map(|e| e.event_id).collect();
+    assert!(live.contains(&in_new), "the joined room is read: {live:?}");
+    assert!(
+        live.contains(&in_old),
+        "the held room is still read: {live:?}"
+    );
+    turn.acknowledge(live.len(), false).await.unwrap();
+
+    // a room left: delivery stays open, and nothing already delivered returns
+    airc.part_channel(Some("delivery-rooms-second"))
+        .await
+        .unwrap();
+    airc.join("delivery-rooms-first").await.unwrap();
+    let after = airc
+        .say("asked after leaving the other room")
+        .await
+        .unwrap();
+    let turn = airc
+        .prepare_agent_delivery("consumer", 32, 8)
+        .await
+        .unwrap();
+    let live: Vec<_> = turn.live_events().iter().map(|e| e.event_id).collect();
+    assert!(live.contains(&after), "{live:?}");
+    assert!(
+        !live.contains(&in_new) && !live.contains(&in_old),
+        "{live:?}"
     );
 }
 
