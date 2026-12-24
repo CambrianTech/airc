@@ -2,6 +2,7 @@
 //! work, and filing a reviewer's judgement of one submission.
 
 use super::*;
+use std::str::FromStr;
 
 /// `airc work submission-review <REVIEW_CARD> --outcome passed|failed --evidence-file F`:
 /// a peer review on a submission, filed under THIS scope's identity (an agent reviewing a
@@ -39,7 +40,7 @@ pub async fn run_submit(
         .into());
     }
     let airc = crate::commands::attached_airc(home).await?;
-    let shown = Shown::try_from(card_id.as_str())?;
+    let shown = Shown::from_str(card_id.as_str())?;
     let room = room_or_current(&airc, room.as_deref(), "submit work in").await?;
     let board = airc.work_board_in(&room).await?;
     let card_id = card_on_board(&board, &shown)?;
@@ -163,7 +164,7 @@ pub async fn run_submission_review(
     let evidence = evidence_artifact(&evidence_text)?;
     let submission = submission.as_deref().map(Uuid::parse_str).transpose()?;
     let airc = crate::commands::attached_airc(home).await?;
-    let review_shown = Shown::try_from(review_card_id.as_str())?;
+    let review_shown = Shown::from_str(review_card_id.as_str())?;
     let room = room_or_current(&airc, room.as_deref(), "review a submission in").await?;
     let board = airc.work_board_in(&room).await?;
     let review_card = card_on_board(&board, &review_shown)?;

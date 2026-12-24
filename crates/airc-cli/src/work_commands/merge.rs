@@ -1,6 +1,7 @@
 //! `airc work merge`: merge a Review-state card's PR through the merge gate, once.
 
 use super::*;
+use std::str::FromStr;
 
 /// Card a399b342: `airc work merge <CARD_ID>` — manual one-shot merge
 /// behind the same gate the auto-merger uses. Refuses unless the card
@@ -29,7 +30,7 @@ pub async fn run_merge(
     use airc_work::model::CardState;
 
     let airc = crate::commands::attached_airc(home).await?;
-    let card_shown = Shown::try_from(card_id.as_str())?;
+    let card_shown = Shown::from_str(card_id.as_str())?;
 
     let room = room_or_current(&airc, room.as_deref(), "merge work in").await?;
     let board = airc.work_board_in(&room).await?;

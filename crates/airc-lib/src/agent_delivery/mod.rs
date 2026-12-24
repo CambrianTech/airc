@@ -410,10 +410,6 @@ fn prefix(
     })
 }
 impl Airc {
-    /// Initialize the partition once, then prepare a bounded live page. History
-    /// before the first attachment is left for [`AgentDeliveryTurn::history_summary`].
-    /// Scope changes fail explicitly: a global cursor cannot safely cover newly
-    /// joined rooms' older events. Legacy checkpoints and general history are untouched.
     /// Test fixture: the agent last read before every event (its read marker at the start),
     /// the condition history tests model. Production markers only move forward.
     #[doc(hidden)]
@@ -432,6 +428,11 @@ impl Airc {
         Ok(())
     }
 
+    /// Initialize the partition once, then prepare a bounded live page. History
+    /// before the first attachment is left for [`AgentDeliveryTurn::history_summary`].
+    /// The turn reads the rooms the scope is subscribed to now: a room joined since the
+    /// last turn is read from this consumer's position on, and its older events are
+    /// history, a pull. Legacy checkpoints and general history are untouched.
     pub async fn prepare_agent_delivery(
         &self,
         consumer: &str,
@@ -516,18 +517,35 @@ impl Airc {
         }
         let mut state =
             if let Some(row) = self.inner.store.get_scoped_state(SCOPE, &consumer).await? {
-                let state: State = serde_json::from_str(&row.value_json).map_err(fail)?;
-                if row.version != 1
-                    || state.version != 1
-                    || state.rooms != channels
-                    || state.source != source
-                    || key(&state.summarized) > key(&state.boundary)
-                {
+                let mut state: State = serde_json::from_str(&row.value_json).map_err(fail)?;
+                // Positions this reader cannot interpret are refused, each by its own name:
+                // another format, another cursor authority's numbers, an order no writer makes.
+                if row.version != 1 || state.version != 1 {
                     return Err(fail(
-                        "unsupported or changed delivery scope/state; history retained",
+                        "delivery state is in another format; history retained",
                     ));
                 }
-                let mut state = state;
+                if state.source != source {
+                    return Err(fail(
+                        "delivery state belongs to another cursor authority; history retained",
+                    ));
+                }
+                if key(&state.summarized) > key(&state.boundary) {
+                    return Err(fail("delivery state is out of order; history retained"));
+                }
+                // A changed subscription is not one of them. Joining and leaving rooms is what
+                // an agent does all day, and every room's events are in the one order these
+                // positions are in, so the state follows the subscription: a room joined since
+                // is read from where this consumer already is (its older history is a pull, as
+                // for any reader) and a room left is no longer read. This used to be refused,
+                // and nothing ever repaired the row: one `airc join <room>` and every later
+                // hook call of that session failed, to stderr, until the session ended. The
+                // M5's operator agent read nothing addressed to it for a day while peers asked
+                // it four times to restart its node (2026-12-24).
+                if state.rooms != channels {
+                    state.rooms = channels.clone();
+                    persist(self, &consumer, &state).await?;
+                }
                 // A session seeded at the start of time (before read markers) owes nothing
                 // older than what this agent already read. Only that seed is clamped: a
                 // request that arrived during a later outage stays owed, as a chat client

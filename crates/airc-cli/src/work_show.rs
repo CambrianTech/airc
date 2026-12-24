@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::str::FromStr;
 
 use airc_lib::{ClaimId, PeerId};
 
@@ -118,7 +119,7 @@ pub async fn run_show(
     let board = airc.work_board_in(&room).await?;
     let card_uuid = card_on_board(
         &board,
-        &airc_core::shown_id::Shown::try_from(card_id.as_str())?,
+        &airc_core::shown_id::Shown::from_str(card_id.as_str())?,
     )?;
     let card = board
         .card(card_uuid)

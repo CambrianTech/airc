@@ -680,6 +680,20 @@ pub enum SosAction {
     Status,
 }
 
+/// Frame kind selector for `airc publish`. Maps 1:1 onto
+/// `airc_protocol::FrameKind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "kebab-case")]
+pub enum PublishFrameKind {
+    /// Plain message frame (human-readable chat).
+    Message,
+    /// Structured event frame (recommended for typed envelopes
+    /// like Continuum's `AircRealtimeEnvelope`).
+    Event,
+    /// Control-plane signalling.
+    Control,
+}
+
 #[cfg(test)]
 mod tests {
     // what this catches: two arguments of one command claiming the same flag,
@@ -828,18 +842,4 @@ mod tests {
             "a non-socket-addr endpoint must be a parse error"
         );
     }
-}
-
-/// Frame kind selector for `airc publish`. Maps 1:1 onto
-/// `airc_protocol::FrameKind`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-#[value(rename_all = "kebab-case")]
-pub enum PublishFrameKind {
-    /// Plain message frame (human-readable chat).
-    Message,
-    /// Structured event frame (recommended for typed envelopes
-    /// like Continuum's `AircRealtimeEnvelope`).
-    Event,
-    /// Control-plane signalling.
-    Control,
 }
