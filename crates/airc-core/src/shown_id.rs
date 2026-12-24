@@ -117,15 +117,15 @@ pub enum ShownIdError {
     },
 }
 
-impl<T: ShownKind> TryFrom<&str> for Shown<T> {
-    type Error = ShownIdError;
+impl<T: ShownKind> std::str::FromStr for Shown<T> {
+    type Err = ShownIdError;
 
     /// No repair of a well-formed id: an exact UUID is used as given, never
     /// retried on its head. A UUID one hex digit off (a model added or dropped
     /// one) is not a UUID at all, so it is read as the short form it leads with
     /// ([`mistyped_uuid`]); like any prefix it names only one of the caller's own
     /// candidates or is refused.
-    fn try_from(raw: &str) -> Result<Self, ShownIdError> {
+    fn from_str(raw: &str) -> Result<Self, ShownIdError> {
         let raw = raw.trim();
         let prefix = |hex: &str| -> Option<Form> {
             if !(MIN_PREFIX_HEX..32).contains(&hex.len()) {
@@ -193,7 +193,7 @@ fn mistyped_uuid(raw: &str) -> Option<Form> {
 impl<'de, T: ShownKind> Deserialize<'de> for Shown<T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = String::deserialize(deserializer)?;
-        Self::try_from(raw.as_str()).map_err(serde::de::Error::custom)
+        raw.parse().map_err(serde::de::Error::custom)
     }
 }
 
@@ -300,7 +300,7 @@ impl fmt::Display for ShownIdError {
 
 impl std::error::Error for ShownIdError {}
 
-/// The pattern of every id [`Shown::try_from`] reads exactly: a full UUID (32 hex, bare or dashed)
+/// The pattern of every id [`Shown::from_str`] reads exactly: a full UUID (32 hex, bare or dashed)
 /// or a hex prefix of at least [`MIN_PREFIX_HEX`] digits. Built from the parser's own bounds, so the
 /// schema a tool offers and the decoder that reads the call cannot drift. It is a SUBSET of what the
 /// parser takes (a mistyped 31- or 33-digit UUID still reads as its short form, [`mistyped_uuid`]),
@@ -354,6 +354,7 @@ impl<T: ShownKind> schemars::JsonSchema for Shown<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::str::FromStr;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     struct Card(Uuid);
@@ -392,7 +393,7 @@ mod tests {
         for id in &admitted {
             assert!(pattern.is_match(id), "{id} is a Shown id the parser reads");
             assert!(
-                Shown::<Card>::try_from(id.as_str()).is_ok(),
+                Shown::<Card>::from_str(id.as_str()).is_ok(),
                 "{id} matches the pattern and must decode"
             );
         }
@@ -432,7 +433,7 @@ mod tests {
         );
         for example in examples {
             assert!(
-                pattern.is_match(example) && Shown::<Card>::try_from(example).is_ok(),
+                pattern.is_match(example) && Shown::<Card>::from_str(example).is_ok(),
                 "{example} is a legal id"
             );
         }
@@ -449,7 +450,7 @@ mod tests {
         let b = card("12345678-2000-4000-8000-000000000002");
         let c = card("abcdef01-0000-4000-8000-000000000003");
         let resolve =
-            |raw: &str, set: &[Card]| Shown::<Card>::try_from(raw)?.resolve(set.iter().copied());
+            |raw: &str, set: &[Card]| Shown::<Card>::from_str(raw)?.resolve(set.iter().copied());
 
         assert_eq!(resolve("abcdef01", &[a, b, c]), Ok(c));
         assert_eq!(resolve("ABCD", &[a, b, c]), Ok(c));
@@ -510,7 +511,7 @@ mod tests {
     #[test]
     fn a_uuid_one_digit_off_is_read_by_its_short_form_against_the_candidates() {
         let resolve =
-            |raw: &str, set: &[Card]| Shown::<Card>::try_from(raw)?.resolve(set.iter().copied());
+            |raw: &str, set: &[Card]| Shown::<Card>::from_str(raw)?.resolve(set.iter().copied());
         let target = card("d7cfe47e-8e39-4a1b-9c2d-0123456789ab");
         let other = card("12345678-0000-4000-8000-000000000000");
         // An added digit (a nine-digit first group) and a dropped one in a later group.
@@ -576,7 +577,7 @@ mod tests {
         let a = card("12345678-1000-4000-8000-000000000001");
         let c = card("abcdef01-0000-4000-8000-000000000003");
         let scope = Counted(std::cell::Cell::new(0), vec![a, c]);
-        let shown = |raw: &str| Shown::<Card>::try_from(raw).unwrap();
+        let shown = |raw: &str| Shown::<Card>::from_str(raw).unwrap();
 
         assert_eq!(shown("abcdef01").resolve_in(&scope), Ok(c));
         assert_eq!(scope.0.get(), 1, "a prefix reads its scope");

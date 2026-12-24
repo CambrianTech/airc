@@ -11,6 +11,7 @@
 
 use airc_core::shown_id::Shown;
 use airc_core::{leading_mentions, AddresseeFilter, MentionTarget, PeerId, TranscriptEvent};
+use std::str::FromStr;
 
 use crate::{Airc, AircError};
 
@@ -63,7 +64,7 @@ impl Addressee {
         self.names
             .iter()
             .any(|name| name.eq_ignore_ascii_case(mention))
-            || Shown::<PeerId>::try_from(mention)
+            || Shown::<PeerId>::from_str(mention)
                 .is_ok_and(|shown| shown.resolve([self.peer]).is_ok())
     }
 }
