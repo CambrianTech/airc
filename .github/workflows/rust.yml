@@ -163,8 +163,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: install rust toolchain
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup component add rustfmt
+          rustup toolchain install # the version rust-toolchain.toml names
       - name: cargo fmt --check
         run: cargo fmt --all -- --check
 
@@ -190,8 +189,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: install rust toolchain
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup component add clippy
+          rustup toolchain install # the version rust-toolchain.toml names
       - name: cache cargo
         uses: actions/cache@v4
         with:
@@ -255,7 +253,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: install rust toolchain
-        run: rustup toolchain install stable --profile minimal
+        run: rustup toolchain install # the version rust-toolchain.toml names
       - uses: ./.github/actions/rust-test-build
       # #404 — THE GATE ITSELF WAS UNRELIABLE. Measured 2026-08-12:
       # three consecutive runs on two PRs (whose diffs were roster string
@@ -374,7 +372,7 @@ jobs:
           exit 1
       - uses: actions/checkout@v4
       - name: install rust toolchain
-        run: rustup toolchain install stable --profile minimal
+        run: rustup toolchain install # the version rust-toolchain.toml names
       - uses: ./.github/actions/rust-test-build
       # #404 — THE GATE ITSELF WAS UNRELIABLE. Measured 2026-08-12:
       # three consecutive runs on two PRs (whose diffs were roster string
