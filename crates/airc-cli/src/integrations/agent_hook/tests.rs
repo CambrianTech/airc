@@ -76,6 +76,8 @@ fn a_receipt_says_what_its_kind_attests_and_is_never_an_unread_message() {
         |receipt: &TranscriptEvent| render_digest(std::slice::from_ref(receipt), 4, "claude-hook");
     let read = receipt_of(airc_core::ReceiptKind::Read, true);
     let alone = line(&read);
+    let feed = crate::event_render::render_feed_line(&read).unwrap();
+    assert!(feed.ends_with(&alone), "{feed}");
     assert!(
         alone.starts_with("AIRC read: ")
             && alone.contains("was shown f2763dd0-725c-4c0c-a6d5-8ab19e599faf"),

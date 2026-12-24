@@ -47,6 +47,7 @@
 mod binary;
 mod daemon;
 mod delivery;
+pub(crate) use delivery::route_warning;
 mod diagnostics;
 mod health;
 mod identity;

@@ -11,6 +11,40 @@ use airc_core::{Body, MentionTarget, TranscriptEvent};
 use airc_work::WorkEvent;
 use serde_json::Value;
 
+/// An event's original time, to the minute in UTC. A line that shows an event
+/// carries this so old history can never read as new (card ba22c72c).
+pub(crate) fn original_time(occurred_at_ms: u64) -> String {
+    i64::try_from(occurred_at_ms)
+        .ok()
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .map(|at| at.format("%Y-%m-%dT%H:%MZ").to_string())
+        .unwrap_or_else(|| format!("{occurred_at_ms} ms since the Unix epoch"))
+}
+
+/// A receipt for the sender (card bc947b16): what its reader's side reports of one of its messages, said as
+/// what that kind attests and no more. Only `Read` means its reader was shown it; `Delivered` is the reader's
+/// transport and `Applied` its consumer. The time is the receipt's own (when it was made; its publication may
+/// lag). A payload naming another peer than the one that sent it attests nothing and is reported as that.
+pub(crate) fn receipt_line(event: &TranscriptEvent) -> String {
+    let sender = event.peer_id;
+    let receipt = match event.receipt_evidence() {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            let at = original_time(event.occurred_at_ms);
+            return format!("AIRC receipt: {sender} sent an invalid receipt ({error}), which attests nothing [{at}]");
+        }
+    };
+    let at = original_time(receipt.received_at_ms);
+    let of = receipt.event_id;
+    match receipt.kind {
+        airc_core::ReceiptKind::Read => format!("AIRC read: {sender} was shown {of} [{at}]"),
+        airc_core::ReceiptKind::Delivered => {
+            format!("AIRC delivered: {sender}'s node accepted {of} [{at}]")
+        }
+        airc_core::ReceiptKind::Applied => format!("AIRC applied: {sender} applied {of} [{at}]"),
+    }
+}
+
 /// Format one transcript event for the live feed. Returns `None` for
 /// events that should be suppressed entirely — currently `alive`
 /// presence heartbeats, which are continuous churn (one per peer per
@@ -36,7 +70,11 @@ pub(crate) fn render_feed_line(event: &TranscriptEvent) -> Option<String> {
     {
         return None;
     }
-    let detail = body_detail(event.body.as_ref())?;
+    let detail = if event.kind == airc_core::TranscriptKind::Receipt {
+        receipt_line(event)
+    } else {
+        body_detail(event.body.as_ref())?
+    };
     // ONE event = ONE line, unconditionally. A multi-line message body used to
     // print raw, so every consumer that tails this feed line-by-line (agent
     // monitors, hooks, grep pipelines) saw the first line with its [kind]
