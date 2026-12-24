@@ -5,7 +5,7 @@
 //! so a verb that demanded the full UUID bounced the id it had just printed.
 //!
 //! The id type carries the whole policy. [`Shown<T>`] is what a boundary
-//! accepts for a `T` (`TryFrom<&str>`, and serde through it, so a bad id is
+//! accepts for a `T` (`FromStr`, and serde through it, so a bad id is
 //! refused in the type's words before any verb runs). [`Shown::resolve`] turns
 //! it into the `T` against the candidates the caller supplies (one room's
 //! board, one card's claim): a prefix keeps every digit given, so an eight-digit
