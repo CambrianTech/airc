@@ -48,6 +48,7 @@ on:
       - "crates/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "rust-toolchain.toml"
       - "integrations/acp/**"
       - "integrations/embedding-facility/bridge/**"
       - "integrations/generate-facility/bridge/**"
@@ -129,7 +130,7 @@ jobs:
             printf 'rust=true\nruntime=true\n' >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if printf '%s\n' "$files" | grep -E '^(crates/|integrations/(acp/|embedding-facility/bridge/|generate-facility/bridge/)|Cargo\.(toml|lock)$|test/rust_quality_guard\.sh$|\.github/workflows/rust\.yml$|\.github/actions/rust-test-build/)' >/dev/null; then
+          if printf '%s\n' "$files" | grep -E '^(crates/|integrations/(acp/|embedding-facility/bridge/|generate-facility/bridge/)|Cargo\.(toml|lock)$|rust-toolchain\.toml$|test/rust_quality_guard\.sh$|\.github/workflows/rust\.yml$|\.github/actions/rust-test-build/)' >/dev/null; then
             echo "rust=true"  >> "$GITHUB_OUTPUT"
           else
             echo "rust=false" >> "$GITHUB_OUTPUT"
