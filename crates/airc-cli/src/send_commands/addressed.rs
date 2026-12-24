@@ -42,16 +42,28 @@ async fn audience(airc: &Airc, room: RoomId, peer: PeerId) -> Option<String> {
     Some(hint)
 }
 
-async fn host_for(airc: &Airc, home: &Path, peer: PeerId) -> Option<PeerId> {
+async fn host_for(airc: &Airc, home: &Path, peer: PeerId) -> (Option<PeerId>, Vec<String>) {
+    let mut failures = Vec::new();
     // Match whois precedence. An unlisted session may still speak over the mesh.
     for root in std::iter::once(airc.wire_root()).chain((home != airc.wire_root()).then_some(home))
     {
-        let trust = airc_trust::TrustStore::open(root).await.ok()?;
-        if let Some(record) = trust.peer(peer).await.ok()? {
-            return Some(record.endpoints_peer_id.unwrap_or(peer));
+        let trust = match airc_trust::TrustStore::open(root).await {
+            Ok(store) => store,
+            Err(error) => {
+                failures.push(format!(
+                    "Cannot open trust store at {}: {error}",
+                    root.display()
+                ));
+                continue;
+            }
+        };
+        match trust.peer(peer).await {
+            Ok(Some(record)) => return (Some(record.endpoints_peer_id.unwrap_or(peer)), failures),
+            Ok(None) => {}
+            Err(error) => failures.push(format!("Cannot read peer at {}: {error}", root.display())),
         }
     }
-    None
+    (None, failures)
 }
 
 pub(super) async fn report(
@@ -64,7 +76,7 @@ pub(super) async fn report(
     event: EventId,
 ) {
     let daemon = DaemonClient::new(socket);
-    let (alias, host, snapshot, hint) = tokio::join!(
+    let (alias, (host, failures), snapshot, hint) = tokio::join!(
         airc.peer_alias(peer),
         host_for(airc, home, peer),
         daemon.delivery_stats(),
@@ -72,11 +84,21 @@ pub(super) async fn report(
     );
     let recipient = match alias {
         Ok(Some(alias)) => format!("{alias} ({peer})"),
-        _ => peer.to_string(),
+        Ok(None) => peer.to_string(),
+        Err(error) => {
+            eprintln!("WARNING: name lookup failed: {error}");
+            peer.to_string()
+        }
     };
     println!("Queued locally for {recipient} in {name} ({room}). Event {event}. Awaiting a read receipt.");
     if let Some(detail) = hint {
         println!("WARNING: {detail}");
+    }
+    for error in &failures {
+        eprintln!("WARNING: {error}");
+    }
+    if let Err(error) = &snapshot {
+        eprintln!("WARNING: daemon delivery snapshot unavailable: {error}");
     }
     match (host, snapshot) {
         (Some(host), Ok(stats)) => {
@@ -88,14 +110,36 @@ pub(super) async fn report(
                 println!("No transport evidence for host {host}.");
             }
         }
-        (None, _) => println!("No verified host mapping for this peer. Transport unknown."),
-        (_, Err(_)) => println!("Daemon delivery snapshot unavailable. Transport unknown."),
+        (None, _) if failures.is_empty() => {
+            println!("No verified host mapping for this peer. Transport unknown.")
+        }
+        _ => println!("Transport unknown."),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn failed_home_lookup_is_distinct_from_missing_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Airc::open_with_wire_root_for_test(
+            dir.path().join("client/.airc"),
+            dir.path().join("wire"),
+        )
+        .await
+        .unwrap();
+        let peer = PeerId::from_u128(123);
+        let missing = host_for(&a, a.wire_root(), peer).await;
+        assert_eq!(missing, (None, vec![]));
+        let bad = dir.path().join("not-a-directory");
+        std::fs::write(&bad, b"file").unwrap();
+        let (host, errors) = host_for(&a, &bad, peer).await;
+        assert!(host.is_none());
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("not-a-directory"));
+    }
 
     // The same machine can host two scopes. Seeing one of them in general
     // says nothing about the other, or about a DM sent in continuum.
