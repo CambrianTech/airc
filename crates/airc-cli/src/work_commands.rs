@@ -8,6 +8,7 @@
 //! `airc-work`.
 
 use std::path::Path;
+use std::str::FromStr;
 
 use airc_diagnostics::{DiagnosticCode, DiagnosticComponent, DiagnosticEvent};
 use uuid::Uuid;
@@ -123,7 +124,7 @@ pub async fn run_review(
     priority: Option<CliPriority>,
     body: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let parent_shown = Shown::try_from(parent_id.as_str())?;
+    let parent_shown = Shown::from_str(parent_id.as_str())?;
     let airc = crate::commands::attached_airc(home).await?;
 
     // Resolve once: parent lookup and sibling publication must share a room,
@@ -1666,7 +1667,7 @@ pub async fn run_relink(
     pr: String,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let airc = crate::commands::attached_airc(home).await?;
-    let shown = Shown::<WorkCardId>::try_from(card_id.as_str())?;
+    let shown = Shown::<WorkCardId>::from_str(card_id.as_str())?;
     let card_uuid = match shown.full() {
         Some(id) => id,
         None => card_on_board(
@@ -2291,7 +2292,7 @@ pub(crate) async fn card_in_room(
     room: &airc_lib::Room,
     raw: &str,
 ) -> Result<WorkCardId, Box<dyn std::error::Error>> {
-    let shown = Shown::<WorkCardId>::try_from(raw)?;
+    let shown = Shown::<WorkCardId>::from_str(raw)?;
     if let Some(id) = shown.full() {
         return Ok(id);
     }
@@ -2306,7 +2307,7 @@ pub(crate) async fn claim_in_room(
     card_id: WorkCardId,
     raw: &str,
 ) -> Result<ClaimId, Box<dyn std::error::Error>> {
-    let shown = Shown::<ClaimId>::try_from(raw)?;
+    let shown = Shown::<ClaimId>::from_str(raw)?;
     if let Some(id) = shown.full() {
         return Ok(id);
     }

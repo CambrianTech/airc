@@ -44,7 +44,7 @@ pub(crate) async fn render_claimable_work_for_event(
     let repo = event
         .headers
         .get(HEADER_FORGE_WORK_REPO)
-        .and_then(|value| RepoId::try_from(value.as_str()).ok());
+        .and_then(|value| value.parse::<RepoId>().ok());
     let status = airc
         .work_queue_status(WorkQueueStatusQuery {
             repo,
@@ -139,7 +139,7 @@ mod tests {
     #[test]
     fn renders_claimable_items_with_claim_command_hint() {
         let card_id = WorkCardId::new();
-        let repo = RepoId::try_from("CambrianTech/airc").unwrap();
+        let repo = "CambrianTech/airc".parse::<RepoId>().unwrap();
         let text = render_status(&WorkQueueStatus {
             claimable: vec![ClaimableWorkItem {
                 card: work_card(card_id, repo),
@@ -158,7 +158,7 @@ mod tests {
 
     #[test]
     fn renders_availability_without_claimable_work() {
-        let repo = RepoId::try_from("CambrianTech/airc").unwrap();
+        let repo = "CambrianTech/airc".parse::<RepoId>().unwrap();
         let text = render_status(&WorkQueueStatus {
             claimable: Vec::new(),
             agent_availability: vec![AgentAvailabilityRecord {
