@@ -2,6 +2,7 @@
 //! history summary. Runtime-neutral; the only runtime fact a line names is the
 //! verb a reader continues with.
 
+pub(crate) use crate::event_render::original_time;
 use airc_core::{Body, MentionTarget, TranscriptEvent};
 use airc_lib::HistorySummary;
 
@@ -23,16 +24,6 @@ pub(super) fn is_correspondence(event: &TranscriptEvent) -> bool {
     !is_work_queue_event(event)
         && !is_routine_liveness_event(event)
         && !airc_lib::webrtc_signaling::carries_webrtc_signaling(&event.headers)
-}
-
-/// An event's original time, to the minute in UTC. A line that shows an event
-/// carries this so old history can never read as new (card ba22c72c).
-pub(crate) fn original_time(occurred_at_ms: u64) -> String {
-    i64::try_from(occurred_at_ms)
-        .ok()
-        .and_then(chrono::DateTime::from_timestamp_millis)
-        .map(|at| at.format("%Y-%m-%dT%H:%MZ").to_string())
-        .unwrap_or_else(|| format!("{occurred_at_ms} ms since the Unix epoch"))
 }
 
 /// One line for history this consumer was never attached for: counted by the
@@ -127,7 +118,7 @@ pub(super) fn render_digest<'a>(
         .partition(|event| event.kind == airc_core::TranscriptKind::Receipt);
     let read = receipts
         .into_iter()
-        .map(read_line)
+        .map(crate::event_render::receipt_line)
         .collect::<Vec<_>>()
         .join("\n");
     let messages = digest_messages(others);
@@ -175,30 +166,6 @@ pub(super) fn render_digest<'a>(
         lines.push(read);
     }
     lines.join("\n")
-}
-
-/// A receipt for the sender (card bc947b16): what its reader's side reports of one of its messages, said as
-/// what that kind attests and no more. Only `Read` means its reader was shown it; `Delivered` is the reader's
-/// transport and `Applied` its consumer. The time is the receipt's own (when it was made; its publication may
-/// lag). A payload naming another peer than the one that sent it attests nothing and is reported as that.
-fn read_line(event: &TranscriptEvent) -> String {
-    let sender = event.peer_id;
-    let receipt = match event.receipt_evidence() {
-        Ok(receipt) => receipt,
-        Err(error) => {
-            let at = original_time(event.occurred_at_ms);
-            return format!("AIRC receipt: {sender} sent an invalid receipt ({error}), which attests nothing [{at}]");
-        }
-    };
-    let at = original_time(receipt.received_at_ms);
-    let of = receipt.event_id;
-    match receipt.kind {
-        airc_core::ReceiptKind::Read => format!("AIRC read: {sender} was shown {of} [{at}]"),
-        airc_core::ReceiptKind::Delivered => {
-            format!("AIRC delivered: {sender}'s node accepted {of} [{at}]")
-        }
-        airc_core::ReceiptKind::Applied => format!("AIRC applied: {sender} applied {of} [{at}]"),
-    }
 }
 
 struct DigestMessage {

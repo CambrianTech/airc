@@ -4,6 +4,7 @@
 //! Moved out of `commands.rs` unchanged (a pure move: same code, same
 //! tests). The receipt's reach rule changes in a follow-up, in this file.
 
+mod addressed;
 use std::path::{Path, PathBuf};
 
 use airc_core::RoomId;
@@ -323,10 +324,15 @@ pub async fn run_send(
         "{}",
         format_send_receipt(&channel_name, &channel_id, peer_count, live_peers)
     );
+    broadcast_event(&channel_name, receipt.event_id);
     if let Some(warning) = mention_audience_warning(&airc, text, channel, &channel_name).await {
         println!("{warning}");
     }
     Ok(())
+}
+
+fn broadcast_event(room: &str, event: airc_core::EventId) {
+    println!("Event {event}. Broadcasts have no read receipt. To address one agent use airc msg --room {room} --to <peer-id>.");
 }
 
 pub async fn run_msg(
@@ -339,7 +345,7 @@ pub async fn run_msg(
     reject_recovery_room(room)?;
     let socket = ensure_daemon_running(home, socket, Vec::new()).await?;
     sync_daemon_peers_for_current_rooms(home, socket.clone()).await?;
-    let airc = Airc::attach(home, socket).await?;
+    let airc = Airc::attach(home, socket.clone()).await?;
     // Card a979e5c2 (seam #5): `--room <name>` routes ONE message
     // to a subscribed-but-not-current room without mutating this
     // scope's default-room pointer. Same shape as `airc publish`.
@@ -366,16 +372,16 @@ pub async fn run_msg(
     let (channel_name, channel) = (receipt.channel_name, receipt.channel_id);
     let channel_id = channel.to_string();
     if let Some(peer) = to {
-        // Publishing has already succeeded locally. A name lookup cannot undo it.
-        let recipient = match airc.peer_alias(peer).await {
-            Ok(Some(name)) => format!("{name} ({peer})"),
-            Ok(None) => peer.to_string(),
-            Err(error) => format!("{peer} (name lookup failed: {error})"),
-        };
-        println!(
-            "Queued for {recipient} in {channel_name}. Event {}. Recipient delivery is unconfirmed.",
-            receipt.event_id
-        );
+        addressed::report(
+            &airc,
+            home,
+            socket,
+            peer,
+            &channel_name,
+            channel,
+            receipt.event_id,
+        )
+        .await;
         return Ok(());
     }
     // Same enrolled-vs-delivered honesty fix as run_send, for the
@@ -392,6 +398,7 @@ pub async fn run_msg(
         "{}",
         format_send_receipt(&channel_name, &channel_id, peer_count, live_peers)
     );
+    broadcast_event(&channel_name, receipt.event_id);
     if let Some(warning) = mention_audience_warning(&airc, text, channel, &channel_name).await {
         println!("{warning}");
     }
