@@ -470,6 +470,16 @@ pub struct PublishResponse {
     pub channel_id: RoomId,
 }
 
+/// Distinct response tag is positive acknowledgment that the filter was honored.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScanInboxResponse {
+    pub envelopes: Vec<Vec<u8>>,
+    pub scanned_through: IpcCursor,
+    pub has_more: bool,
+    /// Whether the store had derived every row the filter could match ([`airc_core::Settlement`]).
+    pub settlement: airc_core::Settlement,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -777,14 +787,4 @@ mod tests {
         let decoded: Response = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, response);
     }
-}
-
-/// Distinct response tag is positive acknowledgment that the filter was honored.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ScanInboxResponse {
-    pub envelopes: Vec<Vec<u8>>,
-    pub scanned_through: IpcCursor,
-    pub has_more: bool,
-    /// Whether the store had derived every row the filter could match ([`airc_core::Settlement`]).
-    pub settlement: airc_core::Settlement,
 }
