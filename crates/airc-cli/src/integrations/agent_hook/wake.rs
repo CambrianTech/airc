@@ -83,7 +83,7 @@ fn woke_line(woke: &AddressedWake) -> String {
         AddressedWake::Lagged => {
             "airc wake: the live feed lagged; read your digest for what was missed".into()
         }
-        AddressedWake::FeedClosed => "airc wake: the daemon's feed closed; run `airc join`".into(),
+        AddressedWake::FeedClosed => "airc wake: the daemon's feed closed".into(), // never a wake: run_wake re-attaches
     }
 }
 
@@ -101,32 +101,43 @@ pub async fn run_wake(
     // here on is missed; armed (the lock) only once subscribed, so a stop gate that delivered
     // before can trust the wake hears what follows; then the backlog, so a message that arrived
     // before the subscription still wakes the session.
-    let airc = crate::commands::attached_airc(home).await?;
+    let mut airc = crate::commands::attached_airc(home).await?;
     let mut addressed = airc.addressed_feed(client.as_deref()).await?;
     let Some(_armed) = arm(home, &consumer)? else {
         return Ok(());
     };
-    let woke = match airc
-        .addressed_undelivered(&consumer, client.as_deref())
-        .await?
-    {
-        Some(already) => already,
-        None => {
-            // While armed the session is present, as a joined session is (the join's own beat).
-            let presence = airc
-                .start_agent_heartbeat_with_metadata(
-                    runtime.presence,
-                    client.clone(),
-                    std::env::current_dir()
-                        .ok()
-                        .map(|dir| dir.display().to_string()),
-                    None,
-                    airc_lib::agent_heartbeat::DEFAULT_HEARTBEAT_INTERVAL,
-                )
-                .await?;
-            let woke = addressed.next().await;
-            presence.stop().await;
-            woke
+    let woke = loop {
+        if let Some(already) = airc
+            .addressed_undelivered(&consumer, client.as_deref())
+            .await?
+        {
+            break already;
+        }
+        // While armed the session is present, as a joined session is (the join's own beat).
+        let presence = airc
+            .start_agent_heartbeat_with_metadata(
+                runtime.presence,
+                client.clone(),
+                std::env::current_dir()
+                    .ok()
+                    .map(|dir| dir.display().to_string()),
+                None,
+                airc_lib::agent_heartbeat::DEFAULT_HEARTBEAT_INTERVAL,
+            )
+            .await?;
+        let next = addressed.next().await;
+        presence.stop().await;
+        match next {
+            // The feed closes when its daemon goes or is replaced: a new repository's first hook
+            // starts one while this wake attaches (2026-12-14, a new repo's first wake told its
+            // session "run `airc join`" 14 s after the scope was made). Nothing was addressed, so
+            // the session is not woken: attach again (which starts a daemon when none answers),
+            // subscribe before looking at the backlog, and keep waiting.
+            AddressedWake::FeedClosed => {
+                airc = crate::commands::attached_airc(home).await?;
+                addressed = airc.addressed_feed(client.as_deref()).await?;
+            }
+            woke => break woke,
         }
     };
     let mut output = std::io::stderr().lock();
