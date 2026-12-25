@@ -193,6 +193,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "thiserror 1.0.69",
 ]
 
@@ -404,6 +405,7 @@ dependencies = [
  "async-trait",
  "base64",
  "bytes",
+ "ciborium",
  "dashmap",
  "ed25519-dalek",
  "fs2",
