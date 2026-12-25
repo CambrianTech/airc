@@ -89,6 +89,53 @@ its own seq. Verification covers `{event_id, channel, from, target, kind,
 correlation_id, headers, payload}`; `seq`/`occurred_at_ms` are owner-stamped and
 covered (if at all) by a separate owner signature.
 
+### 2.1 One message is parsed once, by its consumer (Joel, 2026-12-17)
+
+airc is a bus. It routes on numeric headers, forwards a handle to the bytes it was given, and never brings a body into
+memory as a structure. The one parse belongs to the consumer that needs the structure.
+
+**What already holds** (read at `5c97517e`): the router passes `Arc<Envelope>` with the payload as shared `Bytes`;
+`Kind` and `DeliveryClass` are enums; the IPC frame is a FlatBuffer, encoded once and shared by every listener
+(`airc-daemon/src/shared_frames.rs`).
+
+**What breaks it.** One JSON message from a peer, up to one listener:
+
+| Hop | Work on the body or headers | Where |
+|---|---|---|
+| peer frame in | whole frame parsed as JSON, body into a value tree | `airc-transport/src/lan_tcp/adapter/connection.rs` |
+| signature check | envelope encoded again, as CBOR, to get the signed bytes | `airc-protocol/src/canonical.rs` |
+| onto the bus | body written back to JSON bytes; every header string cloned | `airc-lib/src/router_bridge.rs` `bus_envelope_for_inbound` |
+| stored | body parsed again, to find a leading `@name`; one text row per header | `airc-bus/src/addressing.rs`, `bus_event_headers` |
+| fan-out | header names and values compared as strings | `airc-bus/src/subscriber_index.rs`, `airc-core/src/headers.rs` |
+| each client | body parsed again for every event it receives, wanted or not; headers cloned again | `airc-lib/src/daemon.rs` `project` |
+| event kind | body opened on every `Event` to see whether it is an identity card | same function |
+
+So the body is parsed three times and written twice before its consumer looks at it, and once more per further client.
+
+**Measured** on the M5's store, the newest 5,000 events, 2026-12-17: bodies 2.01 MB, headers 1.02 MB. Sixteen keys cover
+every header. Most values are ids or members of a small set, written as text: `airc.delivery_class` had one value in 2,108
+events. `airc.channel_name` repeats a name the channel id already identifies.
+
+**The shape.**
+
+1. *Headers are typed.* A key airc or a known consumer owns is a numeric `HeaderKey`; its value is a 16-byte id, an enum
+   number, or text only where the value is text. An open namespace keeps string keys for consumers airc does not know.
+   Filters compile to numbers, and the store keeps the key and value in the same form.
+2. *The sender states who is addressed.* A leading mention becomes a header written once by the sender, so the store never
+   opens a body.
+3. *A peer frame is the bus's own FlatBuffer.* The signature covers the sender's bytes as received. Checking it needs no
+   second encoding, and the bytes that were checked are the bytes that are stored and forwarded.
+4. *A client hands out the body as bytes.* `TranscriptEvent` decodes it when the consumer asks, and filters are applied in
+   the daemon, so an unwanted event costs its client nothing. An identity card is named by its kind, never
+   recognized by opening a body.
+
+Each step is a format change where it touches the wire or the store: the version goes up, every node updates, and the old
+form is deleted in the same change. Order: 4 (no format change), 2, 1, 3.
+
+**Gate.** A counting test sends one message from peer to consumer and asserts body parses = 1 and body writes = 1, the
+consumer's and the sender's own. A source check refuses a body parse in the bus, store, daemon or transport crates. Daemon
+CPU, allocation and store growth are read on a live node before and after each step.
+
 ## 3. The layers (the "good efficient server")
 
 ### 3.1 Router — hot path, in-memory, sub-µs
