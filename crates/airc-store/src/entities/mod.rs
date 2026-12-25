@@ -40,6 +40,7 @@ pub mod beacon_channel;
 pub mod bus_epoch;
 pub mod bus_event;
 pub mod bus_event_header;
+pub mod checkout_retirement;
 pub mod event;
 pub mod event_header;
 pub mod local_identity;

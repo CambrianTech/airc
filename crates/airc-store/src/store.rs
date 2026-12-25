@@ -10,6 +10,7 @@ use airc_core::{RoomId, TranscriptCursor, TranscriptEvent};
 use uuid::Uuid;
 
 use crate::beacon::StoredBeacon;
+use crate::checkout_retirement::{RetirementRecorded, StoredCheckoutRetirement};
 use crate::error::StoreError;
 use crate::local_identity::StoredLocalIdentity;
 use crate::machine_lease::{LeaseAcquire, StoredLease};
@@ -273,4 +274,19 @@ pub trait EventStore: crate::history_count::CountHistory + Send + Sync {
 
     /// The machine's leases, by resource, at most `limit` of them.
     async fn machine_leases(&self, limit: u64) -> Result<Vec<StoredLease>, StoreError>;
+
+    /// Record that the checkout `retirement.instance` was removed from this machine. Insert-only:
+    /// the same retirement reported twice is `Recorded`; an instance already recorded for another
+    /// repo or card is `Conflicting`, and the stored row stays. Rows are never updated or deleted.
+    async fn record_checkout_retirement(
+        &self,
+        retirement: StoredCheckoutRetirement,
+    ) -> Result<RetirementRecorded, StoreError>;
+
+    /// The retirement recorded for `instance`, if its checkout was retired here. `None` proves
+    /// nothing about the checkout: only a row is evidence.
+    async fn checkout_retirement(
+        &self,
+        instance: Uuid,
+    ) -> Result<Option<StoredCheckoutRetirement>, StoreError>;
 }

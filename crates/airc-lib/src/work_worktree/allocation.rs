@@ -1,6 +1,6 @@
 //! Worktree-private immutable allocation metadata, published with its creation anchor.
 use super::{creation_base, CREATION_BASE_REF};
-use airc_work::RepoId;
+use airc_work::{RepoId, WorkCardId};
 use std::path::Path;
 
 /// Worktree-private ref containing the JSON allocation blob.
@@ -14,6 +14,53 @@ pub struct AllocationEvidence {
     pub integration_base: Option<String>,
     pub start_ref: String,
     pub creation_sha: String,
+    /// What this checkout is, stamped once when it is created and carried by its evidence through
+    /// a re-claim, an adoption or a migration. `None`: a tree allocated before checkouts were
+    /// stamped. It is never stamped afterwards, so its retirement leaves no record and nothing is
+    /// reclaimed on its account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout: Option<Stamp>,
+}
+
+/// A checkout's stamp: its own identity and the card it was made for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Stamp {
+    /// A checkout made again at the same path is another instance.
+    pub instance: CheckoutInstance,
+    pub card: WorkCardId,
+}
+
+impl Stamp {
+    /// A new checkout's stamp.
+    pub(super) fn mint(card: WorkCardId) -> Self {
+        Self {
+            instance: CheckoutInstance(uuid::Uuid::now_v7()),
+            card,
+        }
+    }
+}
+
+/// One checkout's identity (see [`Stamp::instance`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct CheckoutInstance(uuid::Uuid);
+
+impl CheckoutInstance {
+    pub fn as_uuid(self) -> uuid::Uuid {
+        self.0
+    }
+}
+
+impl From<uuid::Uuid> for CheckoutInstance {
+    fn from(id: uuid::Uuid) -> Self {
+        Self(id)
+    }
+}
+
+impl std::fmt::Display for CheckoutInstance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
 }
 
 /// Legacy trees without an allocation record return `None`; never backfill from HEAD.

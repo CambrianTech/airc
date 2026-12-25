@@ -38,6 +38,7 @@ mod m20260723_000020_add_peer_trust_endpoints_peer;
 mod m20261029_000021_add_event_addressing;
 mod m20261029_000022_create_event_headers;
 mod m20261130_000023_create_machine_leases;
+mod m20261223_000024_create_checkout_retirements;
 
 pub struct Migrator;
 
@@ -68,6 +69,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261029_000021_add_event_addressing::Migration),
             Box::new(m20261029_000022_create_event_headers::Migration),
             Box::new(m20261130_000023_create_machine_leases::Migration),
+            Box::new(m20261223_000024_create_checkout_retirements::Migration),
         ]
     }
 }

@@ -82,6 +82,7 @@ mod queue_card_runtime;
 mod queue_card_staleness;
 mod registry_cli;
 mod registry_commands;
+mod retirement_record;
 mod route_cli;
 mod route_commands;
 mod route_proof_commands;
@@ -93,6 +94,7 @@ mod staleness;
 mod state_cli;
 mod state_commands;
 mod store_commands;
+mod terminal_retirement;
 #[cfg(test)]
 mod test_env;
 mod transport_cli;

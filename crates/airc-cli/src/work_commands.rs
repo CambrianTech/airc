@@ -688,6 +688,7 @@ pub(crate) async fn cleanup_card_worktree(
         let outcome =
             retire_under_lifecycle(airc, card_id, &resolve_worktree_path(&parent), &root, held)
                 .await?;
+        outcome.record.report(card_id);
         if let Some(retained) = outcome.retained_branch {
             return Err(retained.into());
         }
@@ -732,25 +733,24 @@ async fn retire_under_lifecycle(
             }
         },
     };
-    let terminal = airc
+    let found: Vec<airc_work::WorkCard> = airc
         .work_boards_in_subscribed_rooms()
         .await?
         .iter()
         .flat_map(|board| board.snapshot().cards)
-        .find(|card| card.card_id == card_id)
-        .is_some_and(|card| matches!(card.state, CardState::Merged | CardState::Closed));
-    if !terminal {
-        return Err(
-            format!("{card_id} is no longer Merged or Closed on the board; retained").into(),
-        );
-    }
-    // Blocking git and directory removal run on the blocking pool, never the daemon's runtime
-    // (Cormac on #1694); the lifecycle lock above is held until it returns.
-    let (path, root) = (path.to_path_buf(), root.to_path_buf());
-    Ok(
-        tokio::task::spawn_blocking(move || crate::worktree_retirement::retire(&path, &root))
-            .await??,
+        .filter(|card| card.card_id == card_id)
+        .collect();
+    // The lifecycle lock above is held until this returns: the board decision, the removal and
+    // the record are one step under it.
+    crate::terminal_retirement::retire(
+        airc_lib::checkout_retirement::ledger(airc),
+        card_id,
+        found,
+        path.to_path_buf(),
+        root.to_path_buf(),
+        now_ms(),
     )
+    .await
 }
 
 /// Spawn a sibling review card for `parent_id` if one doesn't already
@@ -1110,6 +1110,7 @@ pub(crate) async fn cleanup(
         match retire_under_lifecycle(airc, card_id, &c.path, &lease_root, None).await {
             Ok(outcome) => {
                 removed += 1;
+                outcome.record.report(card_id);
                 if let Some(retained) = outcome.retained_branch {
                     eprintln!("checkout removed {}: {retained}", c.path.display());
                     retained_branches += 1;

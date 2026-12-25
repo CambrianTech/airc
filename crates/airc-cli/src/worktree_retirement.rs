@@ -1,7 +1,7 @@
 //! Retire managed, terminal worktrees without losing their branch history.
 use std::path::Path;
 
-fn git(path: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn git(path: &Path, args: &[&str]) -> Result<String, String> {
     let out = airc_core::process::background("git")
         .arg("-C")
         .arg(path)
@@ -21,6 +21,9 @@ pub(crate) struct Retirement {
     /// The checkout was removed, but Git refused branch deletion. Preserve the
     /// diagnostic and recovery ref; this is partial completion, not a retryable checkout.
     pub(crate) retained_branch: Option<String>,
+    /// Whether the removal is on record in the machine's store. [`retire`] removes and leaves
+    /// this `NotAttempted`; the caller that holds the lifecycle lock writes the record and sets it.
+    pub(crate) record: crate::retirement_record::Record,
 }
 
 pub(crate) fn attached_branch(path: &Path) -> Result<Option<String>, String> {
@@ -193,6 +196,7 @@ fn retire_card_clone(path: &Path, mirror: &Path) -> Result<Retirement, String> {
     );
     Ok(Retirement {
         retained_branch: None,
+        record: crate::retirement_record::Record::NotAttempted,
     })
 }
 
@@ -240,7 +244,10 @@ fn retire_worktree(path: &Path) -> Result<Retirement, String> {
     if retained_branch.is_none() {
         println!("retired: {branch}; recovery: {recovery}");
     }
-    Ok(Retirement { retained_branch })
+    Ok(Retirement {
+        retained_branch,
+        record: crate::retirement_record::Record::NotAttempted,
+    })
 }
 
 /// Let `worktree remove` retire a worktree that initialized submodules. Git keeps
@@ -553,7 +560,6 @@ mod tests {
             }
         }
     }
-
     /// A citizen's card clone, shaped as `airc_lib::work_worktree::ensure_card_clone` makes it: a
     /// shared clone of airc's mirror (`<airc>/mirrors/...`) under the managed root, on its card
     /// branch, pushed to the mirror it tracks.

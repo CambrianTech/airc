@@ -61,7 +61,7 @@ igd-next = { version = "0.18", default-features = false, features = ["aio_tokio"
 tokio-stream = { version = "0.1", features = ["sync"] }
 rtc = "0.20.5"
 rtc-media = "0.20.5"
-uuid = { version = "1", features = ["v4", "v5"] }
+uuid = { version = "1", features = ["v4", "v5", "v7"] }
 webrtc = { version = "0.20.5", default-features = false, features = ["runtime-tokio"] }
 
 [features]
