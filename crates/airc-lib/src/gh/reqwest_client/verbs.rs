@@ -12,7 +12,7 @@ impl GhClient for ReqwestGhClient {
         let pr_resp = self
             .send_authed(reqwest::Method::GET, &pr_url, NO_BODY)
             .await?;
-        let pr_json: serde_json::Value = handle_response(pr_resp).await?;
+        let pr_json: serde_json::Value = self.decode(pr_resp).await?;
 
         let head_sha = pr_json
             .get("head")
@@ -49,7 +49,7 @@ impl GhClient for ReqwestGhClient {
             .await?;
         let status = resp.status();
         if !status.is_success() {
-            return Err(map_http_error_status(status, resp).await);
+            return Err(self.http_error_status(status, resp).await);
         }
         let created: PrCreateResponse = resp.json().await.map_err(map_reqwest_error)?;
         Ok(PrCreated {
@@ -86,7 +86,7 @@ impl GhClient for ReqwestGhClient {
                 stderr: resp.text().await.unwrap_or_default(),
             });
         }
-        Err(map_http_error_status(status, resp).await)
+        Err(self.http_error_status(status, resp).await)
     }
 
     async fn pr_edit_base(&self, args: PrEditBaseArgs) -> Result<(), GhError> {
@@ -101,7 +101,7 @@ impl GhClient for ReqwestGhClient {
         if resp.status().is_success() {
             Ok(())
         } else {
-            Err(map_http_error_status(resp.status(), resp).await)
+            Err(self.http_error_status(resp.status(), resp).await)
         }
     }
 
@@ -123,7 +123,7 @@ impl GhClient for ReqwestGhClient {
         let response = self
             .send_authed(reqwest::Method::GET, &url, NO_BODY)
             .await?;
-        let json: serde_json::Value = handle_response(response).await?;
+        let json: serde_json::Value = self.decode(response).await?;
         parse_issue_view(&serde_json::to_vec(&json)?)
     }
 
@@ -145,7 +145,7 @@ impl GhClient for ReqwestGhClient {
             .send_authed_accepting(reqwest::Method::GET, &url, DIFF_MEDIA_TYPE)
             .await?;
         if !response.status().is_success() {
-            return Err(map_http_error_status(response.status(), response).await);
+            return Err(self.http_error_status(response.status(), response).await);
         }
         response.text().await.map_err(map_reqwest_error)
     }
@@ -161,7 +161,7 @@ impl GhClient for ReqwestGhClient {
         let response = self
             .send_authed(reqwest::Method::POST, &url, Some(&body))
             .await?;
-        let created: HtmlUrl = decode(response).await?;
+        let created: HtmlUrl = self.decode(response).await?;
         Ok(PrCommented {
             url: created.html_url,
         })
@@ -173,7 +173,7 @@ impl GhClient for ReqwestGhClient {
         let response = self
             .send_authed(reqwest::Method::POST, &url, Some(&body))
             .await?;
-        let created: PrCreateResponse = decode(response).await?;
+        let created: PrCreateResponse = self.decode(response).await?;
         Ok(IssueCreated {
             number: created.number,
             url: created.html_url,
@@ -198,7 +198,7 @@ impl GhClient for ReqwestGhClient {
         let response = self
             .send_authed(reqwest::Method::GET, url.as_str(), NO_BODY)
             .await?;
-        let open: Vec<OpenPull> = decode(response).await?;
+        let open: Vec<OpenPull> = self.decode(response).await?;
         Ok(open.into_iter().next().map(|pull| PrSummary {
             number: pull.number,
             url: pull.html_url,

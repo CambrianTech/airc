@@ -84,8 +84,13 @@ async fn refresh_on_401_retries_once_with_fresh_token() {
         (200, r#"{"total_count":0,"check_runs":[]}"#),
     ])
     .await;
-    let resolver: TokenResolver =
-        std::sync::Arc::new(|| Ok("fresh-token-after-rotation".to_string()));
+    // what this also catches (Cormac on #1743, F1): a daemon spawned with GH_TOKEN re-reading the
+    // environment on a 401 gets the rotated-away token back; the refresh must read the credential
+    // store, so the environment answers with the stale token here.
+    let resolver: TokenResolver = std::sync::Arc::new(|source| match source {
+        TokenSource::CredentialStore => Ok("fresh-token-after-rotation".to_string()),
+        TokenSource::EnvironmentFirst => Ok("stale-token-expired".to_string()),
+    });
     let client =
         ReqwestGhClient::for_test_with_resolver(base, "stale-token-expired".to_string(), resolver)
             .expect("client builds");
@@ -132,7 +137,8 @@ async fn double_401_fails_loud_after_exactly_two_requests() {
         (401, r#"{"message":"Bad credentials"}"#),
     ])
     .await;
-    let resolver: TokenResolver = std::sync::Arc::new(|| Ok("sekrit-fresh-rejected".to_string()));
+    let resolver: TokenResolver =
+        std::sync::Arc::new(|_source| Ok("sekrit-fresh-rejected".to_string()));
     let client = ReqwestGhClient::for_test_with_resolver(
         base,
         "sekrit-stale-rejected".to_string(),
@@ -419,7 +425,7 @@ async fn a_401_retry_is_its_own_reserved_request() {
     .await;
     let dir = tempfile::tempdir().expect("tempdir");
     let budget = crate::gh::governor::GhBudget::at(dir.path());
-    let resolver: TokenResolver = std::sync::Arc::new(|| Ok("fresh-token".to_string()));
+    let resolver: TokenResolver = std::sync::Arc::new(|_source| Ok("fresh-token".to_string()));
     let mut client = ReqwestGhClient::for_test_with_resolver(base, "stale-token".into(), resolver)
         .expect("client");
     client.meter = GhMeter::new(budget.clone(), GhClass::Interactive);
@@ -538,4 +544,190 @@ async fn a_redirect_off_the_api_origin_is_refused_and_never_sent() {
         other => panic!("test: expected RedirectRefused, got {other:?}"),
     }
     assert_eq!(join_server(server).await.len(), 1);
+}
+
+mod gists {
+    use super::*;
+    use airc_transport::{GistClient, GistError, GistRead};
+
+    // what this catches: the registry reading another tool's gists, or losing the `updated_at`
+    // its read cache keys on. One authenticated list request; only the matching description.
+    #[tokio::test]
+    async fn the_list_keeps_only_the_description_and_carries_updated_at() {
+        let (base, server) = scripted_server(vec![(
+            200,
+            r#"[{"id":"a","description":"airc-account-mesh-registry","updated_at":"2026-12-16T01:00:00Z","files":{"airc-account-mesh-registry.m5.json":{}}},
+                {"id":"b","description":"someone's notes","updated_at":"2026-12-16T02:00:00Z","files":{"notes.md":{}}}]"#,
+        )])
+        .await;
+        let client = ReqwestGhClient::for_test(base, "fixture-token".into()).unwrap();
+        let listed = client
+            .described("airc-account-mesh-registry")
+            .await
+            .unwrap();
+        assert_eq!(
+            listed,
+            vec![airc_transport::DescribedGist {
+                id: "a".into(),
+                filename: "airc-account-mesh-registry.m5.json".into(),
+                updated_at: "2026-12-16T01:00:00Z".into(),
+            }]
+        );
+        let requests = join_server(server).await;
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].starts_with("GET /gists?per_page=100 "),
+            "{}",
+            requests[0]
+        );
+        assert!(requests[0]
+            .to_lowercase()
+            .contains("authorization: bearer fixture-token"));
+    }
+
+    // what this catches: a deleted gist read as a failure (the registry would keep a dead
+    // sentinel) or a write to it reported as anything but Gone (it would never recreate).
+    #[tokio::test]
+    async fn a_404_is_gone_for_reads_and_writes() {
+        let (base, server) = scripted_server(vec![
+            (404, r#"{"message":"Not Found"}"#),
+            (
+                200,
+                r#"{"files":{"f.json":{"content":"{}","truncated":false}}}"#,
+            ),
+            (404, r#"{"message":"Not Found"}"#),
+            (404, r#"{"message":"Not Found"}"#),
+        ])
+        .await;
+        let client = ReqwestGhClient::for_test(base, "fixture-token".into()).unwrap();
+        assert_eq!(client.read("dead").await.unwrap(), GistRead::Gone);
+        assert!(matches!(
+            client.read("live").await,
+            Ok(GistRead::Found { .. })
+        ));
+        match client.write_file("live", "f.json", "{\"v\":2}").await {
+            Err(GistError::Gone { id }) => assert_eq!(id, "live"),
+            other => panic!("test: expected Gone, got {other:?}"),
+        }
+        // A write to a gist this client has not read learns its files first; gone there is Gone.
+        match client.write_file("dead", "f.json", "{}").await {
+            Err(GistError::Gone { id }) => assert_eq!(id, "dead"),
+            other => panic!("test: expected Gone, got {other:?}"),
+        }
+        let requests = join_server(server).await;
+        assert!(
+            requests[2].starts_with("PATCH /gists/live "),
+            "{}",
+            requests[2]
+        );
+        assert!(
+            requests[2].contains(r#""f.json":{"content":"{\"v\":2}"}"#),
+            "{}",
+            requests[2]
+        );
+        assert!(
+            requests[3].starts_with("GET /gists/dead "),
+            "{}",
+            requests[3]
+        );
+    }
+
+    // what this catches: a document GitHub cut at 1 MB read short and merged as if whole, or
+    // refused as an error that fails every reader of the account (Cormac on #1743, F3).
+    #[tokio::test]
+    async fn a_truncated_file_reads_oversized_never_short() {
+        let (base, server) = scripted_server(vec![(
+            200,
+            r#"{"files":{"big.json":{"content":"{\"peers\":[","truncated":true}}}"#,
+        )])
+        .await;
+        let client = ReqwestGhClient::for_test(base, "fixture-token".into()).unwrap();
+        match client.read("big").await {
+            Ok(GistRead::Partial { filenames }) => assert_eq!(filenames, vec!["big.json"]),
+            other => panic!("test: expected Partial, got {other:?}"),
+        }
+        join_server(server).await;
+    }
+
+    // what this catches: a document read from parts out of order or short, and a rewrite that
+    // leaves the previous version's parts behind (the gist grows, a reader meets two part sets).
+    #[tokio::test]
+    async fn a_parted_document_reads_joined_and_a_rewrite_deletes_its_old_parts() {
+        let (base, server) = scripted_server(vec![
+            (
+                200,
+                r#"{"files":{"r.json.part-2-of-2":{"content":"bc","truncated":false},"r.json.part-1-of-2":{"content":"a","truncated":false}}}"#,
+            ),
+            (200, "{}"),
+        ])
+        .await;
+        let client = ReqwestGhClient::for_test(base, "fixture-token".into()).unwrap();
+        match client.read("g").await {
+            Ok(GistRead::Found { files }) => assert_eq!(files["r.json"], "abc"),
+            other => panic!("test: expected the joined document, got {other:?}"),
+        }
+        client
+            .write_file("g", "r.json", "{}")
+            .await
+            .expect("rewrite");
+        let requests = join_server(server).await;
+        assert_eq!(requests.len(), 2, "the rewrite needs no second read");
+        let patch = &requests[1];
+        assert!(patch.contains(r#""r.json":{"content":"{}"}"#), "{patch}");
+        assert!(patch.contains(r#""r.json.part-1-of-2":null"#), "{patch}");
+        assert!(patch.contains(r#""r.json.part-2-of-2":null"#), "{patch}");
+    }
+
+    // what this catches (Cormac on #1743, F2): a secondary-limit 403 that carries neither
+    // retry-after nor a spent primary count arming nothing, so the next tick fires at once.
+    #[tokio::test]
+    async fn a_secondary_limit_without_retry_after_holds_the_next_request() {
+        let (base, server) = scripted_server_with_headers(vec![(
+            403,
+            "x-ratelimit-remaining: 4321\r\nx-ratelimit-reset: 9999999999\r\n".to_string(),
+            r#"{"message":"You have exceeded a secondary rate limit. Please wait a few minutes before you try again."}"#
+                .to_string(),
+        )])
+        .await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (client, _) = metered_client(base, dir.path());
+        assert!(matches!(
+            client.read("a").await,
+            Err(GistError::Throttled { .. })
+        ));
+        match client.read("a").await {
+            Err(GistError::Throttled {
+                retry_after_secs, ..
+            }) => assert!(retry_after_secs > 0, "held by the secondary limit"),
+            other => panic!("test: expected a held request, got {other:?}"),
+        }
+        join_server(server).await;
+    }
+
+    // what this catches: gist requests paced by anything but GitHub's own count. A response
+    // that spends the limit arms the shared backoff from its headers; the next gist request is
+    // Throttled with that wait and never leaves the machine.
+    #[tokio::test]
+    async fn a_spent_limit_throttles_the_next_gist_request_without_sending_it() {
+        let (base, server) = scripted_server_with_headers(vec![(
+            200,
+            SPENT.to_string(),
+            r#"{"files":{"a.json":{"content":"{}","truncated":false}}}"#.to_string(),
+        )])
+        .await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (client, _) = metered_client(base, dir.path());
+        assert!(matches!(client.read("a").await, Ok(GistRead::Found { .. })));
+        match client.read("a").await {
+            Err(GistError::Throttled {
+                retry_after_secs, ..
+            }) => assert!(retry_after_secs > 0, "the wait GitHub's reset implies"),
+            other => panic!("test: expected Throttled, got {other:?}"),
+        }
+        assert_eq!(
+            join_server(server).await.len(),
+            1,
+            "the held read was never sent"
+        );
+    }
 }

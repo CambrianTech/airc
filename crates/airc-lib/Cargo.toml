@@ -73,6 +73,8 @@ webrtc = { version = "0.20.5", default-features = false, features = ["runtime-to
 mock = ["tokio/net", "tokio/io-util"]
 
 [dev-dependencies]
+# MemoryGists: the gist contract in memory, for the registry and invite stores' tests.
+airc-transport = { path = "../airc-transport", features = ["test-fixtures"] }
 # Test binaries may open stores without installing a write admission.
 airc-store = { path = "../airc-store", features = ["test-fixtures"] }
 airc-work = { path = "../airc-work", features = ["test-fixtures"] }

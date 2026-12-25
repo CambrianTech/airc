@@ -30,6 +30,10 @@ x509-parser = "0.18"
 bytes = "1"  # the datachannel send API takes BytesMut
 webrtc = { version = "0.20.5", default-features = false, features = ["runtime-tokio"] }
 
+[features]
+# The in-memory gist contract (MemoryGists) for downstream crates' tests.
+test-fixtures = []
+
 [dev-dependencies]
 tempfile = "3"
 tokio = { version = "1", features = ["test-util", "macros", "rt-multi-thread"] }

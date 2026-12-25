@@ -167,16 +167,16 @@ pub use external_identity::{
     HEADER_BRIDGE_HANDLE, HEADER_BRIDGE_SOURCE,
 };
 pub use gh::account_registry::{
-    account_registry_block, classify_registry_gc, gh_auth_ready, gh_auth_ready_with_token,
-    re_resolve_gh_token, writer_filename, writer_key, AccountRegistryBlock, GcAction, GcReport,
-    GcVerdict, GhAccountRegistryStore, GhTokenOverride, AIRC_DISABLE_ACCOUNT_REGISTRY_ENV,
-    GH_AUTH_READY_TIMEOUT,
+    account_registry_block, classify_registry_gc, writer_filename, writer_key,
+    AccountRegistryBlock, GcAction, GcReport, GcVerdict, GhAccountRegistryStore,
+    AIRC_DISABLE_ACCOUNT_REGISTRY_ENV,
 };
 pub use gh::client::{
     parse_pr_url, parse_pr_view, GhCheck, GhClient, GhError, MergeReceipt, PrCreateArgs, PrCreated,
     PrEditBaseArgs, PrMergeArgs, PrView, PrViewArgs,
 };
 pub use gh::governor::{GhBudget, Reservation};
+pub use gh::reqwest_client::account_gists;
 pub use join_context::{JoinContext, GENERAL_CHANNEL};
 pub use lan::{
     is_tailscale_ipv4, lan_advertise_rejection, stable_lan_port, tailscale_advertise_rejection,

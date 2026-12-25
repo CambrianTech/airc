@@ -147,22 +147,14 @@ pub async fn run_sync(
     // home's events.sqlite — the same DB the daemon's store uses.
     let db_path = machine_account_home(home).join("events.sqlite");
     let event_store = Arc::new(airc_store::SqliteEventStore::open_path(&db_path).await?);
-    let store = GhAccountRegistryStore::new(event_store, home);
-    let gate = RegistryRefreshGate::GhAuth {
-        // Honor the operator's AIRC_GH_BIN here too (card 1f2cbffa):
-        // the store's `new()` already reads it, but the gate used to
-        // probe bare `gh` — an override pointing at a different gh
-        // would pass/fail the gate against the WRONG binary. `None`
-        // token slot: a manual sync runs in the operator's live
-        // session, where env/keyring are already current.
-        gh_bin: crate::commands::gh_bin_override(),
+    let store = GhAccountRegistryStore::new(event_store, home, airc_lib::account_gists()?);
+    let gate = RegistryRefreshGate::Hermetic {
         scope_home: home.to_path_buf(),
-        token_override: None,
     };
 
     // Gate FIRST (hermetic, then gh-auth): a blocked scope must hear
     // the gate's reason, not an endpoint refusal it can't act on.
-    if let Some(block) = gate.block().await {
+    if let Some(block) = gate.block() {
         print_gate_skip("sync", &block);
         return Ok(());
     }
@@ -236,14 +228,6 @@ fn print_gate_skip(verb: &str, block: &GateBlock) {
         GateBlock::Hermetic(reason) => {
             println!("registry {verb} REFUSED (hermetic gate): {reason}");
         }
-        GateBlock::GhNotReady => {
-            println!(
-                "registry {verb} skipped: `gh` is not authenticated. The account-mesh \
-                 rendezvous is the same-account gist transport — sign in with `gh auth \
-                 login` to enable zero-touch cross-machine discovery. (This is optional, \
-                 like every airc transport; LAN/relay/Reticulum paths are unaffected.)"
-            );
-        }
     }
 }
 
@@ -253,13 +237,11 @@ fn print_gate_skip(verb: &str, block: &GateBlock) {
 pub async fn run_gc(home: &Path, apply: bool) -> Result<(), Box<dyn std::error::Error>> {
     let db_path = machine_account_home(home).join("events.sqlite");
     let event_store = Arc::new(airc_store::SqliteEventStore::open_path(&db_path).await?);
-    let store = GhAccountRegistryStore::new(event_store, home);
-    let gate = RegistryRefreshGate::GhAuth {
-        gh_bin: crate::commands::gh_bin_override(),
+    let store = GhAccountRegistryStore::new(event_store, home, airc_lib::account_gists()?);
+    let gate = RegistryRefreshGate::Hermetic {
         scope_home: home.to_path_buf(),
-        token_override: None,
     };
-    if let Some(block) = gate.block().await {
+    if let Some(block) = gate.block() {
         print_gate_skip("gc", &block);
         return Ok(());
     }

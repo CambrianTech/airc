@@ -26,6 +26,9 @@ use crate::subscriptions::{ChannelName, MeshIdentity};
 use crate::time;
 use crate::Airc;
 
+mod error;
+pub use error::AccountRegistryError;
+
 pub const ACCOUNT_REGISTRY_SCHEMA_VERSION: u16 = 1;
 
 /// Temp-rooted scope-home detection (#1150). The definition moved to
@@ -393,70 +396,6 @@ impl AccountPeerBeacon {
         )
     }
 }
-
-#[derive(Debug)]
-pub enum AccountRegistryError {
-    SchemaVersionMismatch {
-        found: u16,
-        expected: u16,
-    },
-    PeerMismatch {
-        presence_peer_id: airc_core::PeerId,
-        spec_peer_id: airc_core::PeerId,
-    },
-    Adapter(String),
-    /// The gh request governor refused this call: the 60s window is full
-    /// (or GitHub's own backoff is active). Carries the governor's own
-    /// answer to "when may I try again?" as DATA rather than prose, so
-    /// the refresh loop can actually WAIT it out.
-    ///
-    /// Before this existed the denial was formatted into `Adapter`'s
-    /// string, logged, and the loop came back on its normal cadence —
-    /// re-attempting inside a window it had just been told was closed.
-    /// Measured on the M5 2026-08-04: 4,951 denials in a single daemon
-    /// log while the account registry (how peers FIND each other) stayed
-    /// starved. Advisory backoff is not backoff.
-    RateLimited {
-        retry_after_secs: u64,
-        /// The governor's own reason — WHICH gate refused (shared backoff vs the
-        /// 60s window) with its numbers (count/limit). Before 2026-09-14 this was
-        /// logged at debug and dropped from the error, so a node whose registry
-        /// publish failed on every call for hours ("budget exhausted") could not be
-        /// checked against `airc gh doctor` (which read 8/30 at the same moment).
-        reason: String,
-    },
-}
-
-impl std::fmt::Display for AccountRegistryError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::SchemaVersionMismatch { found, expected } => {
-                write!(
-                    f,
-                    "account registry schema version {found}, expected {expected}"
-                )
-            }
-            Self::PeerMismatch {
-                presence_peer_id,
-                spec_peer_id,
-            } => write!(
-                f,
-                "account registry peer mismatch: presence {presence_peer_id} vs spec {spec_peer_id}"
-            ),
-            Self::Adapter(error) => write!(f, "account registry adapter: {error}"),
-            Self::RateLimited {
-                retry_after_secs,
-                reason,
-            } => write!(
-                f,
-                "gh governor refused this Registry call ({reason}); it asks for \
-                 {retry_after_secs}s before the next one"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for AccountRegistryError {}
 
 #[async_trait]
 pub trait AccountRegistryStore: Send + Sync {

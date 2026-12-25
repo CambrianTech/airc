@@ -54,7 +54,19 @@ fn rate_limit_headers(response: &reqwest::Response) -> String {
 /// resolution chain so "stale cached token → fresh resolved token" is
 /// observable without racy env mutation. Never compiled into production.
 #[cfg(any(test, feature = "mock"))]
-type TokenResolver = std::sync::Arc<dyn Fn() -> Result<String, GhError> + Send + Sync>;
+type TokenResolver = std::sync::Arc<dyn Fn(TokenSource) -> Result<String, GhError> + Send + Sync>;
+
+/// Where a token is read from. A daemon is spawned with the token it was handed in `GH_TOKEN`, so
+/// once that token is rotated the environment only ever returns the stale copy: a 401 must read
+/// the credential store instead, or the registry stays dead until restart (Cormac on #1743).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenSource {
+    /// First resolution: `GH_TOKEN`, then `GITHUB_TOKEN`, then `gh auth token`.
+    EnvironmentFirst,
+    /// After a 401: `gh auth token` with both variables removed from its environment, so gh reads
+    /// its own credential store rather than echoing the rejected token back.
+    CredentialStore,
+}
 
 /// Direct-HTTP [`GhClient`] backed by `reqwest`. One shared `reqwest::Client`
 /// across calls so the TCP+TLS handshake amortises — that's where the
@@ -74,6 +86,9 @@ pub struct ReqwestGhClient {
     api_base: String,
     /// Reserves each request in the account budget and hears each response's rate-limit headers.
     meter: GhMeter,
+    /// The file names each gist held when this client last read or wrote it, so rewriting a
+    /// document deletes its stale parts without another read (`reqwest_client/gists.rs`).
+    gist_files: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>>,
     #[cfg(any(test, feature = "mock"))]
     test_resolver: Option<TokenResolver>,
 }
@@ -122,6 +137,7 @@ impl ReqwestGhClient {
             token: std::sync::Arc::new(std::sync::RwLock::new(None)),
             api_base: "https://api.github.com".to_string(),
             meter,
+            gist_files: std::sync::Arc::default(),
             #[cfg(any(test, feature = "mock"))]
             test_resolver: None,
         })
@@ -197,24 +213,28 @@ impl ReqwestGhClient {
     /// copy `gh auth token` reads usually outlives a rotated env copy,
     /// so the re-spawn is the part that actually rescues a long-lived
     /// daemon.
-    async fn resolve_token_uncached(&self) -> Result<String, GhError> {
+    async fn resolve_token_uncached(&self, source: TokenSource) -> Result<String, GhError> {
         #[cfg(any(test, feature = "mock"))]
         if let Some(resolver) = &self.test_resolver {
-            return resolver();
+            return resolver(source);
         }
-        for var in ["GH_TOKEN", "GITHUB_TOKEN"] {
-            if let Ok(env) = std::env::var(var) {
-                if !env.is_empty() {
-                    return Ok(env);
+        if source == TokenSource::EnvironmentFirst {
+            for var in ["GH_TOKEN", "GITHUB_TOKEN"] {
+                if let Ok(env) = std::env::var(var) {
+                    if !env.is_empty() {
+                        return Ok(env);
+                    }
                 }
             }
         }
-        // gh-auth-token spawn. Same shape as ShellGhClient's subprocess
-        // pattern; this is the only gh process spawn we do.
+        // gh-auth-token spawn: the only gh process this client starts. gh itself prints GH_TOKEN
+        // when it is set, so both variables are removed and gh answers from its credential store.
         let output = Command::from(airc_core::process::background(
             airc_core::gh_executable::resolve(),
         ))
         .args(["auth", "token"])
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
         .output()
         .await
         .map_err(map_spawn_error)?;
@@ -238,7 +258,9 @@ impl ReqwestGhClient {
         if let Some(token) = self.cached_token() {
             return Ok(token);
         }
-        let token = self.resolve_token_uncached().await?;
+        let token = self
+            .resolve_token_uncached(TokenSource::EnvironmentFirst)
+            .await?;
         self.store_token(token.clone());
         Ok(token)
     }
@@ -248,7 +270,9 @@ impl ReqwestGhClient {
     /// resolution failure here propagates loudly — there is no silent
     /// fallback to the shell backend.
     async fn refresh_token(&self) -> Result<String, GhError> {
-        let token = self.resolve_token_uncached().await?;
+        let token = self
+            .resolve_token_uncached(TokenSource::CredentialStore)
+            .await?;
         self.store_token(token.clone());
         Ok(token)
     }
@@ -377,6 +401,34 @@ impl ReqwestGhClient {
         Ok(next)
     }
 
+    /// Map a non-2xx response to its typed error. A rate-limit refusal also reaches the budget:
+    /// a secondary-limit 403 carries neither `retry-after` nor a spent primary count, so its
+    /// headers alone arm nothing, and the next request would go out at once (Cormac on #1743,
+    /// F2). Its body names the limit, which the budget turns into GitHub's documented wait.
+    async fn http_error_status(
+        &self,
+        status: reqwest::StatusCode,
+        response: reqwest::Response,
+    ) -> GhError {
+        let error = map_http_error_status(status, response).await;
+        if let GhError::RateLimited { stderr } = &error {
+            self.meter.note(stderr);
+        }
+        error
+    }
+
+    /// Decode a 2xx JSON response as `T`; any other status is the typed HTTP error.
+    async fn decode<T: serde::de::DeserializeOwned>(
+        &self,
+        response: reqwest::Response,
+    ) -> Result<T, GhError> {
+        let status = response.status();
+        if !status.is_success() {
+            return Err(self.http_error_status(status, response).await);
+        }
+        response.json::<T>().await.map_err(map_reqwest_error)
+    }
+
     async fn send_authed_as<B>(
         &self,
         method: reqwest::Method,
@@ -437,7 +489,7 @@ impl ReqwestGhClient {
                 .send_authed(reqwest::Method::GET, &url, NO_BODY)
                 .await?;
             if !response.status().is_success() {
-                return Err(map_http_error_status(response.status(), response).await);
+                return Err(self.http_error_status(response.status(), response).await);
             }
             let bytes = response.bytes().await.map_err(map_reqwest_error)?;
             let decoded: CheckRunsPage = serde_json::from_slice(&bytes)?;
@@ -509,27 +561,6 @@ struct PullBase {
     r#ref: String,
 }
 
-/// Decode a 2xx JSON response as `T`; any other status is the typed HTTP error.
-async fn decode<T: serde::de::DeserializeOwned>(response: reqwest::Response) -> Result<T, GhError> {
-    let status = response.status();
-    if !status.is_success() {
-        return Err(map_http_error_status(status, response).await);
-    }
-    response.json::<T>().await.map_err(map_reqwest_error)
-}
-
-/// Decode a 2xx JSON response into a serde_json::Value (the pr_view
-/// shape is two endpoints; we project them into PrView at the call site).
-async fn handle_response(resp: reqwest::Response) -> Result<serde_json::Value, GhError> {
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(map_http_error_status(status, resp).await);
-    }
-    resp.json::<serde_json::Value>()
-        .await
-        .map_err(map_reqwest_error)
-}
-
 /// Map a reqwest error into the typed GhError surface. Errors here
 /// look like the gh-subprocess errors so callers don't have to
 /// pattern-match on backend identity.
@@ -573,6 +604,10 @@ async fn map_http_error_status(status: reqwest::StatusCode, resp: reqwest::Respo
 
 #[path = "reqwest_client/verbs.rs"]
 mod verbs;
+
+#[path = "reqwest_client/gists.rs"]
+mod gists;
+pub use gists::account_gists;
 
 #[cfg(test)]
 #[path = "reqwest_client/tests.rs"]
