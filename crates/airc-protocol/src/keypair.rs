@@ -23,7 +23,7 @@ use rand::{rngs::OsRng, RngCore};
 
 use airc_core::PeerId;
 
-use crate::canonical::{canonical_signed_bytes, CanonicalError};
+use crate::canonical::{canonical_signed_bytes, pubkey_hash_bytes, CanonicalError};
 use crate::envelope::Envelope;
 use crate::signature::Signature;
 
@@ -128,13 +128,17 @@ impl PeerKeypair {
     ///
     /// The signature covers every envelope field EXCEPT the
     /// signature itself (see `canonical::canonical_signed_bytes`).
+    /// Step 1b: pubkey_hash is also included so the signature commits
+    /// to a specific keypair, preventing facet substitution on
+    /// multi-key machines.
     pub fn sign_envelope(
         &self,
         envelope: &Envelope,
         signer: PeerId,
         key_id: u32,
     ) -> Result<Signature, CanonicalError> {
-        let bytes = canonical_signed_bytes(envelope)?;
+        let pubkey_hash = pubkey_hash_bytes(&self.public_bytes());
+        let bytes = canonical_signed_bytes(envelope, &pubkey_hash)?;
         let sig = self.signing.sign(&bytes);
         Ok(Signature::Ed25519 {
             signer,
