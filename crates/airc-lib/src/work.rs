@@ -2,8 +2,8 @@
 
 use crate::time::now_ms;
 use crate::work_board_cache::{
-    cursor_strictly_before, zero_transcript_cursor, CachedProjection, ProjectionCache,
-    WorkBoardCacheSource,
+    cursor_strictly_before, snapshot_holds_at_tip, zero_transcript_cursor, CachedProjection,
+    ProjectionCache, WorkBoardCacheSource,
 };
 use crate::{Airc, AircError, Room};
 use airc_core::EventId;
@@ -1210,13 +1210,18 @@ impl Airc {
             .await?;
 
         let Some(first) = new_transcripts.first() else {
-            // Nothing strictly after the cached cursor. That is only
-            // consistent with the log if the cursor IS the room tip;
-            // anything else (rewound / wiped store, foreign cursor)
-            // means the snapshot describes a log that no longer
-            // exists — rebuild, never serve it.
+            // Nothing strictly after the cached cursor. The snapshot is
+            // still the log's state when the cursor is the room tip, or
+            // when the tip is AFTER it: an event landed between the two
+            // reads (the next read folds it in) or the since-read does not
+            // carry that kind. Only a tip that is missing or before the
+            // cursor (rewound / wiped store) means the snapshot describes a
+            // log that no longer exists — rebuild, never serve it. Treating
+            // a newer tip as a rewind replayed the whole room from event
+            // zero on most reads of a busy room (the M5's core, 2026-12-12:
+            // 246 rebuilds in the newest 3 MB of its stderr).
             let tip = self.room_latest_cursor(room).await?;
-            if tip.as_ref() == Some(&cache.cursor) {
+            if snapshot_holds_at_tip(&cache.cursor, tip.as_ref()) {
                 return Ok(Some(cache.projection));
             }
             eprintln!(
