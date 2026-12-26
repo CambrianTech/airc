@@ -20,6 +20,10 @@ airc-core = { path = "../airc-core" }
 # `airc_bus::DurableSink`, so `airc-store -> airc-bus` is the correct
 # dependency direction; airc-bus must NOT depend on airc-store.
 airc-bus = { path = "../airc-bus" }
+# The moved `before_serving` lifecycle owner emits its both-outcome diagnostics from here
+# (Fable's item 1 on #1724): the daemon and every Airc constructor reach the one owner,
+# and a compaction that fails is said, never dropped.
+airc-diagnostics = { path = "../airc-diagnostics" }
 async-trait = "0.1"
 base64 = "0.22"
 bytes = "1"

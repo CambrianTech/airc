@@ -692,10 +692,18 @@ impl Airc {
 
         let store_path = home.join(EVENTS_DB_FILENAME);
         let home_store = Arc::new(SqliteEventStore::open_path(&store_path).await?);
+        // The resident's event store reaches the same one-owner lifecycle compaction as the
+        // daemon's machine store — before its background drain admits the first write (Fable on
+        // #1724): open_path deliberately stays plain, so a short CLI open never rebuilds against
+        // a live writer in another process.
+        airc_store::store_compaction::before_serving(&home_store).await;
         drain_in_background(&home_store, &store_path);
         let store: Arc<dyn EventStore> = home_store;
         let coordinator_store_path = wire_root.join(EVENTS_DB_FILENAME);
-        let coordinator = Arc::new(SqliteEventStore::open_path(&coordinator_store_path).await?);
+        let coordinator = SqliteEventStore::open_path(&coordinator_store_path).await?;
+        // Same lineage file opened at the same site: the same lifecycle point covers it.
+        airc_store::store_compaction::before_serving(&coordinator).await;
+        let coordinator = Arc::new(coordinator);
         drain_in_background(&coordinator, &coordinator_store_path);
         let coordinator_store: Arc<dyn EventStore> = coordinator;
 
