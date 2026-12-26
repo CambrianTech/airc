@@ -1625,7 +1625,7 @@ pub async fn run_daemon(
     // bridge's unknown-channel heal reads the account-registry CACHE
     // (a concrete SqliteAccountRegistryStore over this same file).
     let machine_store = Arc::new(SqliteEventStore::open_path(&db_path).await?);
-    airc_daemon::store_compaction::before_serving(&machine_store).await;
+    airc_store::store_compaction::before_serving(&machine_store).await;
     let coordinator_store: Arc<dyn EventStore> = machine_store.clone();
     let state = Arc::new(
         DaemonState::build(
