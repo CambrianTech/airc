@@ -101,8 +101,6 @@ pub(super) fn drain_stdin(runtime: &HookRuntime) -> Result<HookInput, Box<dyn st
     #[derive(Deserialize)]
     struct RawInput {
         session_id: Option<String>,
-        #[serde(default)]
-        stop_hook_active: bool,
     }
     if !raw.trim_start().starts_with('{') {
         return Err(format!("{} hook stdin must be a JSON object", runtime.name).into());
@@ -113,16 +111,13 @@ pub(super) fn drain_stdin(runtime: &HookRuntime) -> Result<HookInput, Box<dyn st
             .session_id
             .filter(|session| !session.trim().is_empty())
             .map(|session| format!("{}{session}", runtime.session_prefix)),
-        stop_hook_active: input.stop_hook_active,
     })
 }
 
-/// What a runtime's hook stdin names: the session's client id, and (on a `Stop`) whether this
-/// stop already follows one the hook held.
+/// What a runtime's hook stdin names: the session's client id.
 #[derive(Debug, Default)]
 pub(super) struct HookInput {
     pub(super) session: Option<String>,
-    pub(super) stop_hook_active: bool,
 }
 
 /// A `Stop` hook's answer that keeps the agent working, with why (Claude Code's `decision: block`).

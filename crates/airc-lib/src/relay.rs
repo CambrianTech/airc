@@ -26,12 +26,18 @@ impl Airc {
         relay_peer: PeerId,
     ) -> Result<(), AircError> {
         {
-            let guard = self.inner.relay.lock().await;
-            if guard.is_some() {
-                drop(guard);
-                self.ensure_relay_subscriber().await?;
-                self.upsert_relay_health(relay_addr, relay_peer)?;
-                return Ok(());
+            let mut guard = self.inner.relay.lock().await;
+            let held = guard.as_ref().cloned();
+            if let Some(held) = held {
+                if held.is_connected().await {
+                    drop(guard);
+                    self.ensure_relay_subscriber().await?;
+                    self.upsert_relay_health(relay_addr, relay_peer)?;
+                    return Ok(());
+                }
+                // Closed since it was stored: dial a fresh link below instead of keeping one
+                // every send is refused by.
+                *guard = None;
             }
         }
 

@@ -40,6 +40,8 @@ impl ShownScope<SubmissionId> for WorkCard {
 
 #[cfg(test)]
 mod tests {
+    use std::str::FromStr;
+
     use airc_core::shown_id::Shown;
 
     use crate::event::{CardCreated, ClaimOrigin, WorkCardClaimed, WorkEvent};
@@ -88,8 +90,8 @@ mod tests {
             .unwrap();
         let board = projection.snapshot();
 
-        let card = |raw: &str| Shown::<WorkCardId>::try_from(raw).unwrap();
-        let claim_shown = Shown::<ClaimId>::try_from(&*claim.shown()).unwrap();
+        let card = |raw: &str| Shown::<WorkCardId>::from_str(raw).unwrap();
+        let claim_shown = Shown::<ClaimId>::from_str(&claim.shown()).unwrap();
         assert_eq!(card(&held.shown()).resolve_in(&board), Ok(held));
         assert_eq!(card(&open.shown()).resolve_in(&board), Ok(open));
         assert_eq!(

@@ -556,9 +556,7 @@ mod tests {
         assert_eq!((count.count, count.settlement), (1, Settlement::Unsettled));
         let bus = sink
             .page_matching(
-                room,
-                bus_origin,
-                bus_through,
+                airc_bus::HistoryRange::new(room, bus_origin, bus_through),
                 HistoryMatch::headers(&keyed),
                 10,
                 true,
@@ -615,9 +613,7 @@ mod tests {
         assert_eq!((count.count, count.settlement), (1, Settlement::Settled));
         let bus = sink
             .page_matching(
-                room,
-                bus_origin,
-                bus_through,
+                airc_bus::HistoryRange::new(room, bus_origin, bus_through),
                 HistoryMatch::headers(&keyed),
                 10,
                 true,
@@ -630,7 +626,11 @@ mod tests {
             "the sink shares the file's settlement"
         );
         let bus_count = sink
-            .count_matching(room, bus_origin, bus_through, &keyed, None)
+            .count_matching(
+                airc_bus::HistoryRange::new(room, bus_origin, bus_through),
+                &keyed,
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(

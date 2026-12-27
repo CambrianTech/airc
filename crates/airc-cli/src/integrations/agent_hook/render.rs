@@ -2,6 +2,7 @@
 //! history summary. Runtime-neutral; the only runtime fact a line names is the
 //! verb a reader continues with.
 
+pub(crate) use crate::event_render::original_time;
 use airc_core::{Body, MentionTarget, TranscriptEvent};
 use airc_lib::HistorySummary;
 
@@ -20,17 +21,9 @@ pub(super) const DIGEST_BODY_BYTES: usize = 4096;
 
 /// Peer correspondence, as opposed to work-queue churn and liveness beats.
 pub(super) fn is_correspondence(event: &TranscriptEvent) -> bool {
-    !is_work_queue_event(event) && !is_routine_liveness_event(event)
-}
-
-/// An event's original time, to the minute in UTC. A line that shows an event
-/// carries this so old history can never read as new (card ba22c72c).
-pub(crate) fn original_time(occurred_at_ms: u64) -> String {
-    i64::try_from(occurred_at_ms)
-        .ok()
-        .and_then(chrono::DateTime::from_timestamp_millis)
-        .map(|at| at.format("%Y-%m-%dT%H:%MZ").to_string())
-        .unwrap_or_else(|| format!("{occurred_at_ms} ms since the Unix epoch"))
+    !is_work_queue_event(event)
+        && !is_routine_liveness_event(event)
+        && !airc_lib::webrtc_signaling::carries_webrtc_signaling(&event.headers)
 }
 
 /// One line for history this consumer was never attached for: counted by the
@@ -41,13 +34,9 @@ pub(crate) fn history_line(summary: &HistorySummary) -> Option<String> {
     let (Some(oldest), Some(newest)) = (counted.oldest_ms, counted.newest_ms) else {
         return None;
     };
-    let shown = match summary.recent.len() {
-        0 => String::new(),
-        n => format!("; the newest {n} follow, the rest are"),
-    };
     (counted.count > 0).then(|| {
         format!(
-            "AIRC: {}{} earlier events from before this session attached ({} to {}){shown} not replayed; read them with `airc inbox --all --json`.",
+            "AIRC: {}{} earlier events from before this session attached ({} to {}) not replayed; read them with `airc inbox --all --json`.",
             counted.count,
             // A lower bound either way: capped, or counted before the store finished deriving.
             if counted.more || counted.settlement == airc_core::Settlement::Unsettled {
@@ -76,17 +65,11 @@ pub(crate) fn more_addressed_line(summary: &HistorySummary) -> Option<String> {
     })
 }
 
-/// History in a hook: the count, the newest page of room events whole (oldest
-/// first, as a channel opens), then one page of the requests addressed to this
+/// History in a hook: the count, then one page of the requests addressed to this
 /// identity, newest first, then what the page left out. Every shown event
 /// carries its original time; a direct request is never folded into the count.
 pub(super) fn history_section(summary: &HistorySummary) -> Option<String> {
     let mut lines: Vec<String> = history_line(summary).into_iter().collect();
-    lines.extend(
-        digest_messages(&summary.recent)
-            .iter()
-            .map(|m| format!("- {}{} [{}]: {}", m.peer, m.target, m.at, m.body)),
-    );
     let addressed = digest_messages(&summary.addressed);
     if !addressed.is_empty() {
         lines
@@ -130,9 +113,17 @@ pub(super) fn render_digest<'a>(
     max_items: usize,
     verb: &str,
 ) -> String {
-    let messages = digest_messages(events);
+    let (receipts, others): (Vec<&TranscriptEvent>, Vec<&TranscriptEvent>) = events
+        .into_iter()
+        .partition(|event| event.kind == airc_core::TranscriptKind::Receipt);
+    let read = receipts
+        .into_iter()
+        .map(crate::event_render::receipt_line)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let messages = digest_messages(others);
     if messages.is_empty() {
-        return String::new();
+        return read;
     }
 
     let max_items = max_items.max(1);
@@ -170,6 +161,9 @@ pub(super) fn render_digest<'a>(
     }
     if hidden > 0 {
         lines.push(format!("continue: airc {verb} poll"));
+    }
+    if !read.is_empty() {
+        lines.push(read);
     }
     lines.join("\n")
 }

@@ -33,6 +33,7 @@ mod connection;
 mod dispatch;
 mod error;
 mod inner;
+mod listen;
 
 pub use error::LanTcpError;
 
@@ -44,14 +45,14 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::stream::Stream;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, Mutex};
-use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tokio_rustls::TlsConnector;
 
 use airc_core::PeerId;
 use airc_protocol::{Frame, PeerKeyRegistry, PeerKeypair, Subscription};
 
-use crate::lan_tcp::adapter::connection::{handle_client_connection, handle_server_connection};
+use crate::lan_tcp::adapter::connection::handle_client_connection;
 use crate::lan_tcp::adapter::inner::{
     InboundObserver, Inner, Outbound, OutboundTx, PeerSessionObserver, SubscriberHandle,
     MAX_FRAME_BYTES, SUBSCRIBER_CHANNEL_DEPTH,
@@ -82,7 +83,7 @@ impl LanTcpAdapter {
                 server_config,
                 connections: Mutex::new(HashMap::new()),
                 next_session_id: AtomicU64::new(0),
-                listening: Mutex::new(false),
+                bound: Mutex::new(None),
                 subscribers: Mutex::new(Vec::new()),
                 next_sub_id: AtomicU64::new(0),
                 on_inbound: std::sync::Mutex::new(None),
@@ -185,68 +186,6 @@ impl LanTcpAdapter {
     pub async fn is_connected(&self, peer: PeerId) -> bool {
         self.session_for(&*self.inner.connections.lock().await, peer)
             .is_some()
-    }
-    /// Bind a TCP listener and accept incoming connections
-    /// indefinitely. The returned `SocketAddr` is the actual bound
-    /// address (useful when `bind_addr.port() == 0` and the OS
-    /// assigns).
-    ///
-    /// Returns after the listener is bound, NOT after a peer has
-    /// connected — callers await delivery via `subscribe`.
-    pub async fn listen(&self, bind_addr: SocketAddr) -> Result<SocketAddr, LanTcpError> {
-        {
-            let mut listening = self.inner.listening.lock().await;
-            if *listening {
-                return Err(LanTcpError::AlreadyListening);
-            }
-            *listening = true;
-        }
-
-        let listener = match TcpListener::bind(bind_addr).await {
-            Ok(listener) => listener,
-            Err(error) => {
-                // Bind failed (e.g. the caller's preferred stable port is
-                // already taken). We are NOT listening, so clear the flag we
-                // optimistically set above — otherwise the adapter is wedged
-                // `listening=true` and a retry on a fallback port wrongly
-                // returns `AlreadyListening`.
-                *self.inner.listening.lock().await = false;
-                return Err(error.into());
-            }
-        };
-        let actual = listener.local_addr()?;
-        let inner = self.inner.clone();
-
-        tokio::spawn(async move {
-            // Accept indefinitely — each accepted peer gets its own
-            // per-connection task. The accept loop runs until the
-            // listener errors (e.g. the adapter drops the OS socket).
-            loop {
-                let (tcp_stream, peer_addr) = match listener.accept().await {
-                    Ok(pair) => pair,
-                    Err(_error) => return,
-                };
-                let inner_for_conn = inner.clone();
-                let acceptor = TlsAcceptor::from(inner.server_config.clone());
-                tokio::spawn(async move {
-                    match acceptor.accept(tcp_stream).await {
-                        Ok(tls_stream) => {
-                            // #9: pass the source addr so the connection handler
-                            // can learn this peer's real IP once authenticated.
-                            let _ = handle_server_connection(inner_for_conn, tls_stream, peer_addr)
-                                .await;
-                        }
-                        Err(_error) => {
-                            // Handshake rejected (e.g. unenrolled
-                            // client cert). The pinned verifier
-                            // already refused; no further action.
-                        }
-                    }
-                });
-            }
-        });
-
-        Ok(actual)
     }
 
     /// Dial a peer over TLS. Returns after the TLS handshake completes

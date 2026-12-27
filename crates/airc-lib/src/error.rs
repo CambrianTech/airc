@@ -37,6 +37,9 @@ pub enum AircError {
     #[error("room state: {0}")]
     Room(#[from] crate::room::RoomError),
 
+    #[error("receipt: {0}")]
+    Receipt(#[from] airc_core::ReceiptUnreadable),
+
     #[error("mind store: {0}")]
     Mind(#[from] airc_identity::mind::MindError),
 
@@ -54,6 +57,9 @@ pub enum AircError {
 
     #[error("account registry: {0}")]
     AccountRegistry(#[from] crate::account_registry::AccountRegistryError),
+
+    #[error("webrtc registry signal: {0}")]
+    GistSignal(#[from] crate::webrtc_gist_signal::SignalError),
 
     #[error("system clock before UNIX_EPOCH: {0}")]
     Clock(#[from] std::time::SystemTimeError),
@@ -269,6 +275,7 @@ impl AircError {
                 airc_ipc::ClientError::NotConnected(_) | airc_ipc::ClientError::Io(_),
             ) => Some(DaemonReach::Absent),
             AircError::DaemonClient(airc_ipc::ClientError::Timeout) => Some(DaemonReach::Slow),
+            AircError::Receipt(_) => None,
             // The daemon answered, but the answer was wrong: about the request, not the daemon.
             AircError::DaemonClient(
                 airc_ipc::ClientError::Codec(_)
@@ -292,6 +299,7 @@ impl AircError {
             | AircError::MeshIdentity(_)
             | AircError::Coordinator(_)
             | AircError::AccountRegistry(_)
+            | AircError::GistSignal(_)
             | AircError::Clock(_)
             | AircError::Serde(_)
             | AircError::PeerSpec(_)

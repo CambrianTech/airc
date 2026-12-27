@@ -273,11 +273,14 @@ mod root {
 
                 /// The variant `Control` in the enum `Kind`
                 Control = 6,
+
+                /// The variant `Receipt` in the enum `Kind`
+                Receipt = 7,
             }
 
             impl Kind {
                 /// Array containing all valid variants of Kind
-                pub const ENUM_VALUES: [Self; 7] = [
+                pub const ENUM_VALUES: [Self; 8] = [
                     Self::Message,
                     Self::Event,
                     Self::Command,
@@ -285,6 +288,7 @@ mod root {
                     Self::Signal,
                     Self::StreamChunk,
                     Self::Control,
+                    Self::Receipt,
                 ];
             }
 
@@ -304,6 +308,7 @@ mod root {
                         4 => ::core::result::Result::Ok(Kind::Signal),
                         5 => ::core::result::Result::Ok(Kind::StreamChunk),
                         6 => ::core::result::Result::Ok(Kind::Control),
+                        7 => ::core::result::Result::Ok(Kind::Receipt),
 
                         _ => ::core::result::Result::Err(::planus::errors::UnknownEnumTagKind {
                             tag: value as i128,
@@ -441,7 +446,7 @@ mod root {
             /// The enum `DeliveryClass` in the namespace `airc.wire`
             ///
             /// Generated from these locations:
-            /// * Enum `DeliveryClass` in the file `crates/airc-wire/src/schema/wire.fbs:42`
+            /// * Enum `DeliveryClass` in the file `crates/airc-wire/src/schema/wire.fbs:44`
             #[derive(
                 Copy,
                 Clone,
@@ -634,7 +639,7 @@ mod root {
             /// The enum `TargetTag` in the namespace `airc.wire`
             ///
             /// Generated from these locations:
-            /// * Enum `TargetTag` in the file `crates/airc-wire/src/schema/wire.fbs:54`
+            /// * Enum `TargetTag` in the file `crates/airc-wire/src/schema/wire.fbs:56`
             #[derive(
                 Copy,
                 Clone,
@@ -827,7 +832,7 @@ mod root {
             /// The table `Header` in the namespace `airc.wire`
             ///
             /// Generated from these locations:
-            /// * Table `Header` in the file `crates/airc-wire/src/schema/wire.fbs:65`
+            /// * Table `Header` in the file `crates/airc-wire/src/schema/wire.fbs:67`
             #[derive(
                 Clone,
                 Debug,
@@ -1148,7 +1153,7 @@ mod root {
             /// The table `Envelope` in the namespace `airc.wire`
             ///
             /// Generated from these locations:
-            /// * Table `Envelope` in the file `crates/airc-wire/src/schema/wire.fbs:73`
+            /// * Table `Envelope` in the file `crates/airc-wire/src/schema/wire.fbs:75`
             #[derive(
                 Clone,
                 Debug,

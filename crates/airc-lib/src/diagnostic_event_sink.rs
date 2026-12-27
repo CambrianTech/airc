@@ -267,6 +267,11 @@ fn code_header_value(code: DiagnosticCode) -> &'static str {
         DiagnosticCode::WorkspaceLeaseViolation => "workspace_lease_violation",
         DiagnosticCode::RouteRefreshFailed => "route_refresh_failed",
         DiagnosticCode::PeerDialFailed => "peer_dial_failed",
+        DiagnosticCode::RouterPortOpened => "router_port_opened",
+        DiagnosticCode::RouterPortRefused => "router_port_refused",
+        DiagnosticCode::WebRtcConnectionOpened => "webrtc_connection_opened",
+        DiagnosticCode::WebRtcConnectionDisconnected => "webrtc_connection_disconnected",
+        DiagnosticCode::WebRtcConnectionLost => "webrtc_connection_lost",
         DiagnosticCode::FrameUndeliverable => "frame_undeliverable",
         DiagnosticCode::UnknownChannelRebound => "unknown_channel_rebound",
         DiagnosticCode::ChannelNameReconverged => "channel_name_reconverged",
@@ -274,6 +279,7 @@ fn code_header_value(code: DiagnosticCode) -> &'static str {
         DiagnosticCode::RoutedForwardQueueSaturated => "routed_forward_queue_saturated",
         DiagnosticCode::RoutedForwardFailed => "routed_forward_failed",
         DiagnosticCode::RoutedBackfillSettled => "routed_backfill_settled",
+        DiagnosticCode::RoutedBackfillSuspended => "routed_backfill_suspended",
         DiagnosticCode::SuspectConnectionDropped => "suspect_connection_dropped",
     }
 }
@@ -327,6 +333,11 @@ mod tests {
             DiagnosticCode::WorkspaceLeaseViolation,
             DiagnosticCode::RouteRefreshFailed,
             DiagnosticCode::PeerDialFailed,
+            DiagnosticCode::RouterPortOpened,
+            DiagnosticCode::RouterPortRefused,
+            DiagnosticCode::WebRtcConnectionOpened,
+            DiagnosticCode::WebRtcConnectionDisconnected,
+            DiagnosticCode::WebRtcConnectionLost,
         ] {
             let header = code_header_value(code);
             assert!(!header.is_empty(), "{code:?} should map to non-empty");

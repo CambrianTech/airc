@@ -73,3 +73,47 @@ fn an_unobservable_read_is_unknown_not_ended() {
         Liveness::Unknown(denied)
     );
 }
+
+// what this catches: a wait for a process's end that returns while it still runs (a holder released
+// early), or never returns once it exits (a wake that outlives its session: the M5, 2026-11-29 to
+// 12-01, a Claude wake orphaned for 36 hours still holding its lock).
+#[test]
+fn waiting_for_an_end_returns_when_the_process_exits_and_not_before() {
+    let mut child = std::process::Command::new(if cfg!(windows) { "findstr" } else { "cat" })
+        .args(if cfg!(windows) { vec!["x"] } else { Vec::new() })
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("test: spawns a child that runs until its input closes");
+    let incarnation = match Incarnation::observe(child.id()) {
+        Observed::Running(incarnation) => incarnation,
+        other => panic!("test: the child is seen while it runs, got {other:?}"),
+    };
+    let (ended, waited) = std::sync::mpsc::channel();
+    std::thread::spawn(move || ended.send(incarnation.wait_ended()));
+    assert!(
+        waited.try_recv().is_err(),
+        "the wait is still open while the child runs"
+    );
+    drop(child.stdin.take());
+    let result = waited
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("test: the wait returns once the child exits");
+    assert_eq!(result, Ok(()));
+    child.wait().expect("test: the child is reaped");
+    assert_eq!(
+        incarnation.wait_ended(),
+        Ok(()),
+        "a process already gone has ended at once"
+    );
+}
+
+// what this catches: a process that cannot name the one that started it, so a wake could never
+// end with its session.
+#[test]
+fn this_process_has_a_running_parent() {
+    match Incarnation::parent() {
+        Observed::Running(parent) => assert!(!parent.adopted(), "the test runner started this"),
+        other => panic!("test: the parent is running, got {other:?}"),
+    }
+}

@@ -31,17 +31,19 @@ use airc_lib::{Airc, Headers, HeartbeatTask, PeerSpec, DEFAULT_HEARTBEAT_INTERVA
 use airc_store::{EventStore, SqliteEventStore};
 use airc_trust as peers_store;
 
-/// `init` — open the substrate at `<home>`. `Airc::open` loads or
-/// generates the identity, opens the event store, applies any
-/// pending migrations, and primes the peer registry. The CLI then
-/// prints the local peer's spec so the user can share it.
+/// `init` — EXPLICITLY initialise the substrate at `<home>`.
+/// Unlike every other command, this one is allowed to mint identity:
+/// it routes through `Airc::initialize[_as]`, which loads what already
+/// exists (idempotent) or mints a new agent through the custody-safe
+/// explicit path — and refuses half-states instead of silently
+/// regenerating. A plain READ (`open`) must never add a citizen.
 pub async fn run_init(
     home: &Path,
     agent_name: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let airc = match agent_name {
-        Some(agent_name) => Airc::open_as(home, agent_name).await?,
-        None => Airc::open(home).await?,
+        Some(agent_name) => Airc::initialize_as(home, agent_name).await?,
+        None => Airc::initialize(home).await?,
     };
     let current = airc.current_room().await?;
     println!("home:        {}", airc.home().display());
@@ -97,21 +99,6 @@ pub(crate) fn classify_room_arg(name: &str) -> Result<RoomArg, Box<dyn std::erro
         ),
         _ => RoomArg::Switch,
     })
-}
-
-/// Resolve once and pin the validated target, including legacy defaults and IDs.
-pub(crate) async fn mesh_publish_target(
-    airc: &Airc,
-    name: Option<&str>,
-) -> Result<airc_lib::PublishTarget, Box<dyn std::error::Error>> {
-    let room = match name {
-        Some(name) => airc.room_by_name_or_channel(name, "publish to").await?,
-        None => airc.current_room().await?,
-    };
-    reject_recovery_room(Some(&room.name))?;
-    Ok(airc_lib::PublishTarget::RoomByName(
-        room.channel.to_string(),
-    ))
 }
 
 /// `room` — print current room. `room <name>` — switch to a
@@ -568,10 +555,7 @@ fn ensure_runtime_integrations() {
     }
     match crate::integrations::claude::install_hooks_for_default_config_if_present() {
         Ok(None) => {}
-        Ok(Some(path)) => println!(
-            "runtime: installed AIRC UserPromptSubmit and PostToolUse hooks in {}",
-            path.display()
-        ),
+        Ok(Some(path)) => println!("runtime: installed AIRC hooks in {}", path.display()),
         Err(error) => {
             eprintln!("airc: Claude Code hook setup skipped: {error}");
         }
@@ -1605,7 +1589,7 @@ pub async fn run_daemon(
     // Loaded only now: during an `airc update` the updater holds maintenance
     // while this child starts, and a store write before the declaration above
     // would be refused as a CLI writer's.
-    let identity = LocalIdentity::load_or_generate(home).await?;
+    let identity = airc_lib::custody::open_identity(home).await?;
     // Card 800ce5bd: install a tracing subscriber so the existing
     // `tracing::warn!` / `tracing::info!` calls in airc-bus, airc-lib,
     // airc-relay, etc. actually emit. Before this, every tracing call
@@ -1673,6 +1657,12 @@ pub async fn run_daemon(
         &state.router,
         airc_lib::RoutedForwarderConfig::default(),
     );
+    // `set` fails only if an owner is already installed; this is the one place.
+    let _ = state
+        .backfill_repair
+        .set(Arc::new(crate::events_commands::ForwarderRepair(
+            routed_forwarder.clone(), // a handle on the one forwarder
+        )));
 
     // Card 7e3c9a1f: ONE daemon LAN handle, shared across the listener,
     // the dialer (route refresh), and the forwarder. Accepted AND dialed
@@ -1723,6 +1713,22 @@ pub async fn run_daemon(
     // routes alive. Spawn the periodic route-discovery refresh before
     // the accept loop blocks; it exits on the same shutdown notifier.
     let route_refresh_task = spawn_route_refresh(state.clone(), daemon_airc.clone());
+
+    // Cross-network rendezvous: answer WebRTC offers from peers no mesh route
+    // reaches. Their setup messages arrive through the account registry
+    // (verified at import) as well as the mesh, and the answer goes back the same
+    // way; the DataChannel they open then carries the peer's durable events.
+    // Started beside serving, never ahead of it: the IPC socket binds only after
+    // this function's setup, so an inline await here delayed the socket past an
+    // auto-starting client's wait (CI #1734: "daemon not reachable" under load).
+    let webrtc_responder_task = {
+        let airc = daemon_airc.clone();
+        tokio::spawn(async move {
+            if let Err(error) = airc.accept_webrtc_offers().await {
+                eprintln!("airc daemon: WebRTC responder not started ({error}) — cross-network peers cannot offer a channel to this node");
+            }
+        })
+    };
 
     // #240 event-driven heal (peer-DROPPED mirror of the registry-import
     // nudge): when a live LAN session terminates, nudge the route-refresh loop
@@ -2077,6 +2083,7 @@ pub async fn run_daemon(
     // path, where Stop never fired (same abort discipline as
     // `HeartbeatTask::stop`).
     route_refresh_task.abort();
+    webrtc_responder_task.abort();
     // #1268: the auto-update loop also exits on the shared shutdown notifier;
     // abort is the same listener-error backstop. (The detached updater it may
     // have spawned is independent and intentionally outlives this process.)
@@ -2112,7 +2119,7 @@ pub async fn run_daemon(
 /// them. Inbound sink + forwarder link are installed once in
 /// `run_daemon` before this spawns.
 fn spawn_route_refresh(state: Arc<DaemonState>, airc: Airc) -> tokio::task::JoinHandle<()> {
-    let connected = state.connected_lan_peers.clone();
+    let live_peers = state.live_peers.clone();
     let delivery_stats = state.delivery_stats.clone();
     let endpoint_resync = state.endpoint_resync.clone();
     let failed_routes = tokio::sync::Mutex::new(Vec::new());
@@ -2128,7 +2135,7 @@ fn spawn_route_refresh(state: Arc<DaemonState>, airc: Airc) -> tokio::task::Join
             |allow_advertising| {
                 refresh_routes_once(
                     &airc,
-                    &connected,
+                    &live_peers,
                     &delivery_stats,
                     &endpoint_resync,
                     &failed_routes,
@@ -2186,7 +2193,7 @@ fn observe_failed_routes(
 /// path (self-heal doctrine, card 625abe6d).
 async fn refresh_routes_once(
     airc: &Airc,
-    connected_lan_peers: &std::sync::atomic::AtomicUsize,
+    live_peers: &tokio::sync::watch::Sender<airc_ipc::LivePeers>,
     delivery_stats: &tokio::sync::RwLock<airc_ipc::DeliveryStatsResponse>,
     endpoint_resync: &tokio::sync::Notify,
     failed_routes: &tokio::sync::Mutex<Vec<(airc_lib::PeerId, airc_lib::RouteEndpoint)>>,
@@ -2267,10 +2274,11 @@ async fn refresh_routes_once(
             // ONLY writer (the daemon crate can't reach the airc-lib
             // handle that owns the connections), refreshed every tick so
             // `airc send` can warn loudly when a broadcast reaches no one.
-            connected_lan_peers.store(
-                snapshot.connected_lan_peers.len(),
-                std::sync::atomic::Ordering::Relaxed,
-            );
+            let live = airc_ipc::LivePeers {
+                lan: snapshot.connected_lan_peers.len(),
+                datachannel: snapshot.datachannel_peers.len(),
+            };
+            live_peers.send_replace(live);
 
             // #1306 slice 2: publish the delivery-ledger snapshot for
             // `Request::DeliveryStats` — the delivery-truth read behind
@@ -2298,7 +2306,7 @@ async fn refresh_routes_once(
                         .duration_since(std::time::UNIX_EPOCH)
                         .ok()
                         .map(|elapsed| elapsed.as_millis() as u64),
-                    connected_lan_peers: Some(snapshot.connected_lan_peers.len()),
+                    live_peers: Some(live),
                 };
             }
 
@@ -3391,6 +3399,7 @@ mod tests {
             health: vec![],
             endpoints: vec![],
             connected_lan_peers: vec![],
+            datachannel_peers: vec![],
             peer_dial_failures: vec![airc_lib::PeerDialFailure {
                 peer_id: peer,
                 endpoint: endpoint.clone(),
@@ -3551,27 +3560,6 @@ mod tests {
         })
         .await
         .expect("the remaining join must release its own fallback");
-    }
-
-    // Regression: join sos created a silent parallel room during fresh Windows onboarding.
-    #[tokio::test]
-    async fn sos_room_persisted_default_and_id_cannot_be_publish_targets() {
-        let home = tempfile::tempdir().expect("test directory");
-        let legacy = Airc::open(home.path()).await.unwrap();
-        let sos = legacy.join("sos").await.unwrap();
-        drop(legacy);
-        let airc = Airc::open(home.path()).await.unwrap();
-        for name in [None, Some("sos"), Some(sos.channel.to_string().as_str())] {
-            let error = mesh_publish_target(&airc, name).await.unwrap_err();
-            assert!(error.to_string().contains("airc sos watch"));
-        }
-        // History remains addressable; validation never removes the subscription.
-        assert!(airc.room_by_channel(sos.channel).await.unwrap().is_some());
-        let general = airc.join("general").await.unwrap();
-        assert!(matches!(
-            mesh_publish_target(&airc, None).await.unwrap(),
-            airc_lib::PublishTarget::RoomByName(id) if id == general.channel.to_string()
-        ));
     }
 
     #[tokio::test]
@@ -3855,7 +3843,7 @@ mod tests {
             build_commit: commit.map(str::to_string),
             build_branch: Some("rust-rewrite".to_string()),
             executable: Some("/tmp/airc".to_string()),
-            connected_lan_peers: 0,
+            live_peers: Some(airc_ipc::LivePeers::default()),
             connections: None,
             channel_count: None,
             ring_entries_total: None,

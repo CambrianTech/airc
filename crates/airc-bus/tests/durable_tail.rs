@@ -764,3 +764,154 @@ async fn attach_deep_leg_advances_past_filtered_pages() {
     );
     assert!(sink.max_page_limit() <= ATTACH_DEEP_REPLAY_PAGE);
 }
+
+/// A clock whose FIRST reader stops inside `now_ms` until released: a publish is
+/// held at its stamp, where the test can start a second one to the same channel.
+/// The hold is bounded, so a fault fails the test and cannot hang the run.
+struct StampGate {
+    first: std::sync::atomic::AtomicBool,
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+const STAMP_GATE_BOUND: Duration = Duration::from_secs(30);
+
+impl airc_bus::Clock for StampGate {
+    fn now_ms(&self) -> u64 {
+        if !self.first.swap(true, Ordering::SeqCst) {
+            let _ = self.entered.send(());
+            let _ = self
+                .release
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .recv_timeout(STAMP_GATE_BOUND);
+        }
+        1_700_000_000_000
+    }
+}
+
+// what this catches: a publish stamped before the channel's shard lock, so two
+// concurrent publishes to one channel could ring in the other order and a
+// history page read between them named a newest position above an event it did
+// not hold (a backfill head recorded from that page covers the missing event
+// for good). Stamped under the lock, the second publish cannot become visible
+// before the first, and the channel's order is its seq order while both are
+// pinned un-persisted, across the sink/ring seam once they are evicted, and at
+// a page's limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_publishes_to_one_channel_become_visible_in_seq_order() {
+    let stored = Arc::new(InMemoryDurableSink::new());
+    let gated = Arc::new(GatedSink::new(stored.clone()));
+    let epoch_store = InMemoryEpochStore::new();
+    let seq = Arc::new(SeqSource::start(&epoch_store));
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let router = EventRouter::new(
+        RouterConfig {
+            // One slot: persisted entries leave at the next push, so the pages
+            // at the end cross from the sink into the ring.
+            ring_capacity: 1,
+            ..RouterConfig::default()
+        },
+        Arc::new(StampGate {
+            first: std::sync::atomic::AtomicBool::new(false),
+            entered: entered_tx,
+            release: std::sync::Mutex::new(release_rx),
+        }),
+        seq,
+        gated.clone(),
+    );
+    let channel = RoomId::from_u128(0x57a3);
+
+    let first = tokio::spawn({
+        let router = router.clone();
+        async move {
+            router
+                .publish(event(channel, 0, DeliveryClass::Durable))
+                .await
+        }
+    });
+    tokio::task::spawn_blocking(move || entered_rx.recv_timeout(STAMP_GATE_BOUND))
+        .await
+        .expect("join")
+        .expect("the first publish reached its stamp");
+    let (second_running_tx, second_running_rx) = tokio::sync::oneshot::channel();
+    let second = tokio::spawn({
+        let router = router.clone();
+        async move {
+            let _ = second_running_tx.send(());
+            router
+                .publish(event(channel, 1, DeliveryClass::Durable))
+                .await
+        }
+    });
+    second_running_rx
+        .await
+        .expect("the second publish is running");
+    // It is running; give it every chance to finish ahead of the first.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !second.is_finished(),
+        "a later publish to the channel became visible while an earlier one was still being stamped"
+    );
+    release_tx.send(()).expect("release the first publish");
+    let first_seq = first.await.expect("join").expect("first publish");
+    let second_seq = second.await.expect("join").expect("second publish");
+    assert!(
+        first_seq.counter < second_seq.counter,
+        "the publish that reached its stamp first holds the earlier position"
+    );
+
+    // The sink's appends are gated closed: both live only in the ring, pinned.
+    assert!(!stored
+        .contains(EventId::from_u128(1))
+        .await
+        .expect("sink read"));
+    let pinned = router.durable_tail(channel, 10).await.expect("tail");
+    assert_eq!(markers(&pinned), vec![0, 1], "ring order is seq order");
+
+    // Persist them, then push a third: the two persisted entries leave the
+    // one-slot ring, so the same order must hold across the sink/ring seam.
+    gated.open();
+    for id in [1u128, 2] {
+        let mut persisted = false;
+        for _ in 0..6_000 {
+            if stored
+                .contains(EventId::from_u128(id))
+                .await
+                .expect("sink read")
+            {
+                persisted = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(persisted, "write-behind never persisted event id {id}");
+    }
+    router
+        .publish(event(channel, 2, DeliveryClass::Durable))
+        .await
+        .expect("third publish");
+    let whole = router.durable_tail(channel, 10).await.expect("tail");
+    assert_eq!(markers(&whole), vec![0, 1, 2], "across the sink/ring seam");
+    let newest = router.durable_tail(channel, 1).await.expect("limit 1");
+    assert_eq!(
+        markers(&newest),
+        vec![2],
+        "a page cut at its limit keeps the newest"
+    );
+    let middle = router
+        .durable_tail_before(channel, Some(newest[0].cursor()), 1)
+        .await
+        .expect("page before the newest");
+    assert_eq!(
+        markers(&middle),
+        vec![1],
+        "the page before it is the later of the two"
+    );
+    let oldest = router
+        .durable_tail_before(channel, Some(middle[0].cursor()), 1)
+        .await
+        .expect("page before that");
+    assert_eq!(markers(&oldest), vec![0], "and then the earlier one");
+}

@@ -91,6 +91,7 @@ pub fn merge_registry_documents(
     type EndpointKey = (u64, u64, Vec<RouteEndpoint>, u64, Option<airc_core::PeerId>);
     let mut endpoint_carriers: HashMap<airc_core::PeerId, EndpointKey> = HashMap::new();
     let mut matched_any = false;
+    let mut rendezvous = crate::webrtc_gist_signal::RendezvousCarriers::default();
 
     for document in documents {
         if document.mesh_identity != *mesh_identity || document.validate().is_err() {
@@ -109,6 +110,7 @@ pub fn merge_registry_documents(
                 continue;
             }
             let key = (beacon.presence.heartbeat_at_ms, document.generated_at_ms);
+            rendezvous.observe(&beacon, key);
             if !beacon.endpoints.is_empty() {
                 match endpoint_carriers.get(&beacon.peer_id()) {
                     Some((heartbeat, doc_ms, _, _, _)) if (*heartbeat, *doc_ms) >= key => {}
@@ -146,6 +148,7 @@ pub fn merge_registry_documents(
         .into_values()
         .map(|(_, _, beacon)| beacon)
         .collect();
+    rendezvous.backfill(&mut peers);
     // Endpoint retention (card 4b6a0ffa / #33): an endpoint-less winner
     // (e.g. a fresher manual-sync doc) must not erase a peer's known
     // dialable endpoints from the merged view. Self-healing join: the
@@ -273,6 +276,8 @@ impl AccountRegistryDocument {
                     // `account_registry_document` when the endpoints
                     // belong to a different transport identity.
                     endpoints_peer_id: None,
+                    signals: Vec::new(),
+                    webrtc_rendezvous: Default::default(),
                 })
             })
             .collect();
@@ -339,6 +344,19 @@ pub struct AccountPeerBeacon {
     /// Serde-default so old documents keep decoding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoints_peer_id: Option<airc_core::PeerId>,
+    /// WebRTC connection-setup messages this peer is posting for other
+    /// peers (cross-network rendezvous, `webrtc_gist_signal`). Each is signed
+    /// by the sender, so the untrusted registry cannot forge or alter one.
+    /// Serde-default and omitted when empty so old documents keep decoding.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signals: Vec<crate::webrtc_gist_signal::SignedSignal>,
+    /// Whether this peer answers registry-carried WebRTC offers
+    /// (`webrtc_gist_signal::WebRtcRendezvous`). Omitted when not declared.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::webrtc_gist_signal::WebRtcRendezvous::is_default"
+    )]
+    pub webrtc_rendezvous: crate::webrtc_gist_signal::WebRtcRendezvous,
 }
 
 impl AccountPeerBeacon {
@@ -645,6 +663,8 @@ impl Airc {
                 endpoints: self_endpoints,
                 // Stamped below, with the live path, in ONE place.
                 endpoints_peer_id: None,
+                signals: Vec::new(),
+                webrtc_rendezvous: Default::default(),
             });
             document
                 .peers
@@ -669,6 +689,9 @@ impl Airc {
                 }
             }
         }
+        // Cross-network rendezvous: this node's pending WebRTC setup messages
+        // ride its own beacon, stamped in one place for both document paths.
+        self.stamp_gist_signals(&mut document).await?;
         Ok(document)
     }
 
@@ -861,6 +884,8 @@ impl Airc {
             )
             .await?;
             self.import_invite_beacon(peer.invite_beacon()).await?;
+            // The sender is enrolled above, so its key verifies its signals.
+            self.import_gist_signals(&peer, now_ms);
         }
         self.sync_account_peer_registry().await?;
         Ok(())
@@ -938,6 +963,8 @@ mod tests {
             2_000,
             vec![channel("general")],
             vec![AccountPeerBeacon {
+                signals: Vec::new(),
+                webrtc_rendezvous: Default::default(),
                 endpoints_advertised_at_ms: None,
                 endpoints_peer_id: None,
                 presence,
@@ -1006,6 +1033,8 @@ mod tests {
             2_000,
             vec![channel("general")],
             vec![AccountPeerBeacon {
+                signals: Vec::new(),
+                webrtc_rendezvous: Default::default(),
                 endpoints_advertised_at_ms: None,
                 endpoints_peer_id: None,
                 presence: crate::coordinator::beacon_now(
@@ -1044,6 +1073,8 @@ mod tests {
             2_000,
             vec![channel("general")],
             vec![AccountPeerBeacon {
+                signals: Vec::new(),
+                webrtc_rendezvous: Default::default(),
                 endpoints_advertised_at_ms: None,
                 endpoints_peer_id: None,
                 presence: crate::coordinator::beacon_now(
@@ -1079,6 +1110,8 @@ mod tests {
             2_000,
             vec![channel("general")],
             vec![AccountPeerBeacon {
+                signals: Vec::new(),
+                webrtc_rendezvous: Default::default(),
                 endpoints_advertised_at_ms: None,
                 endpoints_peer_id: None,
                 presence: crate::coordinator::beacon_now(
@@ -1148,6 +1181,8 @@ mod tests {
             2_000,
             vec![channel("general")],
             vec![AccountPeerBeacon {
+                signals: Vec::new(),
+                webrtc_rendezvous: Default::default(),
                 endpoints_advertised_at_ms: None,
                 endpoints_peer_id: None,
                 presence: crate::coordinator::beacon_now(
@@ -1188,6 +1223,8 @@ mod tests {
             2_000,
             vec![channel("general")],
             vec![AccountPeerBeacon {
+                signals: Vec::new(),
+                webrtc_rendezvous: Default::default(),
                 endpoints_advertised_at_ms: None,
                 endpoints_peer_id: None,
                 presence: crate::coordinator::beacon_now(
@@ -1251,6 +1288,8 @@ mod tests {
                 2_000,
                 vec![channel("general")],
                 vec![AccountPeerBeacon {
+                    signals: Vec::new(),
+                    webrtc_rendezvous: Default::default(),
                     endpoints_advertised_at_ms: None,
                     endpoints_peer_id: None,
                     presence: crate::coordinator::beacon_now(
@@ -1333,6 +1372,8 @@ mod tests {
 
     fn beacon_at(peer_id: PeerId, scope_home: &str, heartbeat_ms: u64) -> AccountPeerBeacon {
         AccountPeerBeacon {
+            signals: Vec::new(),
+            webrtc_rendezvous: Default::default(),
             endpoints_advertised_at_ms: None,
             endpoints_peer_id: None,
             presence: crate::coordinator::beacon_now(
@@ -1423,6 +1464,8 @@ mod tests {
         let shared_spec = peer_spec(shared);
 
         let stale = AccountPeerBeacon {
+            signals: Vec::new(),
+            webrtc_rendezvous: Default::default(),
             endpoints_advertised_at_ms: None,
             endpoints_peer_id: None,
             presence: crate::coordinator::beacon_now(
@@ -1438,6 +1481,8 @@ mod tests {
             }],
         };
         let fresh = AccountPeerBeacon {
+            signals: Vec::new(),
+            webrtc_rendezvous: Default::default(),
             endpoints_advertised_at_ms: None,
             endpoints_peer_id: None,
             presence: crate::coordinator::beacon_now(
@@ -1494,6 +1539,8 @@ mod tests {
         let peer = PeerId::new();
         let spec = peer_spec(peer);
         let daemon_beacon = AccountPeerBeacon {
+            signals: Vec::new(),
+            webrtc_rendezvous: Default::default(),
             endpoints_advertised_at_ms: None,
             endpoints_peer_id: None,
             presence: crate::coordinator::beacon_now(
@@ -1509,6 +1556,8 @@ mod tests {
             }],
         };
         let manual_sync_beacon = AccountPeerBeacon {
+            signals: Vec::new(),
+            webrtc_rendezvous: Default::default(),
             endpoints_advertised_at_ms: None,
             endpoints_peer_id: None,
             presence: crate::coordinator::beacon_now(
@@ -1576,6 +1625,8 @@ mod tests {
         let machine = PeerId::new();
         let spec = peer_spec(peer);
         let carrier = AccountPeerBeacon {
+            signals: Vec::new(),
+            webrtc_rendezvous: Default::default(),
             endpoints_advertised_at_ms: Some(1_000),
             endpoints_peer_id: Some(machine),
             presence: crate::coordinator::beacon_now(
@@ -1591,6 +1642,8 @@ mod tests {
             }],
         };
         let endpointless_winner = AccountPeerBeacon {
+            signals: Vec::new(),
+            webrtc_rendezvous: Default::default(),
             endpoints_advertised_at_ms: None,
             endpoints_peer_id: None,
             presence: crate::coordinator::beacon_now(
@@ -1654,6 +1707,8 @@ mod tests {
         let machine_peer = PeerId::new();
         let self_hosted_peer = PeerId::new();
         let beacon = |peer_id: PeerId, host: Option<PeerId>| AccountPeerBeacon {
+            signals: Vec::new(),
+            webrtc_rendezvous: Default::default(),
             endpoints_advertised_at_ms: Some(1_000),
             endpoints_peer_id: host,
             presence: crate::coordinator::beacon_now(
@@ -1738,6 +1793,8 @@ mod tests {
                 hb,
                 vec![channel("general")],
                 vec![AccountPeerBeacon {
+                    signals: Vec::new(),
+                    webrtc_rendezvous: Default::default(),
                     presence: crate::coordinator::beacon_now(
                         peer_id,
                         home.clone(),

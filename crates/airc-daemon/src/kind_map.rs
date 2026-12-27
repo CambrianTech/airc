@@ -32,6 +32,7 @@ pub(crate) fn bus_kind(kind: IpcKind) -> Result<Kind, AddressedIsNotBusTraffic> 
         IpcKind::Signal => Kind::Signal,
         IpcKind::StreamChunk => Kind::StreamChunk,
         IpcKind::Control => Kind::Control,
+        IpcKind::Receipt => Kind::Receipt,
         IpcKind::Addressed => return Err(AddressedIsNotBusTraffic),
     })
 }

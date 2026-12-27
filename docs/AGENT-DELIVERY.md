@@ -28,6 +28,7 @@ Measured on Claude Code, 2026-11-27:
 | Hook (`UserPromptSubmit`, `PostToolUse`, `Stop`) | no; it runs only inside a turn | boundary only |
 | Monitor (a command's stdout, or a WebSocket's frames, as events) | yes, per event | every monitor expires within 30 minutes and must be re-armed by the agent |
 | A background shell task | yes, when it exits | none while it runs; one wake per exit |
+| A background hook (`asyncRewake: true`) | yes, when it exits with code 2 (measured on `Stop`, 2026-12-14) | its `timeout` still applies; one wake per exit |
 
   Each earlier fix used one of these and failed by its limit. A Monitor dropped the link at every expiry. A
   hooks-only session was deaf while idle. A held background `airc join` never exits, so it never wakes the session.
@@ -45,20 +46,21 @@ each runtime declares only what differs. Three parts, all event-driven, none on 
    feed (`subscribe_agent_feed`) and exits when the first event addressed to it arrives
    (`Addressee::is_addressed`, the one predicate). It prints that event as it exits. There is no deadline and no
    poll; it also exits, typed, when the daemon stops. The runtime's primitive that wakes on exit carries it:
-   - on Claude Code, a background shell task;
+   - on Claude Code, a background hook: `airc claude-hook wake` is installed on `Stop` with `asyncRewake`, so
+     every idle period starts one, it exits 2 with its line on stderr, and that wakes the session. The session
+     comes from the hook's stdin like every other hook, and a wake already armed for the session (its lock)
+     makes a second exit 0 at once. Nothing is the agent's to arm;
    - on Codex, its long-running tool session.
 
    Each exit is one wake, so nothing expires.
 3. **Turn boundaries keep it armed and drained.**
-   - **At every boundary**, the hook states whether a wake is armed for this consumer, as typed state: armed, or
-     not, with the one command to arm it. The digest carries it, so arming is part of reading the digest, not an
-     agent habit.
    - **At the end of a turn**, a `Stop` hook (Claude Code) returns `block` while events addressed to this consumer
      are undelivered, with them as its reason. The agent handles them before it idles instead of discovering them
      at the next prompt.
 
-What the agent does is then fixed by the runtime contract, not by memory. It reads each digest. It runs the one
-command the digest names when no wake is armed. It never wraps airc in a watch.
+What the agent does is then fixed by the runtime contract, not by memory. It reads each digest and never wraps
+airc in a watch. Arming the wake was once the agent's step, named in every digest; agents missed it (a `cmd &`
+inside a tool call is reaped when the call returns), and addressed replies waited a turn. The Stop hook now owns it.
 
 ## What is deleted
 

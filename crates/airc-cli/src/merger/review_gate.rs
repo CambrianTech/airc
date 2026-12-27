@@ -17,7 +17,7 @@
 //! than on the verdict and CI events themselves (card 7b35d0f4: a webhook -> `CiCompleted` relay).
 
 use airc_work::{
-    GitObjectId, WorkBoardProjection, WorkCard, WorkReviewOutcome, WorkSubmission,
+    GitObjectId, WorkBoardProjection, WorkCard, WorkReviewId, WorkReviewOutcome, WorkSubmission,
     WorkSubmissionReview,
 };
 
@@ -92,25 +92,27 @@ fn lands_in_default(view: &crate::gh_client::PrView) -> Result<(), TargetGap> {
     }
 }
 
-/// The verdict as far as the board alone can tell, free: the latest submission's recorded head,
-/// when its latest review by anyone but its author passed. A card that fails this costs no GitHub
-/// call (airc 315bf919 fetched a PR view for every Review card, ~60 a tick, and drained the
-/// account's API to 0/5000 on 2026-11-07; card 638e1453).
+/// The verdict as far as the board alone can tell, free: the board's own approval
+/// (`airc_work::approval_of`). A card that fails this costs no GitHub call (airc 315bf919 fetched a PR
+/// view for every Review card, ~60 a tick, and drained the account's API to 0/5000 on 2026-11-07;
+/// card 638e1453). The head the approval covers and the review that approved it.
 fn board_verdict<'a>(
     submission: &'a WorkSubmission,
     reviews: impl Iterator<Item = &'a WorkSubmissionReview>,
-) -> Result<&'a GitObjectId, VerdictGap> {
-    let submitted = submission.head.commit().ok_or(VerdictGap::HeadUnrecorded)?;
-    let latest = reviews
-        .filter(|review| {
-            review.submission_id == submission.submission_id
-                && review.reviewer != submission.publisher
-        })
-        .max_by_key(|review| review.reviewed_at_ms)
-        .ok_or(VerdictGap::NoIndependentReview)?;
-    match latest.outcome {
-        WorkReviewOutcome::Passed => Ok(submitted),
-        other => Err(VerdictGap::LatestReview(other)),
+) -> Result<(&'a GitObjectId, WorkReviewId), VerdictGap> {
+    airc_work::approval_of(submission, reviews)
+        .map(|approved| (approved.head, approved.review.review_id))
+        .map_err(VerdictGap::from)
+}
+
+impl From<airc_work::ApprovalGap> for VerdictGap {
+    fn from(gap: airc_work::ApprovalGap) -> Self {
+        match gap {
+            airc_work::ApprovalGap::NoSubmission => Self::NoSubmission,
+            airc_work::ApprovalGap::HeadUnrecorded => Self::HeadUnrecorded,
+            airc_work::ApprovalGap::NoIndependentReview => Self::NoIndependentReview,
+            airc_work::ApprovalGap::LatestReview(outcome) => Self::LatestReview(outcome),
+        }
     }
 }
 
@@ -133,17 +135,25 @@ fn decide<'a>(
     reviews: impl Iterator<Item = &'a WorkSubmissionReview>,
     pr_head: Option<&GitObjectId>,
 ) -> Result<(), VerdictGap> {
-    head_matches(board_verdict(submission, reviews)?, pr_head)
+    head_matches(board_verdict(submission, reviews)?.0, pr_head)
 }
 
-/// The head a verdict was judged at. Its field is private and this module alone mints it, from the
-/// view the gate read, so a merge can only pin a head the gate judged (card 950b3093).
+/// The head a verdict was judged at, and the review that approved it. Its fields are private and this
+/// module alone mints it, from the view the gate read, so a merge can only pin a head the gate judged
+/// (card 950b3093) and record the approval it was judged on.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct VerifiedHead(GitObjectId);
+pub(crate) struct VerifiedHead {
+    head: GitObjectId,
+    review: WorkReviewId,
+}
 
 impl VerifiedHead {
     pub(crate) fn commit(&self) -> &GitObjectId {
-        &self.0
+        &self.head
+    }
+
+    pub(crate) fn review(&self) -> WorkReviewId {
+        self.review
     }
 }
 
@@ -173,11 +183,11 @@ pub(crate) async fn check_card_gate(
     let Some(submission) = card.latest_submission() else {
         return Ok(CardGate::NotReady(VerdictGap::NoSubmission.to_string()));
     };
-    let submitted = match board_verdict(
+    let (submitted, review) = match board_verdict(
         submission,
         board.submission_reviews_for(submission.submission_id),
     ) {
-        Ok(head) => head.clone(),
+        Ok((head, review)) => (head.clone(), review),
         Err(gap) => return Ok(CardGate::NotReady(gap.to_string())),
     };
     let view = super::fetch_pr_view(gh, pr).await?;
@@ -186,16 +196,16 @@ pub(crate) async fn check_card_gate(
         .head_ref_oid
         .as_deref()
         .and_then(|head| GitObjectId::new(head).ok());
-    let verdict = head_matches(&submitted, pr_head.as_ref());
+    let verdict = head_matches(&submitted, pr_head.as_ref()).map(|()| review);
     Ok(card_gate(gate, verdict, lands_in_default(&view), pr_head))
 }
 
 /// The gate's answer from its halves over one view: the CI result, the verdict, where the PR
 /// lands, and the head that view reported. A merge is pinned to that head and to no other. Pure, so
-/// the pinning is tested on plain values.
+/// the pinning is tested on plain values. A passed verdict is the review that approved it.
 fn card_gate(
     gate: super::GateResult,
-    verdict: Result<(), VerdictGap>,
+    verdict: Result<WorkReviewId, VerdictGap>,
     target: Result<(), TargetGap>,
     pr_head: Option<GitObjectId>,
 ) -> CardGate {
@@ -205,13 +215,13 @@ fn card_gate(
             CardGate::AlreadyMerged { merged_at_ms }
         }
         (_, Err(gap), _, _) => CardGate::NotReady(gap.to_string()),
-        (_, Ok(()), Err(gap), _) => CardGate::NotReady(gap.to_string()),
-        (super::GateResult::NotReady(reason), Ok(()), Ok(()), _) => CardGate::NotReady(reason),
-        (super::GateResult::Green, Ok(()), Ok(()), Some(head)) => {
-            CardGate::Merge(VerifiedHead(head))
+        (_, Ok(_), Err(gap), _) => CardGate::NotReady(gap.to_string()),
+        (super::GateResult::NotReady(reason), Ok(_), Ok(()), _) => CardGate::NotReady(reason),
+        (super::GateResult::Green, Ok(review), Ok(()), Some(head)) => {
+            CardGate::Merge(VerifiedHead { head, review })
         }
         // A verdict cannot pass without the head; said rather than assumed.
-        (super::GateResult::Green, Ok(()), Ok(()), None) => {
+        (super::GateResult::Green, Ok(_), Ok(()), None) => {
             CardGate::NotReady(VerdictGap::PrHeadUnknown.to_string())
         }
     }

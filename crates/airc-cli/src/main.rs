@@ -73,6 +73,7 @@ mod network_commands;
 mod pending_cli;
 mod pending_commands;
 mod publish_commands;
+mod publish_target;
 mod queue_card_cli;
 mod queue_card_commands;
 mod queue_card_plan;
@@ -128,7 +129,6 @@ use channel_gist_cli::ChannelGistAction;
 use cli::{Cli, Command, PeerAction, SosAction};
 use collaboration_cli::CollaborationAction;
 use envelope_cli::EnvelopeAction;
-use events_cli::EventsAction;
 use gh_cli::GhAction;
 use gist_cli::GistAction;
 use handshake_cli::HandshakeAction;
@@ -236,6 +236,9 @@ fn exit_code(result: Result<(), Box<dyn std::error::Error>>) -> ExitCode {
                 return ExitCode::from(code);
             }
             if let Some(code) = collaboration_commands::command_exit_code(error.as_ref()) {
+                return ExitCode::from(code);
+            }
+            if let Some(code) = integrations::agent_hook::wake_exit_code(error.as_ref()) {
                 return ExitCode::from(code);
             }
             if let Some(code) = identity_commands::command_exit_code(error.as_ref()) {
@@ -393,6 +396,9 @@ async fn dispatch(parsed: Cli) -> Result<(), Box<dyn std::error::Error>> {
             IdentityAction::PushContinuum { handle } => {
                 identity_commands::run_push_continuum(&home, &handle).await
             }
+            IdentityAction::Bind { as_agent, evidence } => {
+                identity_commands::run_bind(&home, as_agent.as_deref(), &evidence).await
+            }
         },
 
         Command::State(args) => match args.action {
@@ -529,14 +535,7 @@ async fn dispatch(parsed: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         .into())
                 }
             };
-            send_commands::run_msg(
-                &home,
-                default_or(socket, &home),
-                room.named(),
-                &body,
-                to.map(airc_core::PeerId::from_uuid),
-            )
-            .await
+            send_commands::run_msg(&home, default_or(socket, &home), room.named(), &body, to).await
         }
         Command::Publish {
             room,
@@ -653,18 +652,7 @@ async fn dispatch(parsed: Cli) -> Result<(), Box<dyn std::error::Error>> {
             } => transport_commands::run_health(&home, quiet, degraded_only, fail, json).await,
         },
 
-        Command::Events(args) => match args.action {
-            EventsAction::Contains { event_id, json } => {
-                events_commands::run_contains(&home, event_id, json).await
-            }
-            EventsAction::List {
-                kind,
-                header,
-                header_prefix,
-                limit,
-                json,
-            } => events_commands::run_list(&home, kind, header, header_prefix, limit, json).await,
-        },
+        Command::Events(args) => events_commands::run(&home, args.action).await,
 
         Command::Gist(args) => match args.action {
             GistAction::Get { path, default } => gist_commands::run_get(&path, &default),
@@ -728,9 +716,15 @@ async fn dispatch(parsed: Cli) -> Result<(), Box<dyn std::error::Error>> {
             auto,
             revision,
             adopt_installed,
+            hold_build,
+            release_hold,
         } => {
             let socket = cli::default_socket_path_in(&home);
-            if adopt_installed {
+            if release_hold {
+                update_commands::release_deploy_hold(&home)
+            } else if let Some(build) = hold_build {
+                update_commands::take_deploy_hold(&home, &build)
+            } else if adopt_installed {
                 update_commands::adopt_installed(&home, socket)
             } else {
                 #[cfg(windows)]

@@ -130,6 +130,13 @@ pub trait InboundFrameSink: Send + Sync {
     ) -> Result<Vec<Arc<airc_bus::Envelope>>, String> {
         Err("inbound sink does not expose owner history".to_string())
     }
+
+    /// The store that holds this owner's transcript. Backfill keeps its history
+    /// generation and its coverage maps there and nowhere else, so replacing the
+    /// transcript replaces them with it. `None`: this sink owns no history.
+    fn history_store(&self) -> Option<Arc<dyn EventStore>> {
+        None
+    }
 }
 
 /// The production sink: delivers inbound frames into the daemon's
@@ -473,6 +480,10 @@ impl InboundFrameSink for RouterInboundBridge {
             .map_err(|error| format!("owner history: {error}"))
     }
 
+    fn history_store(&self) -> Option<Arc<dyn EventStore>> {
+        Some(Arc::clone(&self.coordinator_store))
+    }
+
     async fn deliver(&self, frame: &Frame) -> InboundDeliveryVerdict {
         let mut env = match bus_envelope_for_inbound(frame) {
             Ok(env) => env,
@@ -580,6 +591,7 @@ pub(crate) fn bus_envelope_for_inbound(
     let kind = match frame.kind {
         FrameKind::Message => Kind::Message,
         FrameKind::Event => Kind::Event,
+        FrameKind::Receipt => Kind::Receipt,
         FrameKind::Control => Kind::Control,
         FrameKind::Command => Kind::Command,
         FrameKind::CommandResult => Kind::CommandResult,

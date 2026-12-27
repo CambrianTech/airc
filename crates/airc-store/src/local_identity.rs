@@ -17,6 +17,10 @@ pub struct StoredLocalIdentity {
     /// [`DEFAULT_AGENT_NAME`]; Sub-D's CLI surface creates distinct
     /// names.
     pub agent_name: String,
+    /// Custody binding (card 0f3b3126): the public key this row's secret must
+    /// derive at load time. Set by mint and legacy-json migration; `None` on
+    /// pre-binding rows, where load has nothing to check against.
+    pub expected_public_key: Option<Vec<u8>>,
 }
 
 /// The same profile-selection contract for both EventStore implementations.
@@ -35,6 +39,7 @@ pub(crate) async fn assert_profile_update_selects_agent(store: &dyn crate::Event
             created_at_ms: 42 + index as u64,
             identity: Identity::new(name),
             agent_name: name.into(),
+            expected_public_key: None,
         };
         store.insert_local_identity(row.clone()).await.unwrap();
         expected.push(row);

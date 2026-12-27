@@ -4,16 +4,20 @@
 //! Moved out of `commands.rs` unchanged (a pure move: same code, same
 //! tests). The receipt's reach rule changes in a follow-up, in this file.
 
+mod addressed;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use airc_core::RoomId;
-use airc_ipc::DaemonClient;
+use airc_ipc::{DaemonClient, LivePeers};
 use airc_lib::{Airc, PeerSpec};
 
 use crate::commands::{
-    attached_airc, ensure_daemon_running, mesh_publish_target, reject_recovery_room,
-    runtime_headers, sync_daemon_peers_for_current_rooms,
+    attached_airc, ensure_daemon_running, reject_recovery_room, runtime_headers,
+    sync_daemon_peers_for_current_rooms,
+};
+use crate::publish_target::{
+    mesh_publish_room, mesh_publish_target, mesh_recipient, PeerHandle, ROOM_AUDIENCE_WINDOW,
+    ROOM_AUDIENCE_WITHIN,
 };
 
 /// Honest one-line receipt for a completed `send`/`msg`/`publish`.
@@ -39,10 +43,10 @@ use crate::commands::{
 /// `airc doctor --health` (route status), which reads the forwarder's
 /// real ack counters.
 ///
-/// `connected_lan_peers` (from `Status`, refreshed by the daemon's
+/// `live_peers` (from `Status`, refreshed by the daemon's
 /// route-refresh loop) is the set room broadcast can ACTUALLY reach
-/// right now — the forwarder fans out only over live LAN connections.
-/// When it is `0` while peers are enrolled, the send reached NO remote
+/// right now — over live LAN sessions and open WebRTC datachannels.
+/// When its total is `0` while peers are enrolled, the send reached NO remote
 /// machine, and the receipt says so LOUDLY: enrolling a peer is an
 /// address-book entry, not a live route, and a silently-zero connected
 /// set is exactly how a fully-broken fan-out masqueraded as a healthy
@@ -51,16 +55,25 @@ fn format_send_receipt(
     channel_name: &str,
     channel_id: &str,
     enrolled_peers: usize,
-    connected_lan_peers: usize,
+    live_peers: Option<LivePeers>,
 ) -> String {
+    let Some(live_peers) = live_peers else {
+        // The daemon did not answer Status: reach is unknown, and saying "0" would be a guess.
+        return format!(
+            "queued to {channel_name} ({channel_id}) — the daemon did not answer, so which of \
+             {enrolled_peers} enrolled peer(s) are live is unknown (run `airc doctor --health`). \
+             Any scope tailing this channel on this machine still has it."
+        );
+    };
+    let live_total = live_peers.total();
     if enrolled_peers == 0 {
         format!(
             "queued to {channel_name} ({channel_id}) — 0 enrolled remote peer(s); \
              any scope tailing this channel on this machine will receive it."
         )
-    } else if connected_lan_peers == 0 {
-        // LOUD: enrolled peers exist but the daemon holds no live LAN
-        // connection, so room broadcast forwarded to nobody. This is the
+    } else if live_total == 0 {
+        // LOUD: enrolled peers exist but the daemon holds no live
+        // route, so room broadcast forwarded to nobody. This is the
         // signal whose absence let a broken fan-out read as success.
         format!(
             "queued to {channel_name} ({channel_id}) — ⚠ reached 0 of {enrolled_peers} \
@@ -73,7 +86,7 @@ fn format_send_receipt(
         // scope has ever enrolled — across every room, for all time — so printing
         // it beside a live count invites the reader to divide, and that ratio is
         // meaningless: the enrolled set is not this room's audience, and
-        // `connected_lan_peers` counts LAN links only.
+        // the live count spans every route (LAN and datachannel).
         //
         // Live 2026-08-07 that arithmetic manufactured a false alarm. "addressed 52
         // enrolled remote peer(s), 1 currently connected" reads as 2% reach; the
@@ -86,18 +99,27 @@ fn format_send_receipt(
         // So: state the live count as a plain fact with no denominator to divide
         // by, and point at `airc doctor --health`, which reads the ACK ledger
         // (#280 — delivery is a returned ack, never a connection's existence).
-        let peers = if connected_lan_peers == 1 {
-            "1 peer"
-        } else {
-            "peers"
-        };
-        let count = if connected_lan_peers == 1 {
+        let peers = if live_total == 1 { "1 peer" } else { "peers" };
+        let count = if live_total == 1 {
             String::new()
         } else {
-            format!("{connected_lan_peers} ")
+            format!("{live_total} ")
+        };
+        let routes = if live_peers.datachannel == 0 {
+            String::new()
+        } else if live_peers.lan == 0 {
+            format!(
+                " ({} over a hole-punched WebRTC datachannel)",
+                live_peers.datachannel
+            )
+        } else {
+            format!(
+                " ({} LAN, {} datachannel)",
+                live_peers.lan, live_peers.datachannel
+            )
         };
         format!(
-            "queued to {channel_name} ({channel_id}) — live to {count}{peers} now; \
+            "queued to {channel_name} ({channel_id}) — live to {count}{peers} now{routes}; \
              delivery is asynchronous and confirmed by ACK, not by this line \
              (run `airc doctor --health` for the delivery ledger). \
              {enrolled_peers} peer(s) are enrolled in this scope's address book, \
@@ -106,14 +128,6 @@ fn format_send_receipt(
         )
     }
 }
-
-/// Presence horizon for the @mention audience check. Generous on
-/// purpose: a peer who reads this room but is between heartbeats must
-/// still count as audience — this warning exists to catch a peer who
-/// has NEVER been seen here, not to police liveness.
-const MENTION_AUDIENCE_WITHIN: Duration = Duration::from_secs(48 * 60 * 60);
-/// Presence-scan window for the @mention audience check (events).
-const MENTION_AUDIENCE_WINDOW: usize = 4096;
 
 /// The leading `@name` of a message body — the human addressing
 /// convention (`airc msg @peer …`). The `@` is a label, not routing:
@@ -147,11 +161,7 @@ async fn mention_audience_warning(
 ) -> Option<String> {
     let mention = leading_mention(text)?;
     let roster = airc
-        .room_roster_in(
-            Some(channel),
-            MENTION_AUDIENCE_WITHIN,
-            MENTION_AUDIENCE_WINDOW,
-        )
+        .room_roster_in(Some(channel), ROOM_AUDIENCE_WITHIN, ROOM_AUDIENCE_WINDOW)
         .await
         .ok()?;
     mention_audience_verdict(mention, &roster, airc.peer_id(), channel_name)
@@ -164,7 +174,7 @@ async fn mention_audience_warning(
 /// honest when the roster could have answered the question at all — every
 /// OTHER peer in the window is named, so a failed match really does mean
 /// "not seen in this window". (Never "not subscribed": a peer quieter than
-/// [`MENTION_AUDIENCE_WITHIN`] is absent from the roster entirely, which is
+/// [`ROOM_AUDIENCE_WITHIN`] is absent from the roster entirely, which is
 /// why the emitted string says "not seen" and hedges the rest.)
 /// `RoomMember::display_name` is documented as `None` for a peer that is
 /// PRESENT but has not published an identity card; a mention that matches
@@ -303,22 +313,26 @@ pub async fn run_send(
     let peer_count = airc.peers().await?.len();
     // Ask the daemon how many of those peers it currently holds a LIVE
     // LAN connection to — the set room broadcast can actually reach.
-    // A cheap Status round-trip; on any failure we fall back to 0,
-    // which the receipt frames as "none currently connected" rather
-    // than inventing reach the daemon can't confirm.
-    let connected_lan_peers = DaemonClient::new(crate::cli::default_socket_path_in(home))
+    // A cheap Status round-trip; a daemon that does not answer leaves reach
+    // unknown, and the receipt says so rather than printing a guessed 0.
+    let live_peers = DaemonClient::new(crate::cli::default_socket_path_in(home))
         .status()
         .await
-        .map(|status| status.connected_lan_peers)
-        .unwrap_or(0);
+        .ok()
+        .and_then(|status| status.live_peers);
     println!(
         "{}",
-        format_send_receipt(&channel_name, &channel_id, peer_count, connected_lan_peers)
+        format_send_receipt(&channel_name, &channel_id, peer_count, live_peers)
     );
+    broadcast_event(&channel_name, receipt.event_id);
     if let Some(warning) = mention_audience_warning(&airc, text, channel, &channel_name).await {
         println!("{warning}");
     }
     Ok(())
+}
+
+fn broadcast_event(room: &str, event: airc_core::EventId) {
+    println!("Event {event}. Broadcasts have no read receipt. To address one agent use airc msg --room {room} --to <peer-id>.");
 }
 
 pub async fn run_msg(
@@ -326,18 +340,23 @@ pub async fn run_msg(
     socket: PathBuf,
     room: Option<&str>,
     text: &str,
-    to: Option<airc_core::PeerId>,
+    to: Option<PeerHandle>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     reject_recovery_room(room)?;
     let socket = ensure_daemon_running(home, socket, Vec::new()).await?;
     sync_daemon_peers_for_current_rooms(home, socket.clone()).await?;
-    let airc = Airc::attach(home, socket).await?;
+    let airc = Airc::attach(home, socket.clone()).await?;
     // Card a979e5c2 (seam #5): `--room <name>` routes ONE message
     // to a subscribed-but-not-current room without mutating this
     // scope's default-room pointer. Same shape as `airc publish`.
     // Without `--room`, the historical "current room" path runs
     // unchanged.
-    let target = mesh_publish_target(&airc, room).await?;
+    let room = mesh_publish_room(&airc, room).await?;
+    let to = match to {
+        Some(handle) => Some(mesh_recipient(home, &airc, handle, &room).await?),
+        None => None,
+    };
+    let target = airc_lib::PublishTarget::RoomByName(room.channel.to_string());
     let target = match to {
         Some(peer) => target.to_peer(peer),
         None => target,
@@ -353,16 +372,16 @@ pub async fn run_msg(
     let (channel_name, channel) = (receipt.channel_name, receipt.channel_id);
     let channel_id = channel.to_string();
     if let Some(peer) = to {
-        // Publishing has already succeeded locally. A name lookup cannot undo it.
-        let recipient = match airc.peer_alias(peer).await {
-            Ok(Some(name)) => format!("{name} ({peer})"),
-            Ok(None) => peer.to_string(),
-            Err(error) => format!("{peer} (name lookup failed: {error})"),
-        };
-        println!(
-            "Queued for {recipient} in {channel_name}. Event {}. Recipient delivery is unconfirmed.",
-            receipt.event_id
-        );
+        addressed::report(
+            &airc,
+            home,
+            socket,
+            peer,
+            &channel_name,
+            channel,
+            receipt.event_id,
+        )
+        .await;
         return Ok(());
     }
     // Same enrolled-vs-delivered honesty fix as run_send, for the
@@ -370,15 +389,16 @@ pub async fn run_msg(
     // delivery receipt; the daemon's live-connection count (Status) is
     // the set room broadcast can actually reach.
     let peer_count = airc.peers().await?.len();
-    let connected_lan_peers = DaemonClient::new(crate::cli::default_socket_path_in(home))
+    let live_peers = DaemonClient::new(crate::cli::default_socket_path_in(home))
         .status()
         .await
-        .map(|status| status.connected_lan_peers)
-        .unwrap_or(0);
+        .ok()
+        .and_then(|status| status.live_peers);
     println!(
         "{}",
-        format_send_receipt(&channel_name, &channel_id, peer_count, connected_lan_peers)
+        format_send_receipt(&channel_name, &channel_id, peer_count, live_peers)
     );
+    broadcast_event(&channel_name, receipt.event_id);
     if let Some(warning) = mention_audience_warning(&airc, text, channel, &channel_name).await {
         println!("{warning}");
     }
@@ -550,7 +570,7 @@ mod tests {
     #[test]
     fn send_receipt_does_not_imply_confirmed_delivery() {
         // 41 enrolled, all currently connected → the healthy branch.
-        let line = format_send_receipt("general", "cb2e21a1", 41, 41);
+        let line = format_send_receipt("general", "cb2e21a1", 41, Some(lan(41)));
 
         // The exact misleading phrasing is gone.
         assert!(
@@ -597,7 +617,7 @@ mod tests {
     #[test]
     fn the_receipt_never_reads_as_a_reach_ratio() {
         // The shape that caused the false alarm: a big address book, one live link.
-        let line = format_send_receipt("cambriantech", "cb2e21a1", 52, 1);
+        let line = format_send_receipt("cambriantech", "cb2e21a1", 52, Some(lan(1)));
 
         // The adjacency itself was the bug — "N enrolled …, M currently connected"
         // sitting together is what the eye divides. Neither the old phrasing nor
@@ -631,7 +651,7 @@ mod tests {
     /// reported as enrolled, never as a delivery confirmation.
     #[test]
     fn send_receipt_zero_peers_is_honest_about_local_tailers() {
-        let line = format_send_receipt("general", "cb2e21a1", 0, 0);
+        let line = format_send_receipt("general", "cb2e21a1", 0, Some(LivePeers::default()));
         assert!(!line.starts_with("sent to"), "no delivery verb: {line}");
         assert!(
             !line.contains("paired peer"),
@@ -656,7 +676,7 @@ mod tests {
     /// broken fan-out masquerade as a healthy channel for an hour.
     #[test]
     fn send_receipt_warns_loudly_when_no_peer_is_connected() {
-        let line = format_send_receipt("general", "cb2e21a1", 42, 0);
+        let line = format_send_receipt("general", "cb2e21a1", 42, Some(LivePeers::default()));
         assert!(line.contains("queued to general"), "honest verb: {line}");
         // It must NOT frame 42 enrolled as if 42 received it.
         assert!(
@@ -684,12 +704,24 @@ mod tests {
     /// connected" from the loud zero-connected case above.
     #[test]
     fn send_receipt_reports_connected_subset_when_routes_are_up() {
-        let line = format_send_receipt("general", "cb2e21a1", 42, 3);
+        let line = format_send_receipt(
+            "general",
+            "cb2e21a1",
+            42,
+            Some(LivePeers {
+                lan: 2,
+                datachannel: 1,
+            }),
+        );
         // Both facts are still disclosed — the fix was never about hiding a
         // number, it was about not pairing them as numerator and denominator.
         assert!(
             line.contains("3 peers"),
             "the live-link count is still reported: {line}"
+        );
+        assert!(
+            line.contains("(2 LAN, 1 datachannel)"),
+            "the routes are named: {line}"
         );
         assert!(
             line.contains("42 peer(s) are enrolled"),
@@ -699,5 +731,43 @@ mod tests {
             line.contains("asynchronous"),
             "still does not claim confirmed delivery: {line}"
         );
+    }
+
+    fn lan(n: usize) -> LivePeers {
+        LivePeers {
+            lan: n,
+            datachannel: 0,
+        }
+    }
+
+    /// what this catches: a peer reachable only over a hole-punched WebRTC
+    /// datachannel (another network) made the receipt say "reached 0 of 1"
+    /// while the message crossed and its ack came back. A datachannel-only
+    /// live peer must read as live, never as the loud zero case.
+    #[test]
+    fn send_receipt_counts_a_datachannel_only_peer_as_live() {
+        let line = format_send_receipt(
+            "general",
+            "cb2e21a1",
+            1,
+            Some(LivePeers {
+                lan: 0,
+                datachannel: 1,
+            }),
+        );
+        assert!(
+            line.contains("live to 1 peer now (1 over a hole-punched WebRTC datachannel)"),
+            "{line}"
+        );
+        assert!(!line.contains("reached 0"), "{line}");
+    }
+
+    // what this catches: a daemon that does not answer Status printed as "reached 0 … NONE are
+    // currently connected", a guessed zero, while a datachannel was in fact delivering.
+    #[test]
+    fn send_receipt_says_unknown_when_the_daemon_does_not_answer() {
+        let line = format_send_receipt("general", "cb2e21a1", 3, None);
+        assert!(line.contains("is unknown"), "{line}");
+        assert!(!line.contains("reached 0"), "{line}");
     }
 }

@@ -47,9 +47,10 @@ use std::time::Duration;
 use airc_diagnostics::{
     DiagnosticCode, DiagnosticComponent, DiagnosticEvent, DiagnosticSink, StderrJsonDiagnosticSink,
 };
-use tokio::time::{interval_at, Instant, MissedTickBehavior};
+use tokio::time::Instant;
 
 use crate::account_registry::AccountRegistryStore;
+use crate::webrtc_gist_signal::HANDSHAKE_RENDEZVOUS_CADENCE;
 use crate::Airc;
 
 /// Default delay before the first publish/refresh after daemon start.
@@ -301,11 +302,13 @@ pub async fn run_loop<S>(
     S: AccountRegistryStore,
 {
     let sink = StderrJsonDiagnosticSink;
-    let mut ticker = interval_at(Instant::now() + config.first_tick, config.cadence);
-    // Completion-to-start: if a tick runs long, delay the next tick a
-    // full cadence from completion rather than firing immediately to
-    // "catch up" (which would risk back-to-back gist writes).
-    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    // Completion-to-start: the next tick is armed a full cadence from the
+    // COMPLETION of the last one, never to "catch up" (which would risk
+    // back-to-back gist writes).
+    let mut next_tick = Instant::now() + config.first_tick;
+    // Woken when this node posts a WebRTC setup message in its beacon: publish
+    // it now, not at the next cadence tick (cross-network rendezvous).
+    let signal_wake = airc.webrtc_signal_wake();
 
     tokio::pin!(shutdown);
     loop {
@@ -321,13 +324,16 @@ pub async fn run_loop<S>(
             // a tick, so the wakeup is never lost.
             _ = resync.notified() => {
             }
-            _ = ticker.tick() => {
+            _ = signal_wake.notified() => {
+            }
+            _ = tokio::time::sleep_until(next_tick) => {
             }
         }
         // The selected tick covers every request already pending. Requests
         // arriving during the sweep retain their permit for a subsequent run.
         use futures::FutureExt;
         let _ = resync.notified().now_or_never();
+        let _ = signal_wake.notified().now_or_never();
         // Finish an admitted registry write before exiting. Backoff, however,
         // owns no write: waiting out a 60s denial during shutdown exceeds the
         // updater's process-exit deadline and leaves service stopped.
@@ -339,11 +345,26 @@ pub async fn run_loop<S>(
         }
         // Cadence is measured from completed work, including event-triggered
         // sweeps. A denial retries when its shared backoff expires.
-        if matches!(outcome, TickOutcome::RateLimited { .. }) {
-            ticker.reset_immediately();
-        } else {
-            ticker.reset();
-        }
+        next_tick = Instant::now()
+            + if matches!(outcome, TickOutcome::RateLimited { .. }) {
+                Duration::ZERO
+            } else {
+                next_wait(&config, &airc)
+            };
+    }
+}
+
+/// The wait before the next tick. While a WebRTC handshake waits on the
+/// registry (a setup message posted, its channel not yet open) the loop runs at
+/// [`HANDSHAKE_RENDEZVOUS_CADENCE`] so the peer's reply is read within seconds,
+/// not two minutes; it returns to the normal cadence the tick after the channel
+/// opens or the message expires. The gh governor still bounds the rate: a
+/// refused tick sleeps out its own retry-after.
+fn next_wait(config: &RegistryRefreshConfig, airc: &Airc) -> Duration {
+    if airc.webrtc_handshake_pending() {
+        config.cadence.min(HANDSHAKE_RENDEZVOUS_CADENCE)
+    } else {
+        config.cadence
     }
 }
 

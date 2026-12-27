@@ -414,6 +414,12 @@ impl ReqwestGhClient {
         Ok(second)
     }
 
+    /// Every check run at `revision` in `repo` (`owner/name`): the rollup at one commit, which
+    /// never changes once its checks finish (a card's submitted head, `card_checks`).
+    pub async fn checks_at(&self, repo: &str, revision: &str) -> Result<Vec<GhCheck>, GhError> {
+        self.read_check_rollup(repo, revision).await
+    }
+
     /// One checked paging boundary for both head checks and base allowances.
     /// The accumulator requires progress and caps the total, so this cannot
     /// chase an indefinitely growing rollup or return a partial green list.

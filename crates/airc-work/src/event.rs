@@ -51,6 +51,8 @@ pub enum WorkEvent {
     PullRequestLinked(PullRequestLinked),
     PullRequestRelinked(PullRequestRelinked),
     PullRequestMerged(PullRequestMerged),
+    /// A merge recorded on the board's approval of its card; folded only while that approval stands.
+    ApprovedPullRequestMerged(ApprovedPullRequestMerged),
     HygieneReportRecorded(HygieneReportRecorded),
     ManagerHatClaimed(ManagerHatClaimed),
     ManagerHatReleased(ManagerHatReleased),
@@ -103,6 +105,7 @@ impl WorkEvent {
             WorkEvent::PullRequestLinked(e) => e.linked_at_ms,
             WorkEvent::PullRequestRelinked(e) => e.relinked_at_ms,
             WorkEvent::PullRequestMerged(e) => e.merged_at_ms,
+            WorkEvent::ApprovedPullRequestMerged(e) => e.merged_at_ms,
             WorkEvent::HygieneReportRecorded(e) => e.report.recorded_at_ms,
             WorkEvent::ManagerHatClaimed(e) => e.claimed_at_ms,
             WorkEvent::ManagerHatReleased(e) => e.released_at_ms,
@@ -549,6 +552,20 @@ pub struct PullRequestRelinked {
 pub struct PullRequestMerged {
     pub card_id: WorkCardId,
     pub pull_request: PullRequestRef,
+    pub merged_by: PeerId,
+    pub merged_at_ms: u64,
+}
+
+/// A pull request merged on the board's approval of its card: the link it was approved under, the submission and
+/// commit approved, and the review that passed them. The fold applies it only while the board, as of this event,
+/// still shows exactly that approval (`crate::approval`); an ordinary [`PullRequestMerged`] asserts no approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovedPullRequestMerged {
+    pub card_id: WorkCardId,
+    pub pull_request: PullRequestRef,
+    pub submission_id: crate::SubmissionId,
+    pub head: GitObjectId,
+    pub review_id: crate::WorkReviewId,
     pub merged_by: PeerId,
     pub merged_at_ms: u64,
 }

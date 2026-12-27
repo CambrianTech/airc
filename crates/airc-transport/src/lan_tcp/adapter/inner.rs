@@ -100,9 +100,9 @@ pub(super) struct Inner {
     /// detects a closed connection.
     pub(super) connections: Mutex<HashMap<PeerId, Session>>,
     pub(super) next_session_id: AtomicU64,
-    /// True after the first `listen()` call so subsequent calls
-    /// error rather than silently spawning a second accept loop.
-    pub(super) listening: Mutex<bool>,
+    /// Where the one listener is bound, while it accepts. A second `listen()` is refused rather
+    /// than silently spawning another accept loop.
+    pub(super) bound: Mutex<Option<std::net::SocketAddr>>,
     pub(super) subscribers: Mutex<Vec<SubscriberHandle>>,
     pub(super) next_sub_id: AtomicU64,
     /// #9: optional observer invoked once per AUTHENTICATED inbound

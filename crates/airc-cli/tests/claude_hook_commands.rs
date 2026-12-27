@@ -114,3 +114,39 @@ fn claude_install_uninstall_round_trips_settings_with_unrelated_keys() {
         serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
     assert_eq!(removed, original);
 }
+
+// what this catches: a build that arrived by `airc update` leaving the session on the previous
+// build's hooks (no background wake on Stop, so the session idles deaf until someone re-joins).
+// The stop hook brings the settings to this build's hooks and keeps what it does not own.
+#[test]
+fn the_stop_hook_brings_settings_to_this_builds_hooks() {
+    let workspace = common::daemon_tempdir();
+    let home = workspace.path().join("agent");
+    run_ok(&home, &["init"]);
+    let config = workspace.path().join(".claude");
+    std::fs::create_dir_all(&config).unwrap();
+    let settings = config.join("settings.json");
+    std::fs::write(
+        &settings,
+        r#"{"model": "keep-me", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "airc claude-hook stop", "timeout": 5}]}]}}"#,
+    )
+    .unwrap();
+    run_hook_with_client(
+        &home,
+        "",
+        &["claude-hook", "stop"],
+        &claude_stdin("s-1", "Stop"),
+    );
+    let after: Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+    assert_eq!(after["model"], "keep-me");
+    let stop: Vec<&Value> = after["hooks"]["Stop"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|group| group["hooks"].as_array().unwrap())
+        .collect();
+    assert_eq!(stop.len(), 2, "{after}");
+    assert!(stop
+        .iter()
+        .any(|hook| hook["command"] == "airc claude-hook wake" && hook["asyncRewake"] == true));
+}

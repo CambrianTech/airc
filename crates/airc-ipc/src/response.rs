@@ -45,6 +45,8 @@ pub enum Response {
     /// daemon answers from its owner-core `scoped_state` index, never by
     /// replaying the room.
     PeerIdentityCard(PeerIdentityCardResponse),
+    /// **airc#1759.** Response to `ReopenBackfill`: where the request stands.
+    ReopenBackfill(ReopenBackfillResponse),
     /// **airc#1341.** Response to `Presence` — the channel's live ephemeral
     /// entries, each an `airc_wire::encode(&Envelope)` buffer (the `Inbox`
     /// encoding, so one client decoder serves both).
@@ -153,18 +155,15 @@ pub struct StatusResponse {
     /// only; lifecycle decisions use protocol + build metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executable: Option<String>,
-    /// Count of remote peers this daemon currently holds a LIVE LAN
-    /// connection to — the set room broadcast actually fans out to
-    /// (`RoutedForwarder` forwards only over `connected_peers()`),
-    /// refreshed by the daemon's route-refresh loop. `0` while
-    /// enrolled peers exist means a room send reaches NO remote peer:
-    /// the signal `airc send` surfaces so a broken fan-out can't
-    /// masquerade as success (the enrolled-peer "address book" count
-    /// alone hid this). `#[serde(default)]`: a daemon predating this
-    /// field decodes as `0` — treated as "unknown / none", which the
-    /// receipt frames honestly rather than as confirmed reach.
-    #[serde(default)]
-    pub connected_lan_peers: usize,
+    /// Remote peers this daemon holds a live route to right now, by route.
+    /// Room broadcast fans out over all of them. Total `0` while enrolled
+    /// peers exist means a room send reaches NO remote peer. `None` = this
+    /// daemon does not report it (reach unknown, never zero), like the other
+    /// observations here: a status field every reader must find would make
+    /// every daemon older than it unreadable, so the update handoff that
+    /// replaces that daemon could not observe it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_peers: Option<LivePeers>,
     /// Live IPC connections the daemon holds right now (request sockets
     /// in flight + attach streams). `None` = the daemon predates the
     /// field — not zero. A number that climbs while its clients hold a
@@ -244,8 +243,21 @@ pub struct IpcRoomInfo {
     pub is_default: bool,
 }
 
+/// Remote peers this daemon holds a live route to right now, by route. Room broadcast fans out over all of them.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LivePeers {
+    pub lan: usize,
+    pub datachannel: usize,
+}
+
+impl LivePeers {
+    pub fn total(&self) -> usize {
+        self.lan + self.datachannel
+    }
+}
+
 /// **#1306 slice 2.** Per-peer delivery-ledger rows. The wiring split is
-/// the same as `route_endpoints` / `connected_lan_peers`: the concrete
+/// the same as `route_endpoints` / `live_peers`: the concrete
 /// ledger lives on an `airc-lib` handle this crate must not depend on,
 /// so the host's route-refresh loop snapshots it into `DaemonState`
 /// each tick and the daemon serves that snapshot.
@@ -256,9 +268,9 @@ pub struct DeliveryStatsResponse {
     /// or with an older daemon; absence is not a current empty ledger.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sampled_at_ms: Option<u64>,
-    /// Connected LAN peers at the same refresh as `peers`, not a second IPC read.
+    /// Live peers at the same refresh as `peers`, not a second IPC read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub connected_lan_peers: Option<usize>,
+    pub live_peers: Option<LivePeers>,
 }
 
 /// One peer's end-to-end delivery accounting — mirrors
@@ -327,6 +339,29 @@ pub struct RoomTipResponse {
 pub struct PresenceResponse {
     /// Each an `airc_wire::encode(&Envelope)` buffer.
     pub envelopes: Vec<Vec<u8>>,
+}
+
+/// Where a `ReopenBackfill` request stands with the daemon's recovery owner.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "standing", rename_all = "snake_case")]
+pub enum ReopenBackfillResponse {
+    /// Stored: the record already asks down to the requested floor. `holes`
+    /// is how many stretches of it are still to be walked.
+    Reopened { holes: u64 },
+    /// Handed to the peer's pass owner and NOT yet stored: a daemon restart
+    /// before it is forgets it. Ask again until the answer is `reopened`.
+    /// `link` says whether a route to the peer exists now.
+    Queued { link: bool },
+    /// Nothing is recorded for this peer and room to reopen.
+    NoCoverage,
+    /// The daemon is not bound to the room.
+    UnknownRoom,
+    /// The daemon has no recovery owner or no history to read the record from.
+    NoHistory,
+    /// An earlier repair targeted a replaced history. This call made no
+    /// change. Check the current coverage before requesting another repair.
+    /// Said once per replacement.
+    HistoryReplaced,
 }
 
 /// Result of a `PeerIdentityCard` resolve: the peer's durable
@@ -435,6 +470,16 @@ pub struct PublishResponse {
     pub channel_id: RoomId,
 }
 
+/// Distinct response tag is positive acknowledgment that the filter was honored.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScanInboxResponse {
+    pub envelopes: Vec<Vec<u8>>,
+    pub scanned_through: IpcCursor,
+    pub has_more: bool,
+    /// Whether the store had derived every row the filter could match ([`airc_core::Settlement`]).
+    pub settlement: airc_core::Settlement,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -457,7 +502,10 @@ mod tests {
             build_commit: Some("abc123".to_string()),
             build_branch: Some("rust-rewrite".to_string()),
             executable: Some("/tmp/airc".to_string()),
-            connected_lan_peers: 2,
+            live_peers: Some(LivePeers {
+                lan: 1,
+                datachannel: 1,
+            }),
             connections: None,
             channel_count: Some(4),
             ring_entries_total: Some(12),
@@ -487,7 +535,7 @@ mod tests {
                 build_commit: None,
                 build_branch: None,
                 executable: None,
-                connected_lan_peers: 0,
+                live_peers: None,
                 connections: None,
                 channel_count: None,
                 ring_entries_total: None,
@@ -501,23 +549,21 @@ mod tests {
         );
     }
 
-    /// A daemon predating the `connected_lan_peers` field (it carries
-    /// the metadata fields but not the connection count) must decode as
-    /// `0` — "unknown / none", never a crash. Pins the `#[serde(default)]`
-    /// back-compat contract so a newer CLI can read an older daemon.
+    // what this catches: the update handoff unable to observe the daemon it is replacing. A daemon from
+    // before `live_peers` (it reported `connected_lan_peers`) must still decode, with reach unknown; a
+    // required field made `airc update --adopt-installed` refuse with "missing field `live_peers`"
+    // (measured on the M5, 2026-12-15, daemon d164ab29 -> CLI 9fee0ea0).
     #[test]
-    fn status_defaults_connected_lan_peers_for_pre_field_daemon() {
+    fn status_from_a_daemon_before_live_peers_decodes_with_reach_unknown() {
         let decoded: Response = serde_json::from_str(
-            r#"{"kind":"status","peer_id":"07e7ad58-ba56-4535-b4e5-a161a110e487","uptime_seconds":42,"ipc_protocol_version":3}"#,
+            r#"{"kind":"status","peer_id":"07e7ad58-ba56-4535-b4e5-a161a110e487","uptime_seconds":42,"ipc_protocol_version":6,"build_commit":"d164ab298209","connected_lan_peers":0}"#,
         )
         .unwrap();
         let Response::Status(status) = decoded else {
-            panic!("expected status response");
+            panic!("decoded {decoded:?}");
         };
-        assert_eq!(
-            status.connected_lan_peers, 0,
-            "a daemon without the field must decode as 0 connected peers, not error"
-        );
+        assert_eq!(status.live_peers, None);
+        assert_eq!(status.build_commit.as_deref(), Some("d164ab298209"));
     }
 
     #[test]
@@ -544,7 +590,10 @@ mod tests {
         let current = Response::DeliveryStats(DeliveryStatsResponse {
             peers: Vec::new(),
             sampled_at_ms: Some(123_000),
-            connected_lan_peers: Some(2),
+            live_peers: Some(LivePeers {
+                lan: 2,
+                datachannel: 0,
+            }),
         });
         let json = serde_json::to_string(&current).unwrap();
         assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), current);
@@ -578,6 +627,45 @@ mod tests {
         let encoded = serde_json::to_string(&original).unwrap();
         let decoded: Response = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, original);
+    }
+
+    // what this catches: the wire form of the repair verb's answer drifting
+    // between a CLI and a daemon of different builds (`standing` tag, variant
+    // and field names are literal here).
+    #[test]
+    fn reopen_backfill_response_wire_bytes_are_pinned_per_standing() {
+        for (response, expected) in [
+            (
+                ReopenBackfillResponse::Reopened { holes: 2 },
+                r#"{"kind":"reopen_backfill","standing":"reopened","holes":2}"#,
+            ),
+            (
+                ReopenBackfillResponse::Queued { link: false },
+                r#"{"kind":"reopen_backfill","standing":"queued","link":false}"#,
+            ),
+            (
+                ReopenBackfillResponse::NoCoverage,
+                r#"{"kind":"reopen_backfill","standing":"no_coverage"}"#,
+            ),
+            (
+                ReopenBackfillResponse::UnknownRoom,
+                r#"{"kind":"reopen_backfill","standing":"unknown_room"}"#,
+            ),
+            (
+                ReopenBackfillResponse::NoHistory,
+                r#"{"kind":"reopen_backfill","standing":"no_history"}"#,
+            ),
+            (
+                ReopenBackfillResponse::HistoryReplaced,
+                r#"{"kind":"reopen_backfill","standing":"history_replaced"}"#,
+            ),
+        ] {
+            let response = Response::ReopenBackfill(response);
+            let encoded = serde_json::to_string(&response).unwrap();
+            assert_eq!(encoded, expected, "wire bytes of {response:?}");
+            let decoded: Response = serde_json::from_str(expected).unwrap();
+            assert_eq!(decoded, response, "decode of pinned literal");
+        }
     }
 
     /// Card a1562dbc: the EXACT wire bytes of `RoomTip` are pinned per
@@ -699,14 +787,4 @@ mod tests {
         let decoded: Response = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, response);
     }
-}
-
-/// Distinct response tag is positive acknowledgment that the filter was honored.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ScanInboxResponse {
-    pub envelopes: Vec<Vec<u8>>,
-    pub scanned_through: IpcCursor,
-    pub has_more: bool,
-    /// Whether the store had derived every row the filter could match ([`airc_core::Settlement`]).
-    pub settlement: airc_core::Settlement,
 }

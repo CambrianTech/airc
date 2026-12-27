@@ -110,6 +110,27 @@ pub fn run_update(
         println!("Already at {after} on channel {channel}; installed and daemon state verified.");
         return Ok(());
     }
+    // The hold protects the build under test on the side that would actually be
+    // replaced: ask the installed binary what it is (None = unknown — an old or
+    // broken binary being exactly when a hold matters), fall back to the
+    // channel's memory of `before`. A target-only comparison let the channel
+    // move replace the held build anyway — the 2026-12-01 incident (card
+    // 84b6fb9d review).
+    let replaced = installed_binary_sha(&airc_exe).unwrap_or(before.clone());
+    let hold_path = airc_deploy_hold::hold_path_in(home);
+    if let Some(block) = airc_deploy_hold::check_hold_blocking(&hold_path, &replaced, &after)? {
+        match block.side {
+            airc_deploy_hold::HeldSide::InstalledBuild => println!(
+                "Update blocked by active deploy hold — {} is installed and under test (held by {}); this update would replace it",
+                block.hold.build, block.hold.holder
+            ),
+            airc_deploy_hold::HeldSide::TargetBuild => println!(
+                "Update blocked by active deploy hold — {after} is under test (held by {})",
+                block.hold.holder
+            ),
+        }
+        return Ok(());
+    }
 
     let prepared = crate::update_artifact::PreparedInstall::prepare(
         std::ffi::OsStr::new("bash"),
@@ -380,6 +401,26 @@ pub fn run_update_auto(
         println!(
             "Source is at {after} on channel {channel} but the installed binary does not report it — reinstalling."
         );
+    }
+    // The hold protects the build under test on the side that would actually be
+    // replaced: ask the installed binary what it is (None = unknown), fall back
+    // to the channel's memory of `before`. Target-only comparison let the
+    // channel move replace the held build anyway — the incident this crate
+    // exists for (card 84b6fb9d review).
+    let replaced = installed_binary_sha(&airc_exe).unwrap_or(before.clone());
+    let hold_path = airc_deploy_hold::hold_path_in(home);
+    if let Some(block) = airc_deploy_hold::check_hold_blocking(&hold_path, &replaced, &after)? {
+        match block.side {
+            airc_deploy_hold::HeldSide::InstalledBuild => println!(
+                "Auto-update blocked by active deploy hold — {} is installed and under test (held by {}); this update would replace it",
+                block.hold.build, block.hold.holder
+            ),
+            airc_deploy_hold::HeldSide::TargetBuild => println!(
+                "Auto-update blocked by active deploy hold — {after} is under test (held by {})",
+                block.hold.holder
+            ),
+        }
+        return Ok(());
     }
 
     let prepared = crate::update_artifact::PreparedInstall::prepare(
@@ -892,6 +933,69 @@ fn command_error(label: &str, output: &Output) -> String {
     format!("{label} failed: {detail}")
 }
 
+/// Take a deploy hold on the given build SHA. Writes the hold file inside the
+/// given airc home with a default duration of 24 hours — and says where, so an
+/// operator never believes a hold was taken when none was (review item 1).
+pub fn take_deploy_hold(home: &Path, build: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let hold_path = airc_deploy_hold::hold_path_in(home);
+    // Try to get the current identity name from the home directory
+    let identity_name = resolve_identity_name(home).unwrap_or_else(|| "unknown".to_string());
+    airc_deploy_hold::take_hold(&hold_path, build.to_string(), identity_name, 24 * 3600)?;
+    println!(
+        "Deploy hold taken: {build} (expires in 24h) at {}",
+        hold_path.display()
+    );
+    Ok(())
+}
+
+/// Release any active deploy hold by deleting the hold file — and say what was
+/// released, or that there was nothing to release. An unreadable hold is still
+/// a file the operator wants gone: it is removed and named as corrupt (review
+/// item 2), not surfaced as an error.
+pub fn release_deploy_hold(home: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let hold_path = airc_deploy_hold::hold_path_in(home);
+    match airc_deploy_hold::read_hold(&hold_path) {
+        Ok(Some(hold)) => {
+            airc_deploy_hold::release_hold(&hold_path)?;
+            println!(
+                "Deploy hold released: {} (held by {})",
+                hold.build, hold.holder
+            );
+        }
+        Ok(None) => println!(
+            "No active deploy hold to release at {}",
+            hold_path.display()
+        ),
+        Err(airc_deploy_hold::HoldError::InvalidFormat(reason)) => {
+            airc_deploy_hold::release_hold(&hold_path)?;
+            println!(
+                "Removed an unreadable deploy hold at {} ({reason})",
+                hold_path.display()
+            );
+        }
+        Err(other) => return Err(other.into()),
+    }
+    Ok(())
+}
+
+/// Resolve the current identity name from the home directory.
+pub fn resolve_identity_name(home: &Path) -> Option<String> {
+    // Try reading from identity.json if it exists
+    let identity_file = home.join("identity.json");
+    if identity_file.exists() {
+        if let Ok(contents) = std::fs::read_to_string(&identity_file) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&contents) {
+                if let Some(name) = val.get("name").and_then(|v| v.as_str()) {
+                    return Some(name.to_string());
+                }
+            }
+        }
+    }
+    // Fallback to username
+    std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .ok()
+}
 #[cfg(test)]
 mod tests {
     #[test]

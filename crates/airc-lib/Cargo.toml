@@ -57,11 +57,12 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "1"
 tokio = { version = "1", features = ["rt", "sync", "time", "macros", "process"] }
+igd-next = { version = "0.18", default-features = false, features = ["aio_tokio"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
-rtc = "0.20.0-alpha.1"
-rtc-media = "0.20.0-alpha.1"
+rtc = "0.20.5"
+rtc-media = "0.20.5"
 uuid = { version = "1", features = ["v4", "v5"] }
-webrtc = { version = "0.20.0-alpha.1", default-features = false, features = ["runtime-tokio"] }
+webrtc = { version = "0.20.5", default-features = false, features = ["runtime-tokio"] }
 
 [features]
 # Card bac49e0c: `MockGhClient` testable impl of `gh_client::GhClient`.
@@ -74,6 +75,7 @@ mock = ["tokio/net", "tokio/io-util"]
 [dev-dependencies]
 # Test binaries may open stores without installing a write admission.
 airc-store = { path = "../airc-store", features = ["test-fixtures"] }
+airc-work = { path = "../airc-work", features = ["test-fixtures"] }
 airc-daemon = { path = "../airc-daemon" }
 airc-protocol = { path = "../airc-protocol" }
 # A submission built whole in a unit test (its artifact is a blob reference).

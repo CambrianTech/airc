@@ -7,16 +7,16 @@
 //! turn, oldest first, so a scope with months of backlog emitted months-old chat on
 //! every hook call and never drained (card ba22c72c, the M5 on 2026-10-26). Now a
 //! turn opens it the way a chat client opens a channel: the store's count of the
-//! range with its original times, and the newest page of room events whole, once
-//! ([`AgentDeliveryTurn::history_summary`]). Requests addressed to this identity
+//! range with its original times, once, and no event of it replayed
+//! ([`AgentDeliveryTurn::history_summary`]; card b8132290). Requests addressed to this identity
 //! page on later turns until every one is shown, and only then does the range
 //! settle. The history itself stays durable for `airc inbox`.
 //!
 //! Live delivery is oldest first, but only within what one turn can read. A
 //! consumer further behind than one turn re-attaches at the present
 //! (`prepare_delivery_owned`, the one owner of that decision): what it missed is
-//! deliberately presented as bounded history (the count with its times, the
-//! newest page whole, and every addressed request until emitted) instead of
+//! deliberately presented as bounded history (the count with its times and every
+//! addressed request until emitted) instead of
 //! being replayed in ambient live order. The re-attach never moves `live`, the
 //! delivery proof: nothing it reclassified was shown.
 use crate::{Airc, AircError, EventFilter, EventScan};
@@ -345,7 +345,13 @@ impl AgentDeliveryTurn {
             }
             turn.state.live = delivered;
             advance_read_marker(&turn.airc, &turn.state.live).await?;
+            let me = turn.airc.peer_id();
+            let mut owed: Vec<crate::Owed> = turn.live.events[..live_end]
+                .iter()
+                .filter_map(|event| crate::Owed::of(event, me))
+                .collect();
             if let (true, Some(progress)) = (settle_history, turn.progress.take()) {
+                owed.extend(progress.owed);
                 turn.state.history_counted |= progress.counted_shown;
                 if turn.state.one_page {
                     // One page shown: the rest of the backlog is settled, never walked.
@@ -361,7 +367,20 @@ impl AgentDeliveryTurn {
                     turn.state.unsearched = progress.unsearched;
                 }
             }
-            persist(&turn.airc, &turn.consumer, &turn.state).await
+            persist(&turn.airc, &turn.consumer, &turn.state).await?;
+            // The consumer was shown these: their senders hear so. The delivery itself is
+            // settled above, so a refused receipt is said and never undoes it.
+            if let Err(error) = turn.airc.send_read_receipts(owed).await {
+                turn.airc.emit_diag(
+                    airc_diagnostics::DiagnosticEvent::error(
+                        airc_diagnostics::DiagnosticComponent::Subscriber,
+                        airc_diagnostics::DiagnosticCode::DeliveryAckSendFailed,
+                        "read receipts not sent for a shown delivery turn",
+                    )
+                    .with_field("error", error),
+                );
+            }
+            Ok(())
         })
         .await
         .map_err(fail)?
@@ -391,10 +410,6 @@ fn prefix(
     })
 }
 impl Airc {
-    /// Initialize the partition once, then prepare a bounded live page. History
-    /// before the first attachment is left for [`AgentDeliveryTurn::history_summary`].
-    /// Scope changes fail explicitly: a global cursor cannot safely cover newly
-    /// joined rooms' older events. Legacy checkpoints and general history are untouched.
     /// Test fixture: the agent last read before every event (its read marker at the start),
     /// the condition history tests model. Production markers only move forward.
     #[doc(hidden)]
@@ -413,6 +428,11 @@ impl Airc {
         Ok(())
     }
 
+    /// Initialize the partition once, then prepare a bounded live page. History
+    /// before the first attachment is left for [`AgentDeliveryTurn::history_summary`].
+    /// The turn reads the rooms the scope is subscribed to now: a room joined since the
+    /// last turn is read from this consumer's position on, and its older events are
+    /// history, a pull. Legacy checkpoints and general history are untouched.
     pub async fn prepare_agent_delivery(
         &self,
         consumer: &str,
@@ -497,18 +517,35 @@ impl Airc {
         }
         let mut state =
             if let Some(row) = self.inner.store.get_scoped_state(SCOPE, &consumer).await? {
-                let state: State = serde_json::from_str(&row.value_json).map_err(fail)?;
-                if row.version != 1
-                    || state.version != 1
-                    || state.rooms != channels
-                    || state.source != source
-                    || key(&state.summarized) > key(&state.boundary)
-                {
+                let mut state: State = serde_json::from_str(&row.value_json).map_err(fail)?;
+                // Positions this reader cannot interpret are refused, each by its own name:
+                // another format, another cursor authority's numbers, an order no writer makes.
+                if row.version != 1 || state.version != 1 {
                     return Err(fail(
-                        "unsupported or changed delivery scope/state; history retained",
+                        "delivery state is in another format; history retained",
                     ));
                 }
-                let mut state = state;
+                if state.source != source {
+                    return Err(fail(
+                        "delivery state belongs to another cursor authority; history retained",
+                    ));
+                }
+                if key(&state.summarized) > key(&state.boundary) {
+                    return Err(fail("delivery state is out of order; history retained"));
+                }
+                // A changed subscription is not one of them. Joining and leaving rooms is what
+                // an agent does all day, and every room's events are in the one order these
+                // positions are in, so the state follows the subscription: a room joined since
+                // is read from where this consumer already is (its older history is a pull, as
+                // for any reader) and a room left is no longer read. This used to be refused,
+                // and nothing ever repaired the row: one `airc join <room>` and every later
+                // hook call of that session failed, to stderr, until the session ended. The
+                // M5's operator agent read nothing addressed to it for a day while peers asked
+                // it four times to restart its node (2026-12-24).
+                if state.rooms != channels {
+                    state.rooms = channels.clone();
+                    persist(self, &consumer, &state).await?;
+                }
                 // A session seeded at the start of time (before read markers) owes nothing
                 // older than what this agent already read. Only that seed is clamped: a
                 // request that arrived during a later outage stays owed, as a chat client

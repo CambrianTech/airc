@@ -2103,7 +2103,10 @@ fn relink_for_unknown_card_errors_strict_and_skips_windowed() {
         projection.apply(&event),
         Err(ProjectionError::UnknownCard(WorkCardId::from_u128(404)))
     );
-    assert_eq!(projection.apply_windowed(&event), Ok(()));
+    assert_eq!(
+        projection.apply_windowed(&event),
+        Ok(Fold::Unapplied(Unapplied::OutsideWindow))
+    );
 }
 
 fn durable_fixture(at: u64) -> (WorkBoardProjection, WorkCardId, ClaimId, PeerId) {

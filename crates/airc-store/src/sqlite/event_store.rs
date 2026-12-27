@@ -17,6 +17,32 @@ impl EventStore for SqliteEventStore {
         SqliteEventStore::insert_local_identity(self, identity).await
     }
 
+    async fn delete_local_identity_if_matching(
+        &self,
+        agent_name: &str,
+        peer_id: PeerId,
+        client_id: ClientId,
+        expected_public_key: Option<Vec<u8>>,
+    ) -> Result<bool, StoreError> {
+        SqliteEventStore::delete_local_identity_if_matching(
+            self,
+            agent_name,
+            peer_id,
+            client_id,
+            expected_public_key,
+        )
+        .await
+    }
+
+    async fn bind_local_identity_public_key(
+        &self,
+        agent_name: &str,
+        expected_public_key: Vec<u8>,
+    ) -> Result<bool, StoreError> {
+        SqliteEventStore::bind_local_identity_public_key(self, agent_name, expected_public_key)
+            .await
+    }
+
     async fn save_local_identity_card(
         &self,
         agent_name: &str,
@@ -159,17 +185,8 @@ impl EventStore for SqliteEventStore {
         channel: Option<RoomId>,
         limit: usize,
     ) -> Result<Vec<TranscriptEvent>, StoreError> {
-        // Strictly after the cursor: lamport > c.lamport
-        //   OR (lamport == c.lamport AND event_id > c.event_id).
-        // Two-key tiebreak so events with identical lamports remain
-        // ordered deterministically.
-        let cursor_lamport = cursor.lamport as i64;
-        let cursor_event_id = cursor.event_id.as_uuid();
-        let strictly_after = Expr::col(event::Column::Lamport)
-            .gt(cursor_lamport)
-            .or(Expr::col(event::Column::Lamport)
-                .eq(cursor_lamport)
-                .and(Expr::col(event::Column::EventId).gt(cursor_event_id)));
+        // Strictly after the cursor (`cursor_range`: one index seek on (lamport, event_id)).
+        let strictly_after = crate::cursor_range::event_after(cursor);
         let mut query = event::Entity::find()
             .filter(strictly_after)
             .order_by_asc(event::Column::Lamport)
