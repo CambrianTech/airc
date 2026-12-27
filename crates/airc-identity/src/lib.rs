@@ -673,6 +673,33 @@ impl LocalIdentity {
         })
     }
 
+    /// Write the secret this home keeps as `identity.key` under `agent_name`'s own file, when it derives
+    /// `public_key_evidence`: that name's key from before each name had a file (#402). The evidence must be independent of
+    /// this home, as for [`Self::bind`]. `identity.key` is left as it is. `false`, and nothing written, when there is none
+    /// or it holds another secret.
+    pub fn name_key(
+        home: &Path,
+        agent_name: &str,
+        public_key_evidence: &[u8; 32],
+    ) -> Result<bool, IdentityError> {
+        let unnamed = match std::fs::read(Self::key_path(home)) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        let Ok(secret) = <[u8; 32]>::try_from(unnamed.as_slice()) else {
+            return Err(IdentityError::BadKeyLength(unnamed.len()));
+        };
+        if PeerKeypair::from_secret_bytes(&secret).public_bytes() != *public_key_evidence {
+            return Ok(false);
+        }
+        match write_owner_only(&Self::agent_key_path(home, agent_name), &secret) {
+            // another process opening this home named it first: what it wrote is judged by the bind and the open that follow
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(true),
+            written => written.map(|()| true).map_err(IdentityError::from),
+        }
+    }
+
     fn load_with_metadata_for_agent(
         home: &Path,
         stored: StoredLocalIdentity,
