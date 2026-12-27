@@ -525,12 +525,24 @@ impl Airc {
     ///
     /// — but spelled as one method so consumers don't reach for the
     /// private builder.
+    ///
+    /// Unlike `open_as`, this ALSO runs the store lifecycle compaction (Fable on #1724 item 1):
+    /// attaching to serve makes this process the resident for its OWN store — and only there, and
+    /// only that one. The machine file under wire_root is never compacted from an attach: the
+    /// daemon's startup is its one owner (Fable on #1724). `machine_account_home` usually derives a
+    /// path distinct from the scope home, but the two CAN be the same directory — a temp-rooted
+    /// scope is its own account boundary on every platform (`machine_account_home_for`) — and when
+    /// they are one file it belongs to the daemon alone: `open_inner` then compacts nothing at all.
+    /// A resident's home has ONE attaching process, and nothing here arbitrates two: the per-path
+    /// write gate orders writers inside one process only.
     pub async fn attach_as(
         home: impl Into<PathBuf>,
         agent_name: impl Into<String>,
         socket: impl Into<PathBuf>,
     ) -> Result<Self, AircError> {
-        let airc = Self::open_as(home, agent_name).await?;
+        // The attaching constructor: this process attaches to SERVE, so its stores reach the one
+        // lifecycle compaction (Fable on #1724 item 1) — inside open_inner, before its drain.
+        let airc = Self::open_attaching(home, Some(agent_name.into()), None).await?;
         Ok(airc.with_daemon_client(DaemonClient::new(socket.into())))
     }
 
@@ -572,7 +584,8 @@ impl Airc {
         socket: impl Into<PathBuf>,
         peer_id: PeerId,
     ) -> Result<Self, AircError> {
-        let airc = Self::open_as_with_peer_id(home, agent_name, peer_id).await?;
+        // The attaching constructor, peer-id form: same lifecycle compaction as attach_as.
+        let airc = Self::open_attaching(home, Some(agent_name.into()), Some(peer_id)).await?;
         Ok(airc.with_daemon_client(DaemonClient::new(socket.into())))
     }
 
@@ -602,7 +615,7 @@ impl Airc {
         let home: PathBuf = home.into();
         std::fs::create_dir_all(&home).map_err(IdentityError::Io)?;
         let wire_root = machine_account_home(&home).into_path_buf();
-        Self::open_inner(home, wire_root, policy, None, None).await
+        Self::open_inner(home, wire_root, policy, None, None, false).await
     }
 
     /// Variant of [`open_with_policy`] that pins the local agent name
@@ -615,7 +628,15 @@ impl Airc {
         let home: PathBuf = home.into();
         std::fs::create_dir_all(&home).map_err(IdentityError::Io)?;
         let wire_root = machine_account_home(&home).into_path_buf();
-        Self::open_inner(home, wire_root, policy, Some(agent_name.into()), None).await
+        Self::open_inner(
+            home,
+            wire_root,
+            policy,
+            Some(agent_name.into()),
+            None,
+            false,
+        )
+        .await
     }
 
     /// Variant of [`open_with_policy_as`] that also ADOPTS a caller-supplied
@@ -639,6 +660,7 @@ impl Airc {
             policy,
             Some(agent_name.into()),
             Some(peer_id),
+            false,
         )
         .await
     }
@@ -660,6 +682,30 @@ impl Airc {
             VerificationPolicy::Strict,
             None,
             None,
+            false,
+        )
+        .await
+    }
+
+    /// Open exactly as [`open_with_policy_as`] / [`open_with_policy_as_with_peer_id`] do — same
+    /// derivation, same identity handling — for the two ATTACHING constructors, with the store
+    /// lifecycle compaction on (Fable on #1724 item 1): "call it where a serving owner attaches,
+    /// and only there." The rebuild runs inside open_inner before its background drain spawns.
+    async fn open_attaching(
+        home: impl Into<PathBuf>,
+        agent_name: Option<String>,
+        peer_id: Option<PeerId>,
+    ) -> Result<Self, AircError> {
+        let home: PathBuf = home.into();
+        std::fs::create_dir_all(&home).map_err(IdentityError::Io)?;
+        let wire_root = machine_account_home(&home).into_path_buf();
+        Self::open_inner(
+            home,
+            wire_root,
+            VerificationPolicy::Strict,
+            agent_name,
+            peer_id,
+            true,
         )
         .await
     }
@@ -674,6 +720,14 @@ impl Airc {
         // `None` mints a random id, the historical behavior. Ignored without
         // an `agent_name` (the anonymous default-scope path never pins ids).
         peer_id: Option<PeerId>,
+        // The store lifecycle compaction runs ONLY on the attaching constructors
+        // (`Airc::attach_as` / `attach_as_with_peer_id`, via `open_attaching`) — "call it where a
+        // serving owner attaches, and only there" (Fable on #1724 item 1). Plain open/open_as/
+        // attach pass false: a short CLI open must never rebuild against a live writer in another
+        // process, and the per-path gate orders writers inside ONE process only. When true, the
+        // rebuild happens in the common open tail (`finish_open`) — before any store drain spawns,
+        // so no write of this handle's own admission precedes it.
+        compact_stores_at_attach: bool,
     ) -> Result<Self, AircError> {
         // Every store this opens (identity, trust, the scope and coordinator
         // stores) is admitted by this process's rule (`store_admission`).
@@ -694,7 +748,7 @@ impl Airc {
                 load().await?
             }
         };
-        Self::finish_open(identity, home, wire_root, policy).await
+        Self::finish_open(identity, home, wire_root, policy, compact_stores_at_attach).await
     }
 
     /// Explicit initialisation verb behind `airc init` (no `--as`): open the
@@ -766,7 +820,7 @@ impl Airc {
                 }
             }
         };
-        Self::finish_open(identity, home, wire_root, policy).await
+        Self::finish_open(identity, home, wire_root, policy, false).await
     }
 
     /// Common tail of every successful substrate construction: registry
@@ -779,6 +833,9 @@ impl Airc {
         home: PathBuf,
         wire_root: PathBuf,
         policy: VerificationPolicy,
+        // Forwarded from `open_inner` (true only on the attaching constructors); the explicit
+        // INIT path passes false. Runs before the first drain spawn — see the guard below.
+        compact_stores_at_attach: bool,
     ) -> Result<Self, AircError> {
         std::fs::create_dir_all(&wire_root).map_err(IdentityError::Io)?;
         peers_store::add(
@@ -789,11 +846,34 @@ impl Airc {
         .await?;
 
         let store_path = home.join(EVENTS_DB_FILENAME);
+        let coordinator_store_path = wire_root.join(EVENTS_DB_FILENAME);
         let home_store = Arc::new(SqliteEventStore::open_path(&store_path).await?);
+        // The attaching constructors' lifecycle compaction (Fable on #1724 item 1): the resident's
+        // event store reaches the same one-owner rebuild as the daemon's machine store, before its
+        // background drain admits the first write. open_path deliberately stays plain for every
+        // other constructor — a short CLI open never rebuilds against a live writer in another process.
+        // The two paths CAN be one file (Fable on #1724's second review): home IS the machine
+        // account's home whenever `machine_account_home_for` returns it unchanged — every temp-rooted
+        // scope, since a temp-rooted scope is its own account boundary. That file belongs to the
+        // daemon alone, so when the two paths are equal an attach rebuilds nothing at all.
+        // `compact_stores_at_attach` is forwarded by `open_inner` (the attaching constructors'
+        // flag); the explicit INIT path passes false — an init never rebuilds against a live writer.
+        if compact_stores_at_attach
+            && crate::socket_path::normalized_path(&store_path)
+                != crate::socket_path::normalized_path(&coordinator_store_path)
+        {
+            airc_store::store_compaction::before_serving(&home_store).await;
+        }
         drain_in_background(&home_store, &store_path);
         let store: Arc<dyn EventStore> = home_store;
-        let coordinator_store_path = wire_root.join(EVENTS_DB_FILENAME);
-        let coordinator = Arc::new(SqliteEventStore::open_path(&coordinator_store_path).await?);
+        // The machine file is NOT this process's to rebuild (Fable on #1724): wire_root is the
+        // daemon's, and the daemon's startup already calls before_serving on it as that file's one
+        // owner. An attach from another process must never VACUUM a live writer's file — on a
+        // rollout that is every resident at once against a daemon still serving a legacy machine
+        // store. Only the resident's own store above reaches the lifecycle compaction, and only when
+        // it is not this same file (the guard compares the two normalized paths).
+        let coordinator = SqliteEventStore::open_path(&coordinator_store_path).await?;
+        let coordinator = Arc::new(coordinator);
         drain_in_background(&coordinator, &coordinator_store_path);
         let coordinator_store: Arc<dyn EventStore> = coordinator;
 
@@ -3337,6 +3417,84 @@ mod publish_identity_tests {
         );
     }
 
+    // What this catches (Fable on #1724's second review): an attach rebuilding a file that is not
+    // its own. open_inner takes wire_root as an argument, so both derivations are testable here in
+    // one process — the integration path cannot pick its own wire_root (a temp-rooted scope IS its
+    // own account boundary, machine_account_home_for), which is how tests/attach_compaction.rs came
+    // to assert something the derivation never gives it. Case A: distinct roots — the resident's
+    // legacy store is rebuilt by the attach; the machine file stays legacy, the daemon's alone.
+    #[tokio::test]
+    async fn attach_with_distinct_roots_rebuilds_home_and_leaves_the_machine_file_legacy() {
+        let dir = tempdir().unwrap();
+        let home = dir.path().join("home");
+        let wire = dir.path().join("wire");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&wire).unwrap();
+        for root in [&home, &wire] {
+            airc_store::sqlite::create_legacy_event_store_file(&root.join(EVENTS_DB_FILENAME))
+                .await
+                .unwrap();
+        }
+
+        Airc::open_inner(
+            home.clone(),
+            wire.clone(),
+            VerificationPolicy::Strict,
+            Some("attach-distinct-roots".into()),
+            None,
+            true,
+        )
+        .await
+        .expect("attaching open with distinct roots");
+
+        let home_after = SqliteEventStore::open_path(&home.join(EVENTS_DB_FILENAME))
+            .await
+            .unwrap();
+        assert!(
+            home_after.is_incremental().await.unwrap(),
+            "the resident's own legacy store is rebuilt before the attach admits its first write"
+        );
+        let machine_after = SqliteEventStore::open_path(&wire.join(EVENTS_DB_FILENAME))
+            .await
+            .unwrap();
+        assert!(
+            !machine_after.is_incremental().await.unwrap(),
+            "the machine file belongs to the daemon alone: an attach must not rebuild it"
+        );
+    }
+
+    // Case B (Fable on #1724's second review): home IS the machine-account home — every temp-rooted
+    // scope, since machine_account_home_for returns a temp-rooted scope unchanged. There store_path
+    // and coordinator_store_path are one file, that file belongs to the daemon alone, and the attach
+    // must compact NOTHING: not even "its own" store, because it is the daemon's file.
+    #[tokio::test]
+    async fn attach_with_home_as_the_machine_root_compacts_nothing() {
+        let dir = tempdir().unwrap();
+        let home = dir.path().to_path_buf();
+        airc_store::sqlite::create_legacy_event_store_file(&home.join(EVENTS_DB_FILENAME))
+            .await
+            .unwrap();
+
+        Airc::open_inner(
+            home.clone(),
+            home.clone(),
+            VerificationPolicy::Strict,
+            Some("attach-same-root".into()),
+            None,
+            true,
+        )
+        .await
+        .expect("attaching open with one root");
+
+        let after = SqliteEventStore::open_path(&home.join(EVENTS_DB_FILENAME))
+            .await
+            .unwrap();
+        assert!(
+            !after.is_incremental().await.unwrap(),
+            "when home is the machine-account home, the one file belongs to the daemon: attach rebuilds nothing"
+        );
+    }
+
     // published yet'). After publish_identity, the persisted identity
     // card carries the agent name. Daemon-independent read so it pins
     // the persistence guarantee, not the transcript path.
@@ -3438,6 +3596,7 @@ mod publish_identity_tests {
                 VerificationPolicy::Strict,
                 Some(name.into()),
                 None,
+                false,
             )
             .await
             .expect("reopen same selected agent");

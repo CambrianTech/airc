@@ -729,6 +729,18 @@ fn has_windows_drive_prefix(path: &str) -> bool {
     bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic()
 }
 
+/// Create a legacy `auto_vacuum=0` event store at `path`: schema only, no vacuum mode set — what
+/// every binary before #1653 left behind. Test-only (never enabled by a production build): lets an
+/// integration test place the pre-#1653 files that startup paths must handle — a resident's own and
+/// the daemon's machine file — without going through the store API, which only makes incremental
+/// files today (Fable on #1724).
+#[cfg(any(test, feature = "test-fixtures"))]
+pub async fn create_legacy_event_store_file(path: &std::path::Path) -> Result<(), sea_orm::DbErr> {
+    let raw = sea_orm::Database::connect(&sqlite_file_url(path)).await?;
+    <crate::migration::Migrator as sea_orm_migration::MigratorTrait>::up(&raw, None).await?;
+    Ok(())
+}
+
 impl SqliteEventStore {
     async fn beacon_from_model(&self, row: beacon::Model) -> Result<StoredBeacon, StoreError> {
         let channels = beacon_channel::Entity::find()

@@ -67,6 +67,7 @@ mod settling;
 pub mod sqlite;
 mod sqlite_only;
 pub mod store;
+pub mod store_compaction;
 pub mod subscriptions;
 mod write_gate;
 

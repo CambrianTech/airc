@@ -572,34 +572,52 @@ impl SqliteEventStore {
 
     /// The one rebuild a legacy `auto_vacuum=0` file needs: a full VACUUM that also makes it
     /// incremental, then a TRUNCATE checkpoint. It holds every write for the whole rebuild (6.8 s
-    /// on a 2.9 GB file), so it runs only in a lifecycle stop window where nothing writes: the
-    /// daemon before it serves its file, and `airc store compact` for a store a process opens
-    /// itself, while that process is down. An incremental file is returned as it is.
+    /// on a 2.9 GB file), so it runs only at the lifecycle points where ONE owner decides
+    /// (`Fable on #1724`): `store_compaction::before_serving` in this crate calls it for the
+    /// daemon's store before binding and for a resident's store inside the ATTACHING constructors
+    /// (`Airc::attach_as` / `attach_as_with_peer_id`) before open_inner spawns the background
+    /// drain; `airc store compact` re-invokes it for a process whose resident cannot start until
+    /// the file shrinks. Plain opens never do — a short CLI open must never rebuild against a live
+    /// writer in another process (the per-path gate orders writers inside one process only). An
+    /// incremental file is returned as it is, silently: one pragma read, nothing to say.
     pub async fn compact(&self) -> Result<StoreFootprint, StoreError> {
+        Ok(self.compact_lifecycle().await?.0)
+    }
+
+    /// The lifecycle owner's shape of [`SqliteEventStore::compact`]: the same rebuild, plus which
+    /// caller actually ran it. The mode is checked twice — once outside (the common incremental
+    /// file costs one pragma read and never takes the gate), and again INSIDE the write gate: a
+    /// second racer that passed the outer check finds the file already rebuilt and returns
+    /// `(footprint, false)` without holding every write for a VACUUM that would do nothing
+    /// (Fable on #1724 item 2 — the re-check used to happen only before the gate). Only the
+    /// caller whose rebuild ran says so in its diagnostic.
+    pub(crate) async fn compact_lifecycle(&self) -> Result<(StoreFootprint, bool), StoreError> {
         if self.is_incremental().await? {
-            return self.footprint().await;
+            return Ok((self.footprint().await?, false));
         }
-        self.reclaim(Reclaim::Full).await
+        let _write = self.admit_write().await?;
+        if self.is_incremental().await? {
+            // Re-checked under the gate: another lifecycle caller got here first and rebuilt.
+            return Ok((self.footprint().await?, false));
+        }
+        Ok((self.rebuild_full().await?, true))
     }
 
     /// Give freelist pages back to the filesystem. See [`Reclaim`] for the cost of
     /// each mode; the caller decides when the daemon can afford which.
     pub async fn reclaim(&self, mode: Reclaim) -> Result<StoreFootprint, StoreError> {
         let _write = self.admit_write().await?;
-        let db = self.connection();
         match mode {
             Reclaim::Full => {
-                // Set the mode first: VACUUM is what makes an auto_vacuum change
-                // take effect, so one full pass buys every later incremental one.
-                sqlite_only(db, SqliteOnly::AutoVacuumIncremental).await?;
-                sqlite_only(db, SqliteOnly::Vacuum).await?;
-                // In WAL mode the vacuumed image lands in the log, and the OS file keeps
-                // its old length until a checkpoint truncates it (BigMama, 2026-09-26:
-                // page accounting said 789 MB while the file was 2.92 GB plus a 1.6 GB
-                // WAL). The doctor line reads the file, so the reclaim finishes the job.
-                sqlite_only(db, SqliteOnly::WalCheckpointTruncate).await?;
+                // The same gated re-check as compact_lifecycle: whoever reaches a Full rebuild
+                // second finds the file already incremental and holds no write for it.
+                if self.is_incremental().await? {
+                    return self.footprint().await;
+                }
+                self.rebuild_full().await
             }
             Reclaim::Incremental => {
+                let db = self.connection();
                 // Bounded steps, yielding between them. A step that frees nothing
                 // ends the loop: an `auto_vacuum=0` file ignores the pragma, and
                 // waiting on its freelist to shrink would never end.
@@ -613,8 +631,23 @@ impl SqliteEventStore {
                     free = now;
                     tokio::task::yield_now().await;
                 }
+                self.footprint().await
             }
         }
+    }
+
+    /// The Full rebuild itself — auto_vacuum mode first (VACUUM is what makes the change take
+    /// effect, so one pass buys every later incremental one), then VACUUM, then a TRUNCATE
+    /// checkpoint. The caller holds the write gate; this takes no second admission.
+    async fn rebuild_full(&self) -> Result<StoreFootprint, StoreError> {
+        let db = self.connection();
+        sqlite_only(db, SqliteOnly::AutoVacuumIncremental).await?;
+        sqlite_only(db, SqliteOnly::Vacuum).await?;
+        // In WAL mode the vacuumed image lands in the log, and the OS file keeps
+        // its old length until a checkpoint truncates it (BigMama, 2026-09-26:
+        // page accounting said 789 MB while the file was 2.92 GB plus a 1.6 GB
+        // WAL). The doctor line reads the file, so the reclaim finishes the job.
+        sqlite_only(db, SqliteOnly::WalCheckpointTruncate).await?;
         self.footprint().await
     }
 
