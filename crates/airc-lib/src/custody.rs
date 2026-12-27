@@ -35,10 +35,11 @@ pub(crate) async fn bind_from_trust(
     home: &Path,
     wire_root: &Path,
 ) -> Result<(), AircError> {
-    let (agent_name, unnamed) = match &refused {
-        IdentityError::KeyBindingMissing { agent_name } => (agent_name, false),
-        IdentityError::KeyMissingForAgent { agent_name } => (agent_name, true),
-        _ => return Err(refused.into()),
+    let unnamed = matches!(refused, IdentityError::KeyMissingForAgent { .. });
+    let (IdentityError::KeyBindingMissing { agent_name }
+    | IdentityError::KeyMissingForAgent { agent_name }) = &refused
+    else {
+        return Err(refused.into());
     };
     let store = SqliteEventStore::open_path(&home.join("events.sqlite")).await?;
     let Some(row) = store.load_local_identity_by_agent_name(agent_name).await? else {
