@@ -725,8 +725,8 @@ impl Airc {
         // serving owner attaches, and only there" (Fable on #1724 item 1). Plain open/open_as/
         // attach pass false: a short CLI open must never rebuild against a live writer in another
         // process, and the per-path gate orders writers inside ONE process only. When true, the
-        // rebuild happens here — before this function spawns the background drain, so no write of
-        // this handle's own admission precedes it.
+        // rebuild happens in the common open tail (`finish_open`) — before any store drain spawns,
+        // so no write of this handle's own admission precedes it.
         compact_stores_at_attach: bool,
     ) -> Result<Self, AircError> {
         // Every store this opens (identity, trust, the scope and coordinator
@@ -748,7 +748,7 @@ impl Airc {
                 load().await?
             }
         };
-        Self::finish_open(identity, home, wire_root, policy).await
+        Self::finish_open(identity, home, wire_root, policy, compact_stores_at_attach).await
     }
 
     /// Explicit initialisation verb behind `airc init` (no `--as`): open the
@@ -820,7 +820,7 @@ impl Airc {
                 }
             }
         };
-        Self::finish_open(identity, home, wire_root, policy).await
+        Self::finish_open(identity, home, wire_root, policy, false).await
     }
 
     /// Common tail of every successful substrate construction: registry
@@ -833,6 +833,9 @@ impl Airc {
         home: PathBuf,
         wire_root: PathBuf,
         policy: VerificationPolicy,
+        // Forwarded from `open_inner` (true only on the attaching constructors); the explicit
+        // INIT path passes false. Runs before the first drain spawn — see the guard below.
+        compact_stores_at_attach: bool,
     ) -> Result<Self, AircError> {
         std::fs::create_dir_all(&wire_root).map_err(IdentityError::Io)?;
         peers_store::add(
@@ -853,6 +856,8 @@ impl Airc {
         // account's home whenever `machine_account_home_for` returns it unchanged — every temp-rooted
         // scope, since a temp-rooted scope is its own account boundary. That file belongs to the
         // daemon alone, so when the two paths are equal an attach rebuilds nothing at all.
+        // `compact_stores_at_attach` is forwarded by `open_inner` (the attaching constructors'
+        // flag); the explicit INIT path passes false — an init never rebuilds against a live writer.
         if compact_stores_at_attach
             && crate::socket_path::normalized_path(&store_path)
                 != crate::socket_path::normalized_path(&coordinator_store_path)
@@ -3509,11 +3514,6 @@ mod publish_identity_tests {
                 wire.clone(),
                 VerificationPolicy::Strict,
                 Some(name.into()),
-<<<<<<< HEAD
-                None,
-                false,
-=======
->>>>>>> origin/canary
             )
             .await
             .expect("open selected agent");
