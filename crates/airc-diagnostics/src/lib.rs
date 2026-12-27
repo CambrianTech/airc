@@ -51,6 +51,10 @@ pub enum DiagnosticCode {
     /// A legacy `auto_vacuum=0` event store rebuilt once, before the daemon served it: the
     /// file's size before and after and how long the rebuild held it.
     StoreCompacted,
+    /// The vacuum mode of an event store could not be read before serving: whether the file is
+    /// legacy or incremental is UNKNOWN, so nothing was compacted and nothing is claimed about
+    /// it (Fable on #1724 item 3 — "not compacted" never rides under StoreCompacted).
+    StoreVacuumModeUnreadable,
     FrameVerificationFailed,
     StoreAppendFailed,
     /// The owner writer retains this batch and retries; its durable ring
