@@ -48,6 +48,7 @@ pub mod capability_registry;
 pub mod card_checks;
 pub mod command_bus;
 pub mod coordinator;
+pub mod custody;
 mod daemon;
 pub mod daemon_lifecycle;
 pub mod delivery_ack;

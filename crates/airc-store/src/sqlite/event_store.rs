@@ -17,6 +17,32 @@ impl EventStore for SqliteEventStore {
         SqliteEventStore::insert_local_identity(self, identity).await
     }
 
+    async fn delete_local_identity_if_matching(
+        &self,
+        agent_name: &str,
+        peer_id: PeerId,
+        client_id: ClientId,
+        expected_public_key: Option<Vec<u8>>,
+    ) -> Result<bool, StoreError> {
+        SqliteEventStore::delete_local_identity_if_matching(
+            self,
+            agent_name,
+            peer_id,
+            client_id,
+            expected_public_key,
+        )
+        .await
+    }
+
+    async fn bind_local_identity_public_key(
+        &self,
+        agent_name: &str,
+        expected_public_key: Vec<u8>,
+    ) -> Result<bool, StoreError> {
+        SqliteEventStore::bind_local_identity_public_key(self, agent_name, expected_public_key)
+            .await
+    }
+
     async fn save_local_identity_card(
         &self,
         agent_name: &str,

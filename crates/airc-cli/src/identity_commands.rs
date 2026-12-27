@@ -3,8 +3,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use airc_core::identity::{Identity, Label};
-use airc_identity::LocalIdentity;
+use airc_identity::{requested_agent_name, LocalIdentity};
 use airc_store::{EventStore, SqliteEventStore};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use chrono::{SecondsFormat, Utc};
 use serde_json::{json, Value};
 
@@ -14,6 +16,30 @@ const PRONOUNS_MAX: usize = 64;
 const ROLE_MAX: usize = 128;
 const BIO_MAX: usize = 512;
 const STATUS_MAX: usize = 256;
+
+/// Establish the custody binding on an unbound local-identity row from
+/// independently verified public-key evidence (the #1636 upgrade gap): rows
+/// that predate verified custody carry `expected_public_key = NULL` and refuse
+/// to open with KeyBindingMissing. This records the key, cross-checked against
+/// what the agent's own secret derives; an established binding is never
+/// overwritten.
+pub async fn run_bind(
+    home: &Path,
+    as_agent: Option<&str>,
+    evidence_b64: &str,
+) -> Result<(), Box<dyn Error>> {
+    let agent = requested_agent_name(as_agent)?;
+    let evidence = URL_SAFE_NO_PAD
+        .decode(evidence_b64.trim())
+        .map_err(|err| format!("--evidence is not valid base64 (URL-safe, no padding): {err}"))?;
+    let bound = LocalIdentity::bind(home, &agent, &evidence).await?;
+    println!(
+        "custody binding established for agent {:?} — public key {} recorded from independently verified evidence",
+        bound.agent_name,
+        URL_SAFE_NO_PAD.encode(&bound.public_key)
+    );
+    Ok(())
+}
 
 pub fn run_pretty(name: &str, identity_json: &str, host: &str) -> Result<(), Box<dyn Error>> {
     let identity: Value =
@@ -269,7 +295,7 @@ pub async fn run_push_continuum(home: &Path, handle: &str) -> Result<(), Box<dyn
 /// Use the same scope and named principal as `msg` / `Airc::attach`.
 /// A shared machine transport does not replace the caller's sender identity.
 async fn load_identity_card(home: &Path) -> Result<Identity, Box<dyn Error>> {
-    let local = LocalIdentity::load_or_generate(home).await?;
+    let local = airc_lib::custody::open_identity(home).await?;
     let store = identity_store(home).await?;
     let stored = store
         .load_local_identity_by_agent_name(&local.agent_name)
@@ -285,7 +311,7 @@ async fn save_identity_card(home: &Path, identity: Identity) -> Result<(), Box<d
     //
     // Preserve the selected scope, just as the send path does. attached_airc
     // resolves its transport owner separately without changing the sender.
-    let _ = LocalIdentity::load_or_generate(home).await?;
+    let _ = airc_lib::custody::open_identity(home).await?;
     let airc = crate::commands::attached_airc(home).await?;
     airc.set_local_identity_card(identity).await?;
     Ok(())
