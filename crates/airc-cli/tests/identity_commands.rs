@@ -212,6 +212,8 @@ fn identity_set_link_and_show_round_trip_through_store() {
 
     // Regression: the selected named profile must be both the read and write
     // target. A partial update must not copy the default card into that row.
+    // Creating her is its own act: no write mints an identity.
+    run_ok(home, &["init", "--as", "alpha"], "");
     run_ok_as(
         home,
         "alpha",
@@ -252,6 +254,7 @@ fn identity_set_link_and_show_round_trip_through_store() {
     assert!(alpha.contains("  status:     alpha-ready\n"));
     assert!(alpha.contains("    continuum: alpha-c\n"));
 
+    run_ok(home, &["init", "--as", "beta"], "");
     run_ok_as(
         home,
         "beta",

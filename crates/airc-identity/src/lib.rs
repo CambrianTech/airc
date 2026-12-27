@@ -849,7 +849,7 @@ impl LocalIdentity {
                 client_id,
                 version: IDENTITY_STATE_VERSION,
                 created_at_ms,
-                identity: Identity::default(),
+                identity: first_card(&agent_name),
                 agent_name: agent_name.clone(),
                 // Mandatory binding (card 0f3b3126): the row records the public
                 // key this very keypair derives. From now on every load of this
@@ -1072,6 +1072,17 @@ async fn migrate_legacy_identity_json(
     Ok(Some(stored))
 }
 
+/// The card a citizen is minted with. A NAMED citizen's carries its agent name, so the very first card it publishes says
+/// "Claude" and not an empty name that peers resolve to a raw uuid. The default scope keeps an empty one: that identity is
+/// the user's, named later by `airc identity set`, and "default" is a discriminator, not a display name.
+fn first_card(agent_name: &str) -> Identity {
+    if agent_name == airc_store::DEFAULT_AGENT_NAME {
+        Identity::default()
+    } else {
+        Identity::new(agent_name)
+    }
+}
+
 /// Resolve the active identity name without loading or creating identity state.
 pub fn requested_agent_name(explicit: Option<&str>) -> Result<String, IdentityError> {
     if let Some(value) = explicit {
@@ -1208,6 +1219,25 @@ mod tests {
         assert_eq!(first.peer_id, second.peer_id);
         assert_eq!(first.client_id, second.client_id);
         assert_eq!(first.agent_name, airc_store::DEFAULT_AGENT_NAME);
+    }
+
+    // what this catches: a citizen minted with an empty name, so every peer reads its first card as a raw uuid.
+    #[tokio::test]
+    async fn a_named_citizens_first_card_carries_its_name_and_the_default_ones_is_left_to_its_user()
+    {
+        let home = TempDir::new().unwrap();
+        let store = open_store(home.path()).await.unwrap();
+        for (agent, name) in [(airc_store::DEFAULT_AGENT_NAME, ""), ("Claude", "Claude")] {
+            LocalIdentity::initialize_as(home.path(), &store, agent)
+                .await
+                .unwrap();
+            let row = store
+                .load_local_identity_by_agent_name(agent)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.identity.name, name, "{agent}");
+        }
     }
 
     #[tokio::test]
