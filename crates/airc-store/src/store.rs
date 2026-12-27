@@ -7,10 +7,12 @@
 use async_trait::async_trait;
 
 use airc_core::{ClientId, PeerId, RoomId, TranscriptCursor, TranscriptEvent};
+use uuid::Uuid;
 
 use crate::beacon::StoredBeacon;
 use crate::error::StoreError;
 use crate::local_identity::StoredLocalIdentity;
+use crate::machine_lease::{LeaseAcquire, StoredLease};
 use crate::mesh_identity::StoredMeshIdentity;
 use crate::refresh_lock::StoredRefreshLockOutcome;
 use crate::scoped_state::StoredScopedState;
@@ -82,7 +84,7 @@ pub trait EventStore: crate::history_count::CountHistory + Send + Sync {
 
     /// Establish the custody binding on an existing local-identity row **only if it is still unbound** (`expected_public_key IS NULL`).
     ///
-    /// Card e17a082b — the explicit upgrade path migration 000023 demands: pre-existing ORM rows carry `expected_public_key = NULL`, and the mandatory load check refuses to open them until a binding exists. This is the store-side half of that verb; it never creates a row (that is the mint APIs' job) and never overwrites an existing binding — re-binding from current file contents would launder whatever secret now sits at the key path into the record.
+    /// Card e17a082b — the explicit upgrade path migration 000024 demands: pre-existing ORM rows carry `expected_public_key = NULL`, and the mandatory load check refuses to open them until a binding exists. This is the store-side half of that verb; it never creates a row (that is the mint APIs' job) and never overwrites an existing binding — re-binding from current file contents would launder whatever secret now sits at the key path into the record.
     ///
     /// Returns `Ok(true)` when exactly one row was bound, `Ok(false)` when no row matched: the agent is absent, or already carries a binding. Callers that must distinguish the two cases should read first with [`Self::load_local_identity_by_agent_name`].
     async fn bind_local_identity_public_key(
@@ -91,10 +93,12 @@ pub trait EventStore: crate::history_count::CountHistory + Send + Sync {
         expected_public_key: Vec<u8>,
     ) -> Result<bool, StoreError>;
 
-    /// Replace only the user-facing identity card fields on the
-    /// singleton row. Peer/client ids are immutable.
+    /// Replace only the user-facing card for the required agent discriminator.
+    /// A missing agent is an error; never fall back to another identity row.
+    /// Peer/client ids, creation metadata and the agent discriminator are immutable.
     async fn save_local_identity_card(
         &self,
+        agent_name: &str,
         identity: airc_core::identity::Identity,
     ) -> Result<(), StoreError>;
 
@@ -213,6 +217,15 @@ pub trait EventStore: crate::history_count::CountHistory + Send + Sync {
     /// interleave. Returns whether this write advanced it.
     async fn advance_scoped_state(&self, entry: StoredScopedState) -> Result<bool, StoreError>;
 
+    /// Replace the row with `entry` only if its stored `value_json` is exactly `expected`, in one atomic
+    /// statement: a one-shot migration that a concurrent writer (or another migrator) can never
+    /// overwrite with stale bytes. Returns whether it replaced.
+    async fn replace_scoped_state_if(
+        &self,
+        entry: StoredScopedState,
+        expected: &str,
+    ) -> Result<bool, StoreError>;
+
     /// List every scoped-state row under `scope_key`, `key` ascending.
     /// Backs dashboard / RAG enumeration of a scope's walls.
     async fn list_scoped_state(
@@ -262,4 +275,32 @@ pub trait EventStore: crate::history_count::CountHistory + Send + Sync {
 
     /// Release the account-registry refresh lock. Idempotent.
     async fn release_refresh_lock(&self, mesh_identity: &str) -> Result<(), StoreError>;
+
+    /// Take `lease.resource` for `lease`'s holder if it is free, atomically. A lease already held by
+    /// the same request (a duplicate delivery) is `Granted`; one held by another request is
+    /// `Held`, with that holder, for the caller to judge alive or gone (MACHINE-WORKSPACE.md §4).
+    async fn try_acquire_lease(&self, lease: StoredLease) -> Result<LeaseAcquire, StoreError>;
+
+    /// Replace `held` with `lease`, only if `held` still holds the resource (compare and set on its
+    /// request): the caller proved `held` gone. Returns whether the swap happened.
+    async fn take_over_lease(
+        &self,
+        held: &StoredLease,
+        lease: StoredLease,
+    ) -> Result<bool, StoreError>;
+
+    /// Renew `resource` for `request_id` at `now_ms`. Returns false when that request no longer
+    /// holds it (it was taken over, or released), so a late renewal never revives a lease.
+    async fn renew_lease(
+        &self,
+        resource: &str,
+        request_id: Uuid,
+        now_ms: u64,
+    ) -> Result<bool, StoreError>;
+
+    /// Release `resource` if `request_id` holds it. Returns whether it did.
+    async fn release_lease(&self, resource: &str, request_id: Uuid) -> Result<bool, StoreError>;
+
+    /// The machine's leases, by resource, at most `limit` of them.
+    async fn machine_leases(&self, limit: u64) -> Result<Vec<StoredLease>, StoreError>;
 }

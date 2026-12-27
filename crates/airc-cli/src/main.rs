@@ -25,6 +25,7 @@ mod agent_resume;
 mod build_info;
 mod channel_gist_cli;
 mod channel_gist_commands;
+mod checkout_steward;
 mod cli;
 mod client_id;
 mod collaboration_cli;
@@ -32,6 +33,7 @@ mod collaboration_commands;
 mod collaboration_peers;
 mod commands;
 mod daemon_drain;
+mod daemon_replacement;
 mod discovery;
 mod doctor;
 #[cfg(windows)]
@@ -40,10 +42,10 @@ mod envelope_cli;
 mod event_render;
 mod events_cli;
 mod events_commands;
+mod gh_backend;
 mod gh_cli;
 mod gh_client;
 mod gh_commands;
-mod gh_reqwest;
 mod gh_state;
 mod gist_cli;
 mod gist_commands;
@@ -63,12 +65,15 @@ mod lane_commands;
 mod lease;
 mod legacy_envelope;
 mod legacy_identity;
+mod machine_lease_cli;
+mod machine_lease_commands;
 mod merger;
 mod monitor;
 mod network_commands;
 mod pending_cli;
 mod pending_commands;
 mod publish_commands;
+mod publish_target;
 mod queue_card_cli;
 mod queue_card_commands;
 mod queue_card_plan;
@@ -82,6 +87,7 @@ mod route_commands;
 mod route_proof_commands;
 mod runtime_context;
 mod runtime_dir;
+mod send_commands;
 mod sos_commands;
 mod staleness;
 mod state_cli;
@@ -123,7 +129,6 @@ use channel_gist_cli::ChannelGistAction;
 use cli::{Cli, Command, PeerAction, SosAction};
 use collaboration_cli::CollaborationAction;
 use envelope_cli::EnvelopeAction;
-use events_cli::EventsAction;
 use gh_cli::GhAction;
 use gist_cli::GistAction;
 use handshake_cli::HandshakeAction;
@@ -233,7 +238,17 @@ fn exit_code(result: Result<(), Box<dyn std::error::Error>>) -> ExitCode {
             if let Some(code) = collaboration_commands::command_exit_code(error.as_ref()) {
                 return ExitCode::from(code);
             }
+            if let Some(code) = integrations::agent_hook::wake_exit_code(error.as_ref()) {
+                return ExitCode::from(code);
+            }
             if let Some(code) = identity_commands::command_exit_code(error.as_ref()) {
+                return ExitCode::from(code);
+            }
+            if let Some(code) = gh_commands::command_exit_code(error.as_ref()) {
+                return ExitCode::from(code);
+            }
+            if let Some(code) = machine_lease_commands::command_exit_code(error.as_ref()) {
+                eprintln!("airc: {error}");
                 return ExitCode::from(code);
             }
             #[cfg(windows)]
@@ -414,7 +429,7 @@ async fn dispatch(parsed: Cli) -> Result<(), Box<dyn std::error::Error>> {
         },
 
         Command::Send { room, text } => {
-            commands::run_send(&home, parsed.peers, room.named(), &text).await
+            send_commands::run_send(&home, parsed.peers, room.named(), &text).await
         }
 
         Command::Listen { replay } => commands::run_listen(&home, parsed.peers, replay).await,
@@ -520,14 +535,7 @@ async fn dispatch(parsed: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         .into())
                 }
             };
-            commands::run_msg(
-                &home,
-                default_or(socket, &home),
-                room.named(),
-                &body,
-                to.map(airc_core::PeerId::from_uuid),
-            )
-            .await
+            send_commands::run_msg(&home, default_or(socket, &home), room.named(), &body, to).await
         }
         Command::Publish {
             room,
@@ -644,18 +652,7 @@ async fn dispatch(parsed: Cli) -> Result<(), Box<dyn std::error::Error>> {
             } => transport_commands::run_health(&home, quiet, degraded_only, fail, json).await,
         },
 
-        Command::Events(args) => match args.action {
-            EventsAction::Contains { event_id, json } => {
-                events_commands::run_contains(&home, event_id, json).await
-            }
-            EventsAction::List {
-                kind,
-                header,
-                header_prefix,
-                limit,
-                json,
-            } => events_commands::run_list(&home, kind, header, header_prefix, limit, json).await,
-        },
+        Command::Events(args) => events_commands::run(&home, args.action).await,
 
         Command::Gist(args) => match args.action {
             GistAction::Get { path, default } => gist_commands::run_get(&path, &default),
@@ -719,9 +716,15 @@ async fn dispatch(parsed: Cli) -> Result<(), Box<dyn std::error::Error>> {
             auto,
             revision,
             adopt_installed,
+            hold_build,
+            release_hold,
         } => {
             let socket = cli::default_socket_path_in(&home);
-            if adopt_installed {
+            if release_hold {
+                update_commands::release_deploy_hold(&home)
+            } else if let Some(build) = hold_build {
+                update_commands::take_deploy_hold(&home, &build)
+            } else if adopt_installed {
                 update_commands::adopt_installed(&home, socket)
             } else {
                 #[cfg(windows)]
@@ -742,6 +745,8 @@ async fn dispatch(parsed: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Doctor { fix, health } => doctor::run_doctor(&home, fix, health).await,
 
         Command::StoreCompact { path } => store_commands::compact(&path).await,
+
+        Command::Lease(args) => machine_lease_commands::run(&home, args).await,
 
         Command::Gh(args) => match args.action {
             GhAction::Run { gh_args } => gh_commands::run_gh(gh_args),

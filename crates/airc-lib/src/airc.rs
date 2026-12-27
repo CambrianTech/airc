@@ -369,6 +369,9 @@ pub(crate) struct AircInner {
     /// `Airc::accept_webrtc_offers` after a handshake completes.
     pub(crate) webrtc_channels:
         Mutex<HashMap<PeerId, airc_transport::webrtc_datachannel::WebRtcDataChannelAdapter>>,
+    /// WebRTC connection-setup messages carried by the account registry
+    /// (the cross-network rendezvous; see `webrtc_gist_signal`).
+    pub(crate) gist_signals: crate::webrtc_gist_signal::GistSignalState,
     /// Per-peer WebRTC ingest subscriber tasks. Mirrors the
     /// per-wire `subscribers` map but keyed by peer because each
     /// WebRTC DataChannel is its own transport instance.
@@ -676,11 +679,20 @@ impl Airc {
         // stores) is admitted by this process's rule (`store_admission`).
         crate::store_admission::install();
         std::fs::create_dir_all(&home).map_err(IdentityError::Io)?;
-        let identity = match agent_name {
-            Some(agent_name) => {
-                LocalIdentity::load_or_generate_as_with_peer_id(&home, agent_name, peer_id).await?
+        let load = || async {
+            match &agent_name {
+                Some(name) => {
+                    LocalIdentity::load_or_generate_as_with_peer_id(&home, name, peer_id).await
+                }
+                None => LocalIdentity::load_or_generate(&home).await,
             }
-            None => LocalIdentity::load_or_generate(&home).await?,
+        };
+        let identity = match load().await {
+            Ok(identity) => identity,
+            Err(refused) => {
+                crate::custody::bind_from_trust(refused, &home, &wire_root).await?;
+                load().await?
+            }
         };
         Self::finish_open(identity, home, wire_root, policy).await
     }
@@ -738,15 +750,19 @@ impl Airc {
         // both halves from disk.
         let identity = {
             let store = SqliteEventStore::open_path(&store_path).await?;
-            match agent_name {
-                Some(agent_name) => LocalIdentity::initialize_as(&home, &store, agent_name).await?,
+            let agent_name = match agent_name {
+                Some(agent_name) => agent_name,
                 // A bare `init` still honours $AIRC_AGENT_NAME — the same resolution
                 // as the OPEN path (`requested_agent_name`), which is why a plain
                 // `open` mints under the env name. Unset, it resolves to the default
                 // citizen, so this changes nothing for an operator who names nobody.
-                None => {
-                    let agent_name = airc_identity::requested_agent_name(None)?;
-                    LocalIdentity::initialize_as(&home, &store, agent_name).await?
+                None => airc_identity::requested_agent_name(None)?,
+            };
+            match LocalIdentity::initialize_as(&home, &store, &agent_name).await {
+                Ok(identity) => identity,
+                Err(refused) => {
+                    crate::custody::bind_from_trust(refused, &home, &wire_root).await?;
+                    LocalIdentity::initialize_as(&home, &store, &agent_name).await?
                 }
             }
         };
@@ -838,6 +854,7 @@ impl Airc {
                 udp_subscriber: Mutex::new(None),
                 ice_config: std::sync::RwLock::new(crate::IceConfig::from_env()),
                 webrtc_channels: Mutex::new(HashMap::new()),
+                gist_signals: Default::default(),
                 webrtc_subscribers: Mutex::new(HashMap::new()),
                 webrtc_peer_connections: Mutex::new(HashMap::new()),
                 webrtc_incoming_track_handler: Mutex::new(None),
@@ -998,16 +1015,15 @@ impl Airc {
     /// updated profile without rejoining (card da586598 — last
     /// identity-roster slice).
     ///
-    /// Replaces the old direct-store save in the CLI's nick / identity
-    /// edit path: storage + emission are now atomic from the caller's
-    /// view (one fails, neither effect is visible to peers). Per-room
-    /// emission iterates the SubscriptionSet's `subscribed` map.
+    /// The profile belongs to this handle's selected home and agent name,
+    /// and is emitted under its existing peer id. Persistence precedes
+    /// per-room emission; an emission error does not roll back the saved card.
     pub async fn set_local_identity_card(
         &self,
         identity: airc_core::identity::Identity,
     ) -> Result<(), AircError> {
         self.event_store()
-            .save_local_identity_card(identity)
+            .save_local_identity_card(self.agent_name(), identity)
             .await
             .map_err(AircError::from)?;
         let set = subscriptions::load_or_init(self.event_store()).await?;
@@ -1562,9 +1578,9 @@ impl Airc {
 
     /// Persist an observed peer identity card into the durable per-peer
     /// identity index (`scoped_state`, [`ScopeRef::User`]), last-writer-wins
-    /// by `emitted_at_ms`. Called from the ingest chokepoints
-    /// (`append_received_frame` for peers, `append_sent_frame` for self) so
-    /// a name survives its `IdentityPublished` card scrolling out of the
+    /// by `emitted_at_ms`. Called from received-frame ingestion; authored
+    /// cards use the same index owner after publication. This lets a name
+    /// survive its `IdentityPublished` card scrolling out of the
     /// recent-transcript window. A non-`IdentityPublished` event, an
     /// empty/undecodable body, or a stale (older) card is a no-op. Failures
     /// to record are surfaced as diagnostics, never panicked — a missed
@@ -1573,11 +1589,10 @@ impl Airc {
         if event.kind != airc_core::TranscriptKind::IdentityPublished {
             return;
         }
-        let Some(airc_core::Body::Json(value)) = &event.body else {
-            return;
-        };
-        let Ok(airc_core::identity::IdentityEvent::PeerIdentityCard(card)) =
-            serde_json::from_value::<airc_core::identity::IdentityEvent>(value.clone())
+        let Some(card) = event
+            .body
+            .as_ref()
+            .and_then(|body| airc_core::identity::decode_peer_identity_card(event.peer_id, body))
         else {
             return;
         };
@@ -1783,6 +1798,7 @@ impl Airc {
             udp_subscriber: Mutex::new(None),
             ice_config: std::sync::RwLock::new(crate::IceConfig::from_env()),
             webrtc_channels: Mutex::new(HashMap::new()),
+            gist_signals: Default::default(),
             webrtc_subscribers: Mutex::new(HashMap::new()),
             webrtc_peer_connections: Mutex::new(HashMap::new()),
             webrtc_incoming_track_handler: Mutex::new(None),
@@ -2119,12 +2135,14 @@ impl Airc {
         // anonymous peer, which is exactly today's behaviour. Failing the join
         // instead would turn a cosmetic gap into an outage, and `airc join` is the
         // command every install path runs. Loud in the log, never fatal.
-        if let Err(source) = self.publish_identity().await {
+        // The floor only: the card is sent to THIS room below (emit_peer_identity_card), never fanned out to every
+        // subscribed room on each join, which made a reader joining N rooms send O(N²) cards (card 79ca15dc).
+        if let Err(source) = self.seed_identity_floor().await {
             tracing::warn!(
                 agent = %self.agent_name(),
                 channel = %channel.as_str(),
                 %source,
-                "joined the room but could not publish the identity card — this peer \
+                "joined the room but could not seed the identity card — this peer \
                  will render as peer-<hex> until the next successful publish"
             );
         }
@@ -2184,12 +2202,53 @@ impl Airc {
             identity: stored.identity,
             emitted_at_ms: time::now_ms()?,
         };
-        let event = airc_core::identity::IdentityEvent::PeerIdentityCard(card);
+        let event = airc_core::identity::IdentityEvent::PeerIdentityCard(card.clone());
         let body_json = serde_json::to_value(&event)
             .map_err(|e| AircError::Crypto(format!("identity event serialize: {e}")))?;
         let body = airc_core::Body::Json(body_json);
-        self.emit_lifecycle(airc_core::TranscriptKind::IdentityPublished, room_id, body)
-            .await
+        let room = self.room_by_channel(room_id).await?.ok_or_else(|| {
+            AircError::Route(format!(
+                "cannot publish identity to unsubscribed room {room_id}"
+            ))
+        })?;
+        // A card is keyed state (card 79ca15dc): the room already holding this exact identity from this peer gets no
+        // frame. Before #1683 an emit was scope-local; since it is a signed, routed room frame, an unchecked emit put
+        // every join's fan-out on the wire (341 frames from one reader in two minutes, the M5 2026-11-30).
+        let sent_scope = ScopeRef::UserInRoom(self.inner.identity.peer_id, room_id);
+        let identity_json = serde_json::to_string(&card.identity)?;
+        if let Some(sent) = self
+            .get_coordinator_scoped_state(
+                sent_scope,
+                airc_core::scoped_state::IDENTITY_SENT_STATE_KEY,
+            )
+            .await?
+        {
+            if sent.value_json == identity_json {
+                return Ok(());
+            }
+        }
+        // A profile is a room publication, not a scope-local lifecycle note.
+        // Reuse the same signed/daemon route as every structured room send.
+        self.send_frame_to_room(
+            airc_protocol::FrameKind::Event,
+            airc_core::MentionTarget::All,
+            body,
+            airc_core::Headers::new(),
+            &room,
+        )
+        .await?;
+        // what this room now holds from this peer: the next emit of the same identity here sends nothing
+        self.set_coordinator_scoped_state(
+            sent_scope,
+            airc_core::scoped_state::IDENTITY_SENT_STATE_KEY,
+            identity_json,
+            card.emitted_at_ms as i64,
+        )
+        .await?;
+        // Neither attached publication nor append_sent_frame owns this index;
+        // record the exact authored card through the shared identity owner.
+        // Remote receivers use observe_identity_event after normal ingress.
+        self.record_peer_identity_card(&card).await
     }
 
     /// Publish this scope's identity card to EVERY subscribed room, so
@@ -2227,33 +2286,38 @@ impl Airc {
     /// wire — the system-agnostic citizenship floor for personas, Hermes
     /// agents, and OpenClaw assistants alike.
     pub async fn publish_identity(&self) -> Result<(), AircError> {
+        self.seed_identity_floor().await?;
+        // Every subscribed room, so a late-attaching/late-subscribing citizen is grounded everywhere it participates; a
+        // room that already holds this card from this peer costs nothing (emit_peer_identity_card, card 79ca15dc).
+        let set = subscriptions::load_or_init(self.event_store()).await?;
+        for subscription in set.subscribed.values() {
+            self.emit_peer_identity_card(subscription.room_id).await?;
+        }
+        Ok(())
+    }
+
+    /// The agent-name floor, saved and never sent: a named scope whose card is missing or nameless gets one seeded
+    /// from its agent name, so no named citizen is anonymous on the wire. Sending is the caller's: `publish_identity`
+    /// to every room, `join` to the room it joined.
+    async fn seed_identity_floor(&self) -> Result<(), AircError> {
         let existing = self
             .event_store()
             .load_local_identity_by_agent_name(self.agent_name())
             .await
             .map_err(AircError::from)?;
-        // Seed from the agent-name floor when there is no published
-        // identity OR the published one is nameless — either way the
-        // citizen would otherwise be anonymous on the wire.
         let needs_floor = match &existing {
             None => true,
             Some(stored) => stored.identity.name.trim().is_empty(),
         };
         if needs_floor && is_a_real_name(self.agent_name()) {
-            // Seed + broadcast from the agent-name floor (set_local_identity_card
-            // persists AND emits to every subscribed room).
             let identity = airc_core::identity::Identity {
                 name: self.agent_name().to_string(),
                 ..Default::default()
             };
-            return self.set_local_identity_card(identity).await;
-        }
-        // Identity already set (or no name to seed) — (re)emit to all
-        // subscribed rooms so a late-attaching/late-subscribing citizen
-        // is grounded everywhere it participates.
-        let set = subscriptions::load_or_init(self.event_store()).await?;
-        for subscription in set.subscribed.values() {
-            self.emit_peer_identity_card(subscription.room_id).await?;
+            self.event_store()
+                .save_local_identity_card(self.agent_name(), identity)
+                .await
+                .map_err(AircError::from)?;
         }
         Ok(())
     }
@@ -3102,6 +3166,73 @@ mod publish_identity_tests {
     use super::*;
     use tempfile::tempdir;
 
+    /// The identity cards this scope has sent into `room`.
+    async fn cards_sent(airc: &Airc, room: airc_core::RoomId) -> usize {
+        airc.event_store()
+            .page_recent(Some(room), 256)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|event| {
+                event.kind == airc_core::TranscriptKind::IdentityPublished
+                    && event.peer_id == airc.peer_id()
+            })
+            .count()
+    }
+
+    // what this catches (card 79ca15dc, the M5 2026-11-30: 341 identity frames from one presence reader in two
+    // minutes): a card is keyed state, so a join sends it to the room joined and nowhere else, and an unchanged
+    // republish or re-join sends nothing; only a changed card is sent again, once per room. Before, each join fanned
+    // publish_identity out to every subscribed room and then sent to the joined room again: N joins cost O(N^2).
+    #[tokio::test]
+    async fn a_card_is_sent_once_per_room_and_again_only_when_it_changes() {
+        let dir = tempdir().unwrap();
+        let home = dir.path().join("citizen/.airc");
+        let airc = Airc::open_with_wire_root_for_test(&home, dir.path().join("wire"))
+            .await
+            .unwrap();
+        let mut rooms = Vec::new();
+        for name in ["academy", "cambriantech", "general"] {
+            rooms.push(airc.join(name).await.unwrap().channel);
+        }
+        let mut sent = Vec::new();
+        for &room in &rooms {
+            sent.push(cards_sent(&airc, room).await);
+        }
+        assert_eq!(
+            sent,
+            [1, 1, 1],
+            "three joins: exactly one card into each room joined"
+        );
+
+        airc.join("academy").await.unwrap();
+        airc.publish_identity().await.unwrap();
+        for (&room, &before) in rooms.iter().zip(&sent) {
+            assert_eq!(
+                cards_sent(&airc, room).await,
+                before,
+                "a re-join and an unchanged republish send nothing"
+            );
+        }
+
+        let mut changed = airc
+            .event_store()
+            .load_local_identity_by_agent_name(airc.agent_name())
+            .await
+            .unwrap()
+            .expect("the floor seeded a card")
+            .identity;
+        changed.bio = airc_core::identity::Label::new("reviews the lane");
+        airc.set_local_identity_card(changed).await.unwrap();
+        for (&room, &before) in rooms.iter().zip(&sent) {
+            assert_eq!(
+                cards_sent(&airc, room).await,
+                before + 1,
+                "a changed card: once into each room"
+            );
+        }
+    }
+
     // what this catches: her mind store opened with anything but her OWN identity (a
     // caller handing in a key), or a handle that cannot read back what an earlier handle
     // on the same home sealed (her private space lost across a restart).
@@ -3212,9 +3343,46 @@ mod publish_identity_tests {
     #[tokio::test]
     async fn publish_identity_grounds_named_citizen_from_agent_name() {
         let dir = tempdir().unwrap();
-        let home = dir.path().join("ivar/.airc");
-        let airc = Airc::open_as(&home, "Ivar").await.expect("open as Ivar");
-        airc.join("general").await.expect("join a channel");
+        let home = dir.path().join("agents");
+        let wire = dir.path().join("wire");
+        let names = [airc_store::DEFAULT_AGENT_NAME, "Ivar", "Solveig"];
+        let mut agents = Vec::new();
+        let mut rows = Vec::new();
+        let mut keys = Vec::new();
+        for name in names {
+            // each citizen is added by the explicit verb: an open never adds one beside another
+            let airc = Airc::open_initialize_inner(
+                home.clone(),
+                wire.clone(),
+                VerificationPolicy::Strict,
+                Some(name.into()),
+            )
+            .await
+            .expect("open selected agent");
+            rows.push(
+                airc.event_store()
+                    .load_local_identity_by_agent_name(name)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+            keys.push(std::fs::read(LocalIdentity::agent_key_path(&home, name)).unwrap());
+            agents.push(airc);
+        }
+        let airc = &agents[1];
+        mesh_identity::save(
+            airc.coordinator_store(),
+            &mesh_identity::CachedIdentity {
+                version: 1,
+                identity: "named-profile-regression".into(),
+                source: mesh_identity::Source::Operator,
+                resolved_at_ms: time::now_ms().unwrap(),
+                ttl_ms: mesh_identity::DEFAULT_TTL_MS,
+            },
+        )
+        .await
+        .unwrap();
+        let room = airc.join("general").await.expect("join a channel");
 
         airc.publish_identity()
             .await
@@ -3230,6 +3398,65 @@ mod publish_identity_tests {
             stored.identity.name, "Ivar",
             "the grounded citizen is named by its agent_name, not anonymous"
         );
+
+        // A named agent is not necessarily the first SQLite row. A profile
+        // update must select the same agent on persistence, emission and reopen.
+        let mut updated = stored.identity.clone();
+        updated.name = "Ivar the reviewer".into();
+        updated.status = "reviewing".into();
+        updated
+            .integrations
+            .insert("continuum".into(), "ivar-citizen".into());
+        airc.set_local_identity_card(updated.clone()).await.unwrap();
+        rows[1].identity = updated.clone();
+        let events = airc
+            .event_store()
+            .page_recent(Some(room.channel), 32)
+            .await
+            .unwrap();
+        let published = events
+            .iter()
+            .rev()
+            .find(|event| {
+                event.kind == airc_core::TranscriptKind::IdentityPublished
+                    && event.peer_id == airc.peer_id()
+            })
+            .expect("updated identity was emitted");
+        let Some(airc_core::Body::Json(body)) = &published.body else {
+            panic!("identity publication must carry its typed card");
+        };
+        let airc_core::identity::IdentityEvent::PeerIdentityCard(card) =
+            serde_json::from_value(body.clone()).unwrap();
+        assert_eq!(card.peer_id, rows[1].peer_id);
+        assert_eq!(card.identity, updated);
+        drop(agents);
+
+        for ((name, expected), key) in names.into_iter().zip(rows).zip(keys) {
+            let reopened = Airc::open_inner(
+                home.clone(),
+                wire.clone(),
+                VerificationPolicy::Strict,
+                Some(name.into()),
+                None,
+            )
+            .await
+            .expect("reopen same selected agent");
+            assert_eq!(reopened.peer_id(), expected.peer_id);
+            assert_eq!(reopened.client_id(), expected.client_id);
+            assert_eq!(
+                reopened
+                    .event_store()
+                    .load_local_identity_by_agent_name(name)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                expected
+            );
+            assert!(
+                std::fs::read(LocalIdentity::agent_key_path(&home, name)).unwrap() == key,
+                "profile update must not change any agent key"
+            );
+        }
     }
 
     // what this catches: the agent-name floor grounding a scope that never claimed a
@@ -3323,7 +3550,7 @@ mod publish_identity_tests {
 
         let claude = PeerId::from_u128(0x7711_fe60);
         let mut identity = airc_core::identity::Identity::new("Claude");
-        identity.role = "claude-arch".into();
+        identity.role = airc_core::identity::Label::new("claude-arch");
         let card = airc_core::identity::PeerIdentityCard {
             peer_id: claude,
             identity,

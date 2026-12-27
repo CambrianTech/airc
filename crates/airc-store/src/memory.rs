@@ -13,6 +13,7 @@ use crate::beacon::StoredBeacon;
 use crate::error::StoreError;
 use crate::history_count::CountHistory;
 use crate::local_identity::StoredLocalIdentity;
+use crate::machine_lease::{LeaseAcquire, StoredLease};
 use crate::mesh_identity::StoredMeshIdentity;
 use crate::refresh_lock::{StoredRefreshLock, StoredRefreshLockOutcome};
 use crate::scoped_state::StoredScopedState;
@@ -49,6 +50,7 @@ pub struct InMemoryEventStore {
     mesh_identities: Mutex<BTreeMap<String, StoredMeshIdentity>>,
     beacons: Mutex<BTreeMap<(String, Uuid), StoredBeacon>>,
     refresh_locks: Mutex<BTreeMap<String, StoredRefreshLock>>,
+    machine_leases: Mutex<BTreeMap<String, StoredLease>>,
     scoped_state: Mutex<BTreeMap<(String, String), StoredScopedState>>,
 }
 
@@ -62,6 +64,7 @@ impl InMemoryEventStore {
             mesh_identities: Mutex::new(BTreeMap::new()),
             beacons: Mutex::new(BTreeMap::new()),
             refresh_locks: Mutex::new(BTreeMap::new()),
+            machine_leases: Mutex::new(BTreeMap::new()),
             scoped_state: Mutex::new(BTreeMap::new()),
         }
     }
@@ -148,13 +151,14 @@ impl EventStore for InMemoryEventStore {
 
     async fn save_local_identity_card(
         &self,
+        agent_name: &str,
         identity: airc_core::identity::Identity,
     ) -> Result<(), StoreError> {
         let mut stored = self
             .local_identities
             .lock()
             .map_err(|_| StoreError::LockPoisoned)?;
-        let Some(row) = stored.get_mut(crate::DEFAULT_AGENT_NAME) else {
+        let Some(row) = stored.get_mut(agent_name) else {
             return Err(StoreError::NotFound("local_identity"));
         };
         row.identity = identity;
@@ -344,6 +348,26 @@ impl EventStore for InMemoryEventStore {
         Ok(true)
     }
 
+    async fn replace_scoped_state_if(
+        &self,
+        entry: StoredScopedState,
+        expected: &str,
+    ) -> Result<bool, StoreError> {
+        let mut state = self
+            .scoped_state
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?;
+        let slot = (entry.scope_key.clone(), entry.key.clone());
+        if state
+            .get(&slot)
+            .is_none_or(|stored| stored.value_json != expected)
+        {
+            return Ok(false);
+        }
+        state.insert(slot, entry);
+        Ok(true)
+    }
+
     async fn list_scoped_state(
         &self,
         scope_key: &str,
@@ -457,6 +481,80 @@ impl EventStore for InMemoryEventStore {
         locks.remove(mesh_identity);
         Ok(())
     }
+
+    async fn try_acquire_lease(&self, lease: StoredLease) -> Result<LeaseAcquire, StoreError> {
+        let mut leases = self
+            .machine_leases
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?;
+        match leases.get(&lease.resource) {
+            Some(held) => Ok(held.answer(&lease)),
+            None => {
+                leases.insert(lease.resource.clone(), lease);
+                Ok(LeaseAcquire::Granted)
+            }
+        }
+    }
+
+    async fn take_over_lease(
+        &self,
+        held: &StoredLease,
+        lease: StoredLease,
+    ) -> Result<bool, StoreError> {
+        let mut leases = self
+            .machine_leases
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?;
+        let still_held = leases
+            .get(&held.resource)
+            .is_some_and(|current| current.request_id == held.request_id);
+        if still_held {
+            leases.insert(lease.resource.clone(), lease);
+        }
+        Ok(still_held)
+    }
+
+    async fn renew_lease(
+        &self,
+        resource: &str,
+        request_id: Uuid,
+        now_ms: u64,
+    ) -> Result<bool, StoreError> {
+        let mut leases = self
+            .machine_leases
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?;
+        match leases.get_mut(resource) {
+            Some(held) if held.request_id == request_id => {
+                held.renewed_at_ms = now_ms;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    async fn release_lease(&self, resource: &str, request_id: Uuid) -> Result<bool, StoreError> {
+        let mut leases = self
+            .machine_leases
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?;
+        let held = leases
+            .get(resource)
+            .is_some_and(|current| current.request_id == request_id);
+        if held {
+            leases.remove(resource);
+        }
+        Ok(held)
+    }
+
+    async fn machine_leases(&self, limit: u64) -> Result<Vec<StoredLease>, StoreError> {
+        let leases = self
+            .machine_leases
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?;
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX); // unwrap_or: a limit past the address space is no limit
+        Ok(leases.values().take(limit).cloned().collect())
+    }
 }
 
 fn transcript_order(a: &TranscriptEvent, b: &TranscriptEvent) -> std::cmp::Ordering {
@@ -510,32 +608,7 @@ mod tests {
     #[tokio::test]
     async fn in_memory_local_identity_card_matches_store_trait() {
         let store = InMemoryEventStore::new();
-        let store_api: &dyn EventStore = &store;
-        let mut identity = airc_core::identity::Identity::new("alice");
-        identity.role = "tester".into();
-
-        store_api
-            .insert_local_identity(StoredLocalIdentity {
-                peer_id: PeerId::from_u128(0xa1),
-                client_id: ClientId::from_u128(0xc1),
-                version: 1,
-                created_at_ms: 42,
-                identity,
-                agent_name: crate::DEFAULT_AGENT_NAME.to_string(),
-                expected_public_key: None,
-            })
-            .await
-            .unwrap();
-
-        let mut updated = airc_core::identity::Identity::new("alice");
-        updated.status = "green".into();
-        store_api
-            .save_local_identity_card(updated.clone())
-            .await
-            .unwrap();
-
-        let stored = store_api.load_local_identity().await.unwrap().unwrap();
-        assert_eq!(stored.identity, updated);
+        crate::local_identity::assert_profile_update_selects_agent(&store).await;
     }
 
     #[tokio::test]

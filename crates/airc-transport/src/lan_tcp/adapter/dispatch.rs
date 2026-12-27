@@ -55,7 +55,9 @@ pub(super) async fn dispatch_to_subscribers(inner: &Arc<Inner>, frame: Frame) {
     let mut dead_ids: Vec<u64> = Vec::new();
     for (id, tx) in targets {
         let send_result = match frame.kind {
+            // A receipt is durable: a sender waits on it, so it is never dropped for a full buffer.
             FrameKind::Message
+            | FrameKind::Receipt
             | FrameKind::Control
             | FrameKind::Command
             | FrameKind::CommandResult

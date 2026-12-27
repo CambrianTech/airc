@@ -1578,6 +1578,8 @@ exit 0
         ) -> AccountPeerBeacon {
             let keypair = PeerKeypair::generate();
             AccountPeerBeacon {
+                signals: Vec::new(),
+                webrtc_rendezvous: Default::default(),
                 endpoints_advertised_at_ms: None,
                 endpoints_peer_id: None,
                 presence: crate::coordinator::beacon_now(

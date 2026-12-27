@@ -37,6 +37,9 @@ pub enum AircError {
     #[error("room state: {0}")]
     Room(#[from] crate::room::RoomError),
 
+    #[error("receipt: {0}")]
+    Receipt(#[from] airc_core::ReceiptUnreadable),
+
     #[error("mind store: {0}")]
     Mind(#[from] airc_identity::mind::MindError),
 
@@ -54,6 +57,9 @@ pub enum AircError {
 
     #[error("account registry: {0}")]
     AccountRegistry(#[from] crate::account_registry::AccountRegistryError),
+
+    #[error("webrtc registry signal: {0}")]
+    GistSignal(#[from] crate::webrtc_gist_signal::SignalError),
 
     #[error("system clock before UNIX_EPOCH: {0}")]
     Clock(#[from] std::time::SystemTimeError),
@@ -175,6 +181,15 @@ pub enum AircError {
         state: airc_work::CardState,
     },
 
+    /// Review is where a submission or a linked pull request waits for its verdict. A card moved
+    /// there with neither has nothing any reviewer can judge and, being settled, nothing anyone
+    /// may claim: it sits forever (continuum card 4a9fda3f: six such cards on one board,
+    /// 2026-11-27). `work submit` or `work link` moves a card to Review with what it carries.
+    #[error(
+        "work card {card_id} has nothing to review: submit the work (`airc work submit`) or link its pull request (`airc work link`); either moves it to Review"
+    )]
+    WorkCardNothingToReview { card_id: airc_work::WorkCardId },
+
     /// Card 09fddedd: `relink` supersedes an EXISTING link — a card
     /// with no linked PR has nothing to supersede. Use `airc work
     /// link` for the first link; refusing here keeps the audit
@@ -260,6 +275,7 @@ impl AircError {
                 airc_ipc::ClientError::NotConnected(_) | airc_ipc::ClientError::Io(_),
             ) => Some(DaemonReach::Absent),
             AircError::DaemonClient(airc_ipc::ClientError::Timeout) => Some(DaemonReach::Slow),
+            AircError::Receipt(_) => None,
             // The daemon answered, but the answer was wrong: about the request, not the daemon.
             AircError::DaemonClient(
                 airc_ipc::ClientError::Codec(_)
@@ -283,6 +299,7 @@ impl AircError {
             | AircError::MeshIdentity(_)
             | AircError::Coordinator(_)
             | AircError::AccountRegistry(_)
+            | AircError::GistSignal(_)
             | AircError::Clock(_)
             | AircError::Serde(_)
             | AircError::PeerSpec(_)
@@ -297,6 +314,7 @@ impl AircError {
             | AircError::WorkCardNotInCurrentRoom { .. }
             | AircError::WorkClaimNotCurrent { .. }
             | AircError::WorkCardNotClaimable { .. }
+            | AircError::WorkCardNothingToReview { .. }
             | AircError::WorkCardHasNoLinkedPullRequest { .. }
             | AircError::WorkCardRelinkSamePullRequest { .. }
             | AircError::WorkCardRelinkTerminalState { .. }

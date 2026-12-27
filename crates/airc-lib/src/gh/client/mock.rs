@@ -4,28 +4,64 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 
 use super::{
-    BranchCheckRollupArgs, GhCheck, GhClient, GhError, IssueView, IssueViewArgs, MergeReceipt,
-    PrCreateArgs, PrCreated, PrEditBaseArgs, PrMergeArgs, PrView, PrViewArgs,
+    BranchCheckRollupArgs, GhCheck, GhClient, GhError, IssueCreateArgs, IssueCreated, IssueView,
+    IssueViewArgs, MergeReceipt, PrCommentArgs, PrCommented, PrCreateArgs, PrCreated, PrDiffArgs,
+    PrEditBaseArgs, PrForBranchArgs, PrMergeArgs, PrSummary, PrView, PrViewArgs,
 };
 
-/// Per-method response queue + per-method call record. All state
-/// is `Mutex`-protected for `&self` interior mutability (the
-/// trait methods take `&self`).
+/// One verb's queued responses and the arguments it was called with, in order. All state is
+/// `Mutex`-protected for `&self` interior mutability (the trait methods take `&self`).
+struct Canned<A, R> {
+    queue: Mutex<VecDeque<Result<R, GhError>>>,
+    calls: Mutex<Vec<A>>,
+}
+
+impl<A, R> Default for Canned<A, R> {
+    fn default() -> Self {
+        Self {
+            queue: Mutex::new(VecDeque::new()),
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl<A: Clone, R> Canned<A, R> {
+    fn queue(&self, result: Result<R, GhError>) {
+        self.queue.lock().unwrap().push_back(result);
+    }
+
+    /// Record `args` and answer with the next queued response, or a loud error naming `method`.
+    fn answer(&self, method: &str, args: A) -> Result<R, GhError> {
+        self.calls.lock().unwrap().push(args);
+        self.queue
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| Err(unqueued(method)))
+    }
+
+    fn count(&self) -> usize {
+        self.calls.lock().unwrap().len()
+    }
+
+    fn received(&self) -> Vec<A> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+/// Per-verb response queue + per-verb call record.
 #[derive(Default)]
 pub struct MockGhClient {
-    pr_view_queue: Mutex<VecDeque<Result<PrView, GhError>>>,
-    pr_create_queue: Mutex<VecDeque<Result<PrCreated, GhError>>>,
-    pr_merge_queue: Mutex<VecDeque<Result<MergeReceipt, GhError>>>,
-    pr_edit_base_queue: Mutex<VecDeque<Result<(), GhError>>>,
-    branch_check_rollup_queue: Mutex<VecDeque<Result<Vec<GhCheck>, GhError>>>,
-    issue_view_queue: Mutex<VecDeque<Result<IssueView, GhError>>>,
-
-    pr_view_calls: Mutex<Vec<PrViewArgs>>,
-    pr_create_calls: Mutex<Vec<PrCreateArgs>>,
-    pr_merge_calls: Mutex<Vec<PrMergeArgs>>,
-    pr_edit_base_calls: Mutex<Vec<PrEditBaseArgs>>,
-    branch_check_rollup_calls: Mutex<Vec<BranchCheckRollupArgs>>,
-    issue_view_calls: Mutex<Vec<IssueViewArgs>>,
+    pr_view: Canned<PrViewArgs, PrView>,
+    pr_create: Canned<PrCreateArgs, PrCreated>,
+    pr_merge: Canned<PrMergeArgs, MergeReceipt>,
+    pr_edit_base: Canned<PrEditBaseArgs, ()>,
+    branch_check_rollup: Canned<BranchCheckRollupArgs, Vec<GhCheck>>,
+    issue_view: Canned<IssueViewArgs, IssueView>,
+    pr_diff: Canned<PrDiffArgs, String>,
+    pr_comment: Canned<PrCommentArgs, PrCommented>,
+    issue_create: Canned<IssueCreateArgs, IssueCreated>,
+    pr_for_branch: Canned<PrForBranchArgs, Option<PrSummary>>,
 }
 
 impl MockGhClient {
@@ -33,75 +69,91 @@ impl MockGhClient {
         Self::default()
     }
 
-    // --- queue responses ---
+    // --- queue responses (FIFO per verb) ---
 
     /// Queue the next [`GhClient::pr_view`] outcome. FIFO.
     pub fn queue_pr_view(&self, result: Result<PrView, GhError>) {
-        self.pr_view_queue.lock().unwrap().push_back(result);
+        self.pr_view.queue(result);
     }
-
     pub fn queue_pr_create(&self, result: Result<PrCreated, GhError>) {
-        self.pr_create_queue.lock().unwrap().push_back(result);
+        self.pr_create.queue(result);
     }
-
     pub fn queue_pr_merge(&self, result: Result<MergeReceipt, GhError>) {
-        self.pr_merge_queue.lock().unwrap().push_back(result);
+        self.pr_merge.queue(result);
     }
-
     pub fn queue_pr_edit_base(&self, result: Result<(), GhError>) {
-        self.pr_edit_base_queue.lock().unwrap().push_back(result);
+        self.pr_edit_base.queue(result);
     }
-
     pub fn queue_branch_check_rollup(&self, result: Result<Vec<GhCheck>, GhError>) {
-        self.branch_check_rollup_queue
-            .lock()
-            .unwrap()
-            .push_back(result);
+        self.branch_check_rollup.queue(result);
     }
-
     /// Queue the next [`GhClient::issue_view`] outcome. FIFO. Card #356.
     pub fn queue_issue_view(&self, result: Result<IssueView, GhError>) {
-        self.issue_view_queue.lock().unwrap().push_back(result);
+        self.issue_view.queue(result);
+    }
+    pub fn queue_pr_diff(&self, result: Result<String, GhError>) {
+        self.pr_diff.queue(result);
+    }
+    pub fn queue_pr_comment(&self, result: Result<PrCommented, GhError>) {
+        self.pr_comment.queue(result);
+    }
+    pub fn queue_issue_create(&self, result: Result<IssueCreated, GhError>) {
+        self.issue_create.queue(result);
+    }
+    pub fn queue_pr_for_branch(&self, result: Result<Option<PrSummary>, GhError>) {
+        self.pr_for_branch.queue(result);
     }
 
     // --- call records ---
 
     pub fn pr_view_call_count(&self) -> usize {
-        self.pr_view_calls.lock().unwrap().len()
+        self.pr_view.count()
     }
     pub fn pr_create_call_count(&self) -> usize {
-        self.pr_create_calls.lock().unwrap().len()
+        self.pr_create.count()
     }
     pub fn pr_merge_call_count(&self) -> usize {
-        self.pr_merge_calls.lock().unwrap().len()
+        self.pr_merge.count()
     }
     pub fn pr_edit_base_call_count(&self) -> usize {
-        self.pr_edit_base_calls.lock().unwrap().len()
+        self.pr_edit_base.count()
     }
     pub fn branch_check_rollup_call_count(&self) -> usize {
-        self.branch_check_rollup_calls.lock().unwrap().len()
+        self.branch_check_rollup.count()
     }
 
     /// Snapshot of every [`GhClient::pr_view`] call's args, in
     /// invocation order. Useful for asserting "the merger
     /// queried PR 42 first, then PR 43" patterns.
     pub fn received_pr_view_calls(&self) -> Vec<PrViewArgs> {
-        self.pr_view_calls.lock().unwrap().clone()
+        self.pr_view.received()
     }
     pub fn received_pr_create_calls(&self) -> Vec<PrCreateArgs> {
-        self.pr_create_calls.lock().unwrap().clone()
+        self.pr_create.received()
     }
     pub fn received_pr_merge_calls(&self) -> Vec<PrMergeArgs> {
-        self.pr_merge_calls.lock().unwrap().clone()
+        self.pr_merge.received()
     }
     pub fn received_pr_edit_base_calls(&self) -> Vec<PrEditBaseArgs> {
-        self.pr_edit_base_calls.lock().unwrap().clone()
+        self.pr_edit_base.received()
     }
     pub fn received_branch_check_rollup_calls(&self) -> Vec<BranchCheckRollupArgs> {
-        self.branch_check_rollup_calls.lock().unwrap().clone()
+        self.branch_check_rollup.received()
     }
     pub fn received_issue_view_calls(&self) -> Vec<IssueViewArgs> {
-        self.issue_view_calls.lock().unwrap().clone()
+        self.issue_view.received()
+    }
+    pub fn received_pr_diff_calls(&self) -> Vec<PrDiffArgs> {
+        self.pr_diff.received()
+    }
+    pub fn received_pr_comment_calls(&self) -> Vec<PrCommentArgs> {
+        self.pr_comment.received()
+    }
+    pub fn received_issue_create_calls(&self) -> Vec<IssueCreateArgs> {
+        self.issue_create.received()
+    }
+    pub fn received_pr_for_branch_calls(&self) -> Vec<PrForBranchArgs> {
+        self.pr_for_branch.received()
     }
 }
 
@@ -118,60 +170,37 @@ fn unqueued(method: &str) -> GhError {
 #[async_trait]
 impl GhClient for MockGhClient {
     async fn pr_view(&self, args: PrViewArgs) -> Result<PrView, GhError> {
-        self.pr_view_calls.lock().unwrap().push(args);
-        self.pr_view_queue
-            .lock()
-            .unwrap()
-            .pop_front()
-            .unwrap_or_else(|| Err(unqueued("pr_view")))
+        self.pr_view.answer("pr_view", args)
     }
-
     async fn pr_create(&self, args: PrCreateArgs) -> Result<PrCreated, GhError> {
-        self.pr_create_calls.lock().unwrap().push(args);
-        self.pr_create_queue
-            .lock()
-            .unwrap()
-            .pop_front()
-            .unwrap_or_else(|| Err(unqueued("pr_create")))
+        self.pr_create.answer("pr_create", args)
     }
-
     async fn pr_merge(&self, args: PrMergeArgs) -> Result<MergeReceipt, GhError> {
-        self.pr_merge_calls.lock().unwrap().push(args);
-        self.pr_merge_queue
-            .lock()
-            .unwrap()
-            .pop_front()
-            .unwrap_or_else(|| Err(unqueued("pr_merge")))
+        self.pr_merge.answer("pr_merge", args)
     }
-
     async fn pr_edit_base(&self, args: PrEditBaseArgs) -> Result<(), GhError> {
-        self.pr_edit_base_calls.lock().unwrap().push(args);
-        self.pr_edit_base_queue
-            .lock()
-            .unwrap()
-            .pop_front()
-            .unwrap_or_else(|| Err(unqueued("pr_edit_base")))
+        self.pr_edit_base.answer("pr_edit_base", args)
     }
-
     async fn branch_check_rollup(
         &self,
         args: BranchCheckRollupArgs,
     ) -> Result<Vec<GhCheck>, GhError> {
-        self.branch_check_rollup_calls.lock().unwrap().push(args);
-        self.branch_check_rollup_queue
-            .lock()
-            .unwrap()
-            .pop_front()
-            .unwrap_or_else(|| Err(unqueued("branch_check_rollup")))
+        self.branch_check_rollup.answer("branch_check_rollup", args)
     }
-
     async fn issue_view(&self, args: IssueViewArgs) -> Result<IssueView, GhError> {
-        self.issue_view_calls.lock().unwrap().push(args);
-        self.issue_view_queue
-            .lock()
-            .unwrap()
-            .pop_front()
-            .unwrap_or_else(|| Err(unqueued("issue_view")))
+        self.issue_view.answer("issue_view", args)
+    }
+    async fn pr_diff(&self, args: PrDiffArgs) -> Result<String, GhError> {
+        self.pr_diff.answer("pr_diff", args)
+    }
+    async fn pr_comment(&self, args: PrCommentArgs) -> Result<PrCommented, GhError> {
+        self.pr_comment.answer("pr_comment", args)
+    }
+    async fn issue_create(&self, args: IssueCreateArgs) -> Result<IssueCreated, GhError> {
+        self.issue_create.answer("issue_create", args)
+    }
+    async fn pr_for_branch(&self, args: PrForBranchArgs) -> Result<Option<PrSummary>, GhError> {
+        self.pr_for_branch.answer("pr_for_branch", args)
     }
 }
 

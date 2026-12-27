@@ -264,9 +264,12 @@ pub enum Command {
     /// `airc publish --room`). Without `--room`, defaults to the
     /// current room.
     Msg {
-        /// Address a peer UUID in the selected subscribed room. @name in prose is only a label.
-        #[arg(long, value_name = "PEER_UUID")]
-        to: Option<uuid::Uuid>,
+        /// Address one peer in the selected room: its name (as `airc whois` shows it, any case, an
+        /// optional leading @) or its peer id. A name must name exactly one peer seen in the room in
+        /// the last 48 h; otherwise the send is refused, listing who it could mean. An @name in the
+        /// body is only a label.
+        #[arg(long, value_name = "NAME_OR_PEER_ID")]
+        to: Option<crate::publish_target::PeerHandle>,
         #[arg(long)]
         socket: Option<PathBuf>,
         #[command(flatten)]
@@ -539,6 +542,14 @@ pub enum Command {
         /// daemon through the maintenance handoff, without rebuilding.
         #[arg(long, conflicts_with = "auto")]
         adopt_installed: bool,
+        /// Take a deploy hold on this build SHA: prevents auto-update
+        /// from replacing it until released or expired. Pass the exact
+        /// 40-character commit SHA you are testing.
+        #[arg(long)]
+        hold_build: Option<String>,
+        /// Release any active deploy hold, allowing updates to proceed.
+        #[arg(long, conflicts_with = "hold_build")]
+        release_hold: bool,
     },
 
     /// Give an event store file's freelist back to the filesystem: the one full rebuild a legacy
@@ -574,6 +585,9 @@ pub enum Command {
 
     /// Shared GitHub request governor.
     Gh(GhArgs),
+
+    /// Machine leases: one exclusive resource on this machine, held by one live process.
+    Lease(crate::machine_lease_cli::LeaseArgs),
 
     /// TCP pairing handshake during Rust cutover.
     Handshake(HandshakeArgs),
@@ -666,21 +680,78 @@ pub enum SosAction {
     Status,
 }
 
+/// Frame kind selector for `airc publish`. Maps 1:1 onto
+/// `airc_protocol::FrameKind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "kebab-case")]
+pub enum PublishFrameKind {
+    /// Plain message frame (human-readable chat).
+    Message,
+    /// Structured event frame (recommended for typed envelopes
+    /// like Continuum's `AircRealtimeEnvelope`).
+    Event,
+    /// Control-plane signalling.
+    Control,
+}
+
 #[cfg(test)]
 mod tests {
+    // what this catches: two arguments of one command claiming the same flag,
+    // a global option shadowed by a subcommand's own (the `--peer` clash that
+    // first showed up in a spawned-daemon integration run, #1759), and every
+    // other shape clap refuses, across the whole subcommand tree, in a unit test.
     #[test]
-    fn msg_recipient_is_explicit_uuid_not_body_text() {
+    fn the_whole_command_tree_is_a_valid_clap_definition() {
+        use clap::CommandFactory;
+        super::Cli::command().debug_assert();
+    }
+
+    // what this catches: a recipient taken from the body text (an @name in prose stays a label), or a
+    // `--to` that is neither a peer id nor one name accepted as either.
+    #[test]
+    fn msg_recipient_is_an_explicit_id_or_name_never_body_text() {
         use super::{Cli, Command};
+        use crate::publish_target::PeerHandle;
         use clap::Parser;
         let id = "9bb24964-1a1a-43e2-a5aa-8140362bab63";
         let parsed = Cli::try_parse_from(["airc", "msg", "--room", "other", "--to", id, "hello"])
             .expect("typed recipient");
-        assert!(
-            matches!(parsed.command, Command::Msg { to: Some(peer), .. } if peer.to_string() == id)
-        );
+        assert!(matches!(
+            parsed.command,
+            Command::Msg { to: Some(PeerHandle::Id(peer)), .. } if peer.to_string() == id
+        ));
         let broadcast = Cli::try_parse_from(["airc", "msg", "@Cormac hello"]).expect("body label");
         assert!(matches!(broadcast.command, Command::Msg { to: None, .. }));
-        assert!(Cli::try_parse_from(["airc", "msg", "--to", "Cormac", "hello"]).is_err());
+        for name in ["Cormac", "@Cormac"] {
+            let named =
+                Cli::try_parse_from(["airc", "msg", "--to", name, "hello"]).expect("a name");
+            assert!(matches!(
+                named.command,
+                Command::Msg { to: Some(PeerHandle::Name(ref n)), .. } if n == "Cormac"
+            ));
+        }
+        assert!(Cli::try_parse_from(["airc", "msg", "--to", "two words", "hello"]).is_err());
+        assert!(Cli::try_parse_from(["airc", "msg", "--to", "@", "hello"]).is_err());
+    }
+    #[test]
+    fn auto_and_adopt_installed_conflict_at_parse_time() {
+        use super::Cli;
+        use clap::Parser;
+        // Card 1f57c758: #1713's flag insertion left adopt_installed as a bare
+        // #[arg(long)], so `--auto --adopt-installed` was accepted where clap
+        // previously refused it and dispatch silently preferred adopt. The
+        // restored conflicts_with pins the refusal in both orders; each single
+        // flag remains valid on its own. (clap kebab-cases field names: the
+        // wire flags are --adopt-installed / --hold-build.)
+        assert!(Cli::try_parse_from(["airc", "update", "--auto", "--adopt-installed"]).is_err());
+        assert!(Cli::try_parse_from(["airc", "update", "--adopt-installed", "--auto"]).is_err());
+        assert!(Cli::try_parse_from(["airc", "update", "--auto"]).is_ok());
+        let solo = Cli::try_parse_from(["airc", "update", "--adopt-installed"]);
+        assert!(
+            solo.is_ok(),
+            "solo --adopt-installed must parse: {}",
+            solo.unwrap_err()
+        );
     }
     #[test]
     fn home_and_here_conflict_at_parse_time() {
@@ -771,18 +842,4 @@ mod tests {
             "a non-socket-addr endpoint must be a parse error"
         );
     }
-}
-
-/// Frame kind selector for `airc publish`. Maps 1:1 onto
-/// `airc_protocol::FrameKind`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-#[value(rename_all = "kebab-case")]
-pub enum PublishFrameKind {
-    /// Plain message frame (human-readable chat).
-    Message,
-    /// Structured event frame (recommended for typed envelopes
-    /// like Continuum's `AircRealtimeEnvelope`).
-    Event,
-    /// Control-plane signalling.
-    Control,
 }

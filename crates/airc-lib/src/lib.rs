@@ -39,13 +39,16 @@ pub mod account_registry_fs;
 pub mod adapter;
 pub mod addressed;
 mod agent_feed;
+pub use agent_feed::{AddressedFeed, AddressedWake};
 pub mod agent_heartbeat;
 pub mod airc;
 pub mod backfill;
 mod broadcast_deduper;
 pub mod capability_registry;
+pub mod card_checks;
 pub mod command_bus;
 pub mod coordinator;
+pub mod custody;
 mod daemon;
 pub mod daemon_lifecycle;
 pub mod delivery_ack;
@@ -58,9 +61,11 @@ pub mod join_context;
 mod lan;
 pub mod lane_coordination;
 pub mod lifecycle;
+pub mod machine_lease;
 pub mod mesh_identity;
 mod messaging;
 pub mod nat_ice;
+mod peer_route;
 mod peers;
 pub mod publish;
 pub mod registry;
@@ -70,7 +75,9 @@ pub mod rendezvous;
 pub mod room;
 pub mod route;
 pub mod route_forwarder;
+pub mod route_source;
 pub mod router_bridge;
+mod router_port;
 pub mod runtime_dir;
 pub mod socket_path;
 pub mod store_admission;
@@ -82,11 +89,16 @@ mod time;
 mod transport;
 mod udp;
 mod webrtc;
+pub mod webrtc_gist_signal;
 pub mod webrtc_media;
+mod webrtc_path;
 pub mod webrtc_signaling;
+mod webrtc_trickle;
+mod webrtc_verdict;
 pub mod work;
 pub(crate) mod work_board_cache;
 pub mod work_manager;
+pub mod work_merge;
 pub mod work_repository;
 pub mod work_roster;
 pub mod work_subscription;
@@ -135,7 +147,7 @@ pub use diagnostic_event_sink::{
     AircEventDiagnosticSink, RecentDiagnostics, HEADER_DIAG_CODE, HEADER_DIAG_COMPONENT,
     HEADER_DIAG_SEVERITY,
 };
-pub use nat_ice::IceConfig;
+pub use nat_ice::{IceBind, IceConfig};
 pub use rendezvous::{
     parse_rendezvous_dir, resolve_account_registry_store, GistRendezvous, RendezvousChoice,
     RendezvousConfigError, RENDEZVOUS_DIR_ENV,
@@ -252,8 +264,11 @@ pub use airc_work::{
     WorkCardId, WorkEvent, WorkspaceId, WorkspaceStatus, BODY_HINT_FORGE_WORK_EVENT,
     HEADER_FORGE_WORK_EVENT_KIND, HEADER_FORGE_WORK_REPO,
 };
+pub use work_merge::{ApprovedMerge, MergeRecorded, MergeUnrecorded};
 
 mod addressing;
 mod agent_delivery;
 pub use addressing::Addressee;
+mod read_receipt;
 pub use agent_delivery::{AddressedWindow, AgentDeliveryTurn, HistorySummary};
+pub use read_receipt::{Owed, ReceiptsSent};

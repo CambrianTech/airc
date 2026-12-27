@@ -43,8 +43,12 @@ impl EventStore for SqliteEventStore {
             .await
     }
 
-    async fn save_local_identity_card(&self, identity: Identity) -> Result<(), StoreError> {
-        SqliteEventStore::save_local_identity_card(self, identity).await
+    async fn save_local_identity_card(
+        &self,
+        agent_name: &str,
+        identity: Identity,
+    ) -> Result<(), StoreError> {
+        SqliteEventStore::save_local_identity_card(self, agent_name, identity).await
     }
 
     async fn append(&self, ev: TranscriptEvent) -> Result<(), StoreError> {
@@ -181,17 +185,8 @@ impl EventStore for SqliteEventStore {
         channel: Option<RoomId>,
         limit: usize,
     ) -> Result<Vec<TranscriptEvent>, StoreError> {
-        // Strictly after the cursor: lamport > c.lamport
-        //   OR (lamport == c.lamport AND event_id > c.event_id).
-        // Two-key tiebreak so events with identical lamports remain
-        // ordered deterministically.
-        let cursor_lamport = cursor.lamport as i64;
-        let cursor_event_id = cursor.event_id.as_uuid();
-        let strictly_after = Expr::col(event::Column::Lamport)
-            .gt(cursor_lamport)
-            .or(Expr::col(event::Column::Lamport)
-                .eq(cursor_lamport)
-                .and(Expr::col(event::Column::EventId).gt(cursor_event_id)));
+        // Strictly after the cursor (`cursor_range`: one index seek on (lamport, event_id)).
+        let strictly_after = crate::cursor_range::event_after(cursor);
         let mut query = event::Entity::find()
             .filter(strictly_after)
             .order_by_asc(event::Column::Lamport)
@@ -448,6 +443,36 @@ impl EventStore for SqliteEventStore {
         Ok(advanced > 0)
     }
 
+    async fn replace_scoped_state_if(
+        &self,
+        entry: StoredScopedState,
+        expected: &str,
+    ) -> Result<bool, StoreError> {
+        use sea_orm::sea_query::Expr;
+        let _write = self.admit_write().await?;
+        // One statement: the row changes only while it still holds exactly `expected`.
+        let replaced = scoped_state::Entity::update_many()
+            .col_expr(
+                scoped_state::Column::ValueJson,
+                Expr::value(entry.value_json),
+            )
+            .col_expr(scoped_state::Column::Version, Expr::value(entry.version))
+            .col_expr(
+                scoped_state::Column::UpdatedAtMs,
+                Expr::value(entry.updated_at_ms),
+            )
+            .col_expr(
+                scoped_state::Column::UpdatedBy,
+                Expr::value(entry.updated_by),
+            )
+            .filter(scoped_state::Column::ScopeKey.eq(entry.scope_key))
+            .filter(scoped_state::Column::Key.eq(entry.key))
+            .filter(scoped_state::Column::ValueJson.eq(expected))
+            .exec(&self.db)
+            .await?;
+        Ok(replaced.rows_affected == 1)
+    }
+
     async fn list_scoped_state(
         &self,
         scope_key: &str,
@@ -593,5 +618,41 @@ impl EventStore for SqliteEventStore {
 
     async fn release_refresh_lock(&self, mesh_identity: &str) -> Result<(), StoreError> {
         SqliteEventStore::release_refresh_lock(self, mesh_identity).await
+    }
+
+    async fn try_acquire_lease(
+        &self,
+        lease: crate::StoredLease,
+    ) -> Result<crate::LeaseAcquire, StoreError> {
+        SqliteEventStore::try_acquire_lease(self, lease).await
+    }
+
+    async fn take_over_lease(
+        &self,
+        held: &crate::StoredLease,
+        lease: crate::StoredLease,
+    ) -> Result<bool, StoreError> {
+        SqliteEventStore::take_over_lease(self, held, lease).await
+    }
+
+    async fn renew_lease(
+        &self,
+        resource: &str,
+        request_id: uuid::Uuid,
+        now_ms: u64,
+    ) -> Result<bool, StoreError> {
+        SqliteEventStore::renew_lease(self, resource, request_id, now_ms).await
+    }
+
+    async fn release_lease(
+        &self,
+        resource: &str,
+        request_id: uuid::Uuid,
+    ) -> Result<bool, StoreError> {
+        SqliteEventStore::release_lease(self, resource, request_id).await
+    }
+
+    async fn machine_leases(&self, limit: u64) -> Result<Vec<crate::StoredLease>, StoreError> {
+        SqliteEventStore::machine_leases(self, limit).await
     }
 }

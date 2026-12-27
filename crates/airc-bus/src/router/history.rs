@@ -1,6 +1,7 @@
 //! The router's durable reads: cursors, tails, filtered history pages and counts.
 
 use super::*;
+use crate::history_range::HistoryRange;
 
 impl EventRouter {
     /// **Card 7d5b6a65.** Return the cursor of the most-recent envelope
@@ -239,9 +240,7 @@ impl EventRouter {
     /// pending writes remain visible (matched on demand, so always settled).
     pub async fn matching_history(
         &self,
-        channel: RoomId,
-        after: Cursor,
-        through: Cursor,
+        range: HistoryRange<'_>,
         rule: airc_core::HistoryMatch<'_>,
         limit: usize,
         tail: bool,
@@ -253,20 +252,15 @@ impl EventRouter {
             });
         }
         let mut rows = {
-            let shard = self.shard_for(channel);
+            let shard = self.shard_for(range.channel);
             let map = shard.channels.lock().unwrap_or_else(|p| p.into_inner());
-            map.get(&channel.0.as_u128())
+            map.get(&range.channel.0.as_u128())
                 .map(|state| {
                     state
                         .ring
                         .replay_after(None)
                         .into_iter()
-                        .filter(|e| {
-                            e.delivery.is_durable()
-                                && e.cursor().is_after(&after)
-                                && !e.cursor().is_after(&through)
-                                && e.matches_history(rule)
-                        })
+                        .filter(|e| range.admits(e) && e.matches_history(rule))
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default()
@@ -274,7 +268,7 @@ impl EventRouter {
         let durable = self
             .inner
             .sink
-            .page_matching(channel, after, through, rule, limit, tail)
+            .page_matching(range, rule, limit, tail)
             .await?;
         rows.extend(durable.rows.into_iter().map(Arc::new));
         rows.sort_by_key(|e| (e.seq, e.event_id.0));
@@ -354,44 +348,44 @@ impl EventRouter {
     /// Splitting at the sink head counts each event once.
     pub async fn count_matching(
         &self,
-        channel: RoomId,
-        after: Cursor,
-        through: Cursor,
+        range: HistoryRange<'_>,
         headers: &airc_core::HeaderFilter,
         exclude: Option<&airc_core::RuntimeSelf>,
     ) -> crate::Result<airc_core::HistoryCount> {
-        let sink_head = self.inner.sink.head_cursor(channel).await?;
-        let durable_through = match sink_head {
-            Some(head) if through.is_after(&head) => head,
-            Some(_) => through,
-            None => after,
+        let persisted_through = match self.inner.sink.head_cursor(range.channel).await? {
+            Some(head) if range.through.is_after(&head) => head,
+            Some(_) => range.through,
+            None => range.after,
         };
-        let durable = if durable_through.is_after(&after) {
-            self.inner
+        let (durable, pending) = if persisted_through.is_after(&range.after) {
+            let persisted = HistoryRange {
+                through: persisted_through,
+                ..range
+            };
+            let durable = self
+                .inner
                 .sink
-                .count_matching(channel, after, durable_through, headers, exclude)
-                .await?
+                .count_matching(persisted, headers, exclude)
+                .await?;
+            let pending = HistoryRange {
+                after: persisted_through,
+                ..range
+            };
+            (durable, pending)
         } else {
-            airc_core::HistoryCount::default()
-        };
-        let pending_after = if durable_through.is_after(&after) {
-            durable_through
-        } else {
-            after
+            (airc_core::HistoryCount::default(), range)
         };
         let pending = {
-            let shard = self.shard_for(channel);
+            let shard = self.shard_for(range.channel);
             let map = shard.channels.lock().unwrap_or_else(|p| p.into_inner());
-            map.get(&channel.0.as_u128())
+            map.get(&range.channel.0.as_u128())
                 .map(|state| {
                     state
                         .ring
                         .replay_after(None)
                         .into_iter()
                         .filter(|e| {
-                            e.delivery.is_durable()
-                                && e.cursor().is_after(&pending_after)
-                                && !e.cursor().is_after(&through)
+                            pending.admits(e)
                                 && headers.matches(&e.headers)
                                 && !exclude.is_some_and(|rule| rule.is_self(&e.headers, e.from.1))
                         })
@@ -458,14 +452,14 @@ mod tests {
         let any = airc_core::HeaderFilter::Any;
         assert_eq!(
             router
-                .count_matching(room, after, through, &any, None)
+                .count_matching(HistoryRange::new(room, after, through), &any, None)
                 .await
                 .unwrap(),
             expect(6)
         );
         assert_eq!(
             router
-                .count_matching(room, after, through, &routed, None)
+                .count_matching(HistoryRange::new(room, after, through), &routed, None)
                 .await
                 .unwrap(),
             expect(5)
@@ -485,20 +479,20 @@ mod tests {
         // client's own unstamped send, so excluding self leaves nothing.
         let me = airc_core::RuntimeSelf::new(from.1, None);
         let own = router
-            .count_matching(room, after, through, &any, Some(&me))
+            .count_matching(HistoryRange::new(room, after, through), &any, Some(&me))
             .await
             .unwrap();
         assert_eq!(own.count, 0);
         assert_eq!(
             router
-                .count_matching(room, after, through, &any, None)
+                .count_matching(HistoryRange::new(room, after, through), &any, None)
                 .await
                 .unwrap(),
             expect(6)
         );
         assert_eq!(
             router
-                .count_matching(room, after, through, &routed, None)
+                .count_matching(HistoryRange::new(room, after, through), &routed, None)
                 .await
                 .unwrap(),
             expect(5)

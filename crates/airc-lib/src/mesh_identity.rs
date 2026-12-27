@@ -250,10 +250,10 @@ impl Source {
     }
 }
 
-impl TryFrom<&str> for Source {
-    type Error = MeshIdentityError;
+impl std::str::FromStr for Source {
+    type Err = MeshIdentityError;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "gh_api_user" => Ok(Self::GhApiUser),
             "git_email" => Ok(Self::GitEmail),
@@ -283,7 +283,7 @@ impl TryFrom<StoredMeshIdentity> for CachedIdentity {
         Ok(Self {
             version: 1,
             identity: value.identity,
-            source: Source::try_from(value.source.as_str())?,
+            source: value.source.parse::<Source>()?,
             resolved_at_ms: value.resolved_at_ms,
             ttl_ms: value.ttl_ms,
         })

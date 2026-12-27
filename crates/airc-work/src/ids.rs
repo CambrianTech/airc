@@ -99,10 +99,10 @@ impl std::fmt::Display for RepoId {
     }
 }
 
-impl TryFrom<&str> for RepoId {
-    type Error = RepoIdError;
+impl std::str::FromStr for RepoId {
+    type Err = RepoIdError;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         Self::new(value)
     }
 }

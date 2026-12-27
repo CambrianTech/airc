@@ -73,22 +73,24 @@ pub(super) fn route_finding(
             );
         }
     };
-    match snapshot.connected_lan_peers {
-        Some(0) => Finding::warn(
+    match snapshot.live_peers {
+        Some(live) if live.total() == 0 => Finding::warn(
             "route health",
-            format!("daemon snapshot {}s old: no connected LAN peers", age / 1000),
-            "check the intended peer's route; this count does not measure other transports or prove delivery failure",
+            format!("daemon snapshot {}s old: no live peers (LAN or datachannel)", age / 1000),
+            "check the intended peer's route; this count does not prove delivery failure",
         ),
-        Some(count) => Finding::info(
+        Some(live) => Finding::info(
             "route health",
             format!(
-                "daemon snapshot {}s old: {count} connected LAN peer(s); connection count is not delivery confirmation (see delivery truth)",
-                age / 1000
+                "daemon snapshot {}s old: live peers: {} LAN, {} datachannel; connection count is not delivery confirmation (see delivery truth)",
+                age / 1000,
+                live.lan,
+                live.datachannel
             ),
         ),
         None => Finding::warn(
             "route health",
-            "UNAVAILABLE — daemon snapshot does not report connected LAN peers",
+            "UNAVAILABLE — daemon snapshot does not report live peers",
             "check daemon build; no route count can be inferred from delivery history",
         ),
     }

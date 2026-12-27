@@ -2,9 +2,8 @@ use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use airc_core::identity::Identity;
+use airc_core::identity::{Identity, Label};
 use airc_identity::{requested_agent_name, LocalIdentity};
-use airc_lib::MachineAccountHome;
 use airc_store::{EventStore, SqliteEventStore};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -172,8 +171,8 @@ pub async fn run_set(
     // subscribed room, so the durable per-peer identity index updates.
     set_optional_string(&mut identity.name, name);
     set_optional_string(&mut identity.pronouns, pronouns);
-    set_optional_string(&mut identity.role, role);
-    set_optional_string(&mut identity.bio, bio);
+    set_optional(&mut identity.role, role);
+    set_optional(&mut identity.bio, bio);
     set_optional_string(&mut identity.status, status);
     save_identity_card(home, identity).await?;
     println!("  identity updated.");
@@ -219,8 +218,12 @@ pub async fn run_import_continuum(home: &Path, blob: &str) -> Result<(), Box<dyn
     let source: Value = serde_json::from_str(blob).unwrap_or(Value::Null);
     let mut identity = load_identity_card(home).await?;
     set_from_source(&mut identity.pronouns, &source, "pronouns");
-    set_from_source(&mut identity.role, &source, "role");
-    set_from_source(&mut identity.bio, &source, "bio");
+    if let Some(role) = source_text(&source, "role") {
+        identity.role = Label::new(role);
+    }
+    if let Some(bio) = source_text(&source, "bio") {
+        identity.bio = Label::new(bio);
+    }
     let name = source
         .get("name")
         .and_then(Value::as_str)
@@ -263,12 +266,13 @@ pub async fn run_push_continuum(home: &Path, handle: &str) -> Result<(), Box<dyn
         "update".to_string(),
         handle.to_string(),
     ];
+    let pronouns = (!identity.pronouns.is_empty()).then_some(identity.pronouns);
     for (key, value) in [
-        ("pronouns", identity.pronouns),
-        ("role", identity.role),
-        ("bio", identity.bio),
+        ("pronouns", pronouns),
+        ("role", identity.role.map(Label::into_string)),
+        ("bio", identity.bio.map(Label::into_string)),
     ] {
-        if !value.is_empty() {
+        if let Some(value) = value {
             args.push(format!("--{key}"));
             args.push(value);
         }
@@ -288,56 +292,26 @@ pub async fn run_push_continuum(home: &Path, handle: &str) -> Result<(), Box<dyn
     Ok(())
 }
 
-/// THE one place the identity card's home is chosen.
-///
-/// The card is the object PEERS see: `@mention` resolution, the roster, and
-/// `whois` all read what was published on the wires. The wires belong to the
-/// machine account, so the card does too — a project scope's own `peer_id`
-/// and enrolled-peer list are transport facts, not display facts.
-///
-/// Before this existed, `identity set` and `identity show` both addressed the
-/// CALLER's scope. They agreed with each other and disagreed with the mesh:
-/// running `airc identity set --name X` inside a git project wrote
-/// `<repo>/.airc`, `identity show` read the same row back and printed
-/// `name: X`, and the machine scope that publishes the roster kept its blank
-/// name. Measured on this node 2026-08-13 — a `--status` probe set from the
-/// project scope read back there and was absent from `~/.airc`.
-///
-/// That is the worst shape a defect can take: the verification and the bug
-/// are BOTH TRUE. Nothing lies; the success just describes a different object
-/// than the one that matters, so the operator runs the documented fix,
-/// confirms it, and stays unaddressable. Same family as the daemon serving a
-/// foreign socket (#1347) and `airc update` reporting a checkout while the
-/// operator reads it as the binary.
-fn identity_card_home(scope_home: &Path) -> MachineAccountHome {
-    airc_lib::machine_account_home(scope_home)
-}
-
+/// Use the same scope and named principal as `msg` / `Airc::attach`.
+/// A shared machine transport does not replace the caller's sender identity.
 async fn load_identity_card(home: &Path) -> Result<Identity, Box<dyn Error>> {
-    let home = identity_card_home(home);
-    let home = home.as_path();
-    let _ = LocalIdentity::load_or_generate(home).await?;
+    let local = airc_lib::custody::open_identity(home).await?;
     let store = identity_store(home).await?;
     let stored = store
-        .load_local_identity()
+        .load_local_identity_by_agent_name(&local.agent_name)
         .await?
         .ok_or("local identity row missing after initialization")?;
     Ok(stored.identity)
 }
 
 async fn save_identity_card(home: &Path, identity: Identity) -> Result<(), Box<dyn Error>> {
-    // Route through the daemon-attached Airc handle so the save +
-    // PeerIdentityCard broadcast to every subscribed room are atomic
-    // from the caller's view (card da586598 — last identity-roster
-    // slice). The previous direct-store save persisted locally but
-    // never published, so attached peers had no way to learn about
-    // nick/profile updates without the author rejoining.
+    // The daemon-attached Airc handle persists this profile and then
+    // broadcasts it to subscribed rooms. Emission failure is returned;
+    // it does not roll back the saved profile.
     //
-    // Home resolves through `identity_card_home` for the same reason the
-    // read does: the write must land on the scope whose roster peers read.
-    let home = identity_card_home(home);
-    let home = home.as_path();
-    let _ = LocalIdentity::load_or_generate(home).await?;
+    // Preserve the selected scope, just as the send path does. attached_airc
+    // resolves its transport owner separately without changing the sender.
+    let _ = airc_lib::custody::open_identity(home).await?;
     let airc = crate::commands::attached_airc(home).await?;
     airc.set_local_identity_card(identity).await?;
     Ok(())
@@ -503,14 +477,26 @@ fn set_optional_string(field: &mut String, value: Option<String>) {
     }
 }
 
+/// An optional card field set from `--role` / `--bio`: a blank value unsets it (`None`), anything
+/// else is the trimmed text; not passed, it stays as it was.
+fn set_optional(field: &mut Option<Label>, value: Option<String>) {
+    if let Some(value) = value {
+        *field = Label::new(value.trim());
+    }
+}
+
 fn set_from_source(field: &mut String, source: &Value, key: &str) {
-    if let Some(value) = source
+    if let Some(value) = source_text(source, key) {
+        *field = value.to_string();
+    }
+}
+
+/// `key`'s non-empty text in an imported continuum persona blob.
+fn source_text<'a>(source: &'a Value, key: &str) -> Option<&'a str> {
+    source
         .get(key)
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
-    {
-        *field = value.to_string();
-    }
 }
 
 fn validate_len(name: &str, value: Option<&str>, max: usize) -> Result<(), Box<dyn Error>> {
@@ -527,8 +513,8 @@ fn print_identity(identity: &Identity) {
         &truncate_str(&identity.pronouns, PRONOUNS_MAX),
         "(unset)",
     );
-    print_identity_value("role", &truncate_str(&identity.role, ROLE_MAX), "(unset)");
-    print_identity_value("bio", &truncate_str(&identity.bio, BIO_MAX), "(unset)");
+    print_optional_value("role", identity.role.as_ref().map(Label::as_str), ROLE_MAX);
+    print_optional_value("bio", identity.bio.as_ref().map(Label::as_str), BIO_MAX);
     print_identity_value(
         "status",
         &truncate_str(&identity.status, STATUS_MAX),
@@ -541,6 +527,14 @@ fn print_identity(identity: &Identity) {
         }
     } else {
         println!("  integrations: (none)");
+    }
+}
+
+/// An optional card field: its text truncated to `max`, or `(unset)` when it is `None`.
+pub(crate) fn print_optional_value(key: &str, value: Option<&str>, max: usize) {
+    match value {
+        Some(text) => print_identity_value(key, &truncate_str(text, max), "(unset)"),
+        None => print_identity_value(key, "", "(unset)"),
     }
 }
 
@@ -660,97 +654,5 @@ mod tests {
     #[test]
     fn truncated_preserves_utf8_boundary() {
         assert_eq!(truncate_str("ééééé", 4), "é...");
-    }
-}
-
-#[cfg(test)]
-mod scope_boundary_tests {
-    use super::*;
-    use std::fs;
-
-    /// Build a machine home containing a nested git-project scope, mimicking
-    /// the real shape: `<machine>/.airc` owns the wires, `<repo>/.airc` is a
-    /// per-project scope that resolves to it.
-    fn machine_and_project_homes(root: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
-        let machine = root.join(".airc");
-        let project = root.join("Development").join("airc").join(".airc");
-        fs::create_dir_all(&machine).expect("machine home");
-        fs::create_dir_all(&project).expect("project home");
-        (machine, project)
-    }
-
-    /// what this catches: THE CROSS-SCOPE IDENTITY WRITE (#262 tail).
-    ///
-    /// Measured on the Windows node 2026-08-13, before the fix:
-    ///
-    /// ```text
-    /// $ airc identity set --status probe-a9e3e85      # from <repo>/.airc
-    ///   identity updated.
-    /// $ airc identity show                            # project scope
-    ///   status:  probe-a9e3e85                        # <- confirms
-    /// $ AIRC_HOME=~/.airc airc identity show          # scope that owns the wires
-    ///   status:  (unset)                              # <- peers see THIS
-    /// ```
-    ///
-    /// `set` and `show` agreed with each other and disagreed with the mesh,
-    /// so the operator ran the documented fix, verified it, and stayed
-    /// unaddressable — `@mention` resolution matches the roster the
-    /// wire-owning scope publishes. Both agents ran blank-named for a night
-    /// on exactly this.
-    ///
-    /// This asserts the ROUTING DECISION rather than an end-to-end write:
-    /// `save_identity_card` needs an attached daemon, which a hermetic
-    /// tempdir cannot supply, and a test that dies in setup proves nothing
-    /// about the invariant it names.
-    #[test]
-    fn the_identity_card_belongs_to_the_scope_that_owns_the_wires() {
-        let root = tempfile::tempdir().expect("tempdir");
-        let (machine, project) = machine_and_project_homes(root.path());
-
-        // Simulate a machine account the way `daemon_lifecycle` does: point
-        // HOME at the tempdir root so the temp-rooted carve-out treats these
-        // scopes as sharing one simulated account. Without this, BOTH homes
-        // are their own account boundary and the routing under test is
-        // trivially the identity function.
-        // Every test that reads a HOME-derived path holds the same lock
-        // (`test_env::HOME_ENV`): `cargo test` runs tests as parallel threads of
-        // ONE process, so "no other thread spawned here" was never enough —
-        // `daemon_command_spawns_the_owning_scope_never_the_caller_scope` read
-        // the mutated HOME 1 run in 4 (2026-09-15).
-        let _home = crate::test_env::home_env_guard();
-        let restore = std::env::var_os("HOME");
-        // SAFETY: `set_var`/`remove_var` are unsound only when another thread
-        // reads the environment concurrently; every reader of a HOME-derived
-        // path in this test binary holds `HOME_ENV` first, and HOME is restored
-        // before the guard drops or any assertion can unwind past this block.
-        let (resolved_from_project, resolved_from_machine) = unsafe {
-            std::env::set_var("HOME", root.path());
-            let resolved = (identity_card_home(&project), identity_card_home(&machine));
-            match restore {
-                Some(previous) => std::env::set_var("HOME", previous),
-                None => std::env::remove_var("HOME"),
-            }
-            resolved
-        };
-
-        // Compare canonical forms: `machine_account_home` resolves through
-        // `canonicalize`, which on Windows returns the extended-length `\\?\`
-        // form. A raw `==` against the constructed path fails on a match.
-        let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        let expected = canonical(&machine);
-
-        assert_eq!(
-            canonical(resolved_from_project.as_path()),
-            expected,
-            "an identity write from a project scope resolved to the project's own \
-             store — the operator sets a name, `identity show` reads the same row \
-             back and confirms it, and the scope that publishes the roster keeps a \
-             blank name, so nothing lies and nobody can address them"
-        );
-        assert_eq!(
-            canonical(resolved_from_machine.as_path()),
-            expected,
-            "resolution must be idempotent: the wire-owning scope resolves to itself"
-        );
     }
 }

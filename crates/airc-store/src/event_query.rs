@@ -5,23 +5,9 @@
 //! ([`crate::event_table::merge_branches`]).
 
 use airc_core::{HistoryMatch, RoomId, TranscriptCursor};
-use sea_orm::{
-    sea_query::{Expr, SimpleExpr},
-    ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Select,
-};
+use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Select};
 
 use crate::entities::event;
-
-/// Events strictly after `c` in transcript order (lamport, then event id as the deterministic
-/// tiebreak).
-pub(crate) fn after(c: &TranscriptCursor) -> SimpleExpr {
-    let lamport = c.lamport as i64;
-    Expr::col(event::Column::Lamport)
-        .gt(lamport)
-        .or(Expr::col(event::Column::Lamport)
-            .eq(lamport)
-            .and(Expr::col(event::Column::EventId).gt(c.event_id.as_uuid())))
-}
 
 /// Events of `channels` strictly after `cursor` and at or before `through`: the one range every
 /// history read, count and derivation scopes to.
@@ -32,8 +18,8 @@ pub(crate) fn in_range(
 ) -> Condition {
     Condition::all()
         .add(event::Column::RoomId.is_in(channels.iter().map(|room| room.as_uuid())))
-        .add(after(cursor))
-        .add(after(through).not())
+        .add(crate::cursor_range::event_after(cursor))
+        .add(crate::cursor_range::event_through(through))
 }
 
 /// Events of `channels` in `(cursor, through]` matching `rule`, the first

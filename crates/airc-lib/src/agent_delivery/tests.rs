@@ -53,6 +53,10 @@ async fn say(airc: &Airc, room: RoomId, n: u64, text: &str) {
     .await
     .unwrap();
 }
+/// The live events a turn would show, by lamport.
+fn lamports(turn: &AgentDeliveryTurn) -> Vec<u64> {
+    turn.live_events().iter().map(|e| e.lamport).collect()
+}
 const WINDOW: AddressedWindow = AddressedWindow {
     candidates: 64,
     page: 8,
@@ -737,18 +741,22 @@ async fn unacknowledged_output_replays() {
     assert_eq!(second.live_events()[0].lamport, 2);
 }
 #[tokio::test]
-async fn aliases_and_concurrent_prepares_share_ownership_and_new_scope_refuses() {
+async fn aliases_share_ownership_and_a_concurrent_prepare_waits() {
     let (dir, airc, room) = fixture().await;
     append(&airc, room, 1).await;
     let turn = airc.prepare_agent_delivery("same", 8, 8).await.unwrap();
-    assert!(lock(&dir.path().join("."), "same").is_err());
-    assert!(airc.prepare_agent_delivery("same", 8, 8).await.is_err());
-    assert!(lock(dir.path(), "different").is_ok());
+    assert!(try_lock(&dir.path().join("."), "same").is_err());
+    // a second turn for the same consumer waits for the first, it neither fails nor proceeds
+    let waiting = {
+        let airc = airc.clone();
+        tokio::spawn(async move { airc.prepare_agent_delivery("same", 8, 8).await.map(drop) })
+    };
+    assert!(try_lock(dir.path(), "different").is_ok());
     #[cfg(unix)]
     {
         let alias = dir.path().join("alias");
         std::os::unix::fs::symlink(dir.path(), &alias).unwrap();
-        assert!(lock(&alias, "same").is_err());
+        assert!(try_lock(&alias, "same").is_err());
     }
     let status = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
@@ -760,19 +768,63 @@ async fn aliases_and_concurrent_prepares_share_ownership_and_new_scope_refuses()
         .status()
         .unwrap();
     assert!(status.success());
+    assert!(
+        !waiting.is_finished(),
+        "a second turn proceeded while the first held the lock"
+    );
     drop(turn);
-    assert!(lock(dir.path(), "same").is_ok());
+    waiting
+        .await
+        .unwrap()
+        .expect("the waiting turn runs once the first ends");
+    assert!(try_lock(dir.path(), "same").is_ok());
+}
+// what this catches: a consumer's delivery follows the rooms its scope is subscribed to. Its
+// stored room list used to be compared and never rewritten, so one room joined (by this session
+// or any other in the scope) refused every later turn of every consumer there, for good, and a
+// hook's refusal is stderr the agent never sees (the M5's operator agent, deaf for a day,
+// 2026-12-24). The decided reading: a room joined later is read from the consumer's own position
+// on (its older events are history, a pull); a room left is no longer read.
+#[tokio::test]
+async fn a_room_joined_later_is_read_from_the_consumers_position_and_a_room_left_is_not_read() {
+    let (dir, airc, room) = fixture().await;
+    airc.prepare_agent_delivery("rooms", 8, 8)
+        .await
+        .unwrap()
+        .acknowledge(0, true)
+        .await
+        .unwrap();
+    append(&airc, room, 5).await;
+    let turn = airc.prepare_agent_delivery("rooms", 8, 8).await.unwrap();
+    assert_eq!(lamports(&turn), [5]);
+    turn.acknowledge(1, false).await.unwrap();
+
+    let name = ChannelName::new("added-room").unwrap();
     let mut set = airc.subscription_set().await.unwrap();
-    set.subscribe_with_wire_root(
-        dir.path(),
-        &MeshIdentity::new("test"),
-        ChannelName::new("added-room").unwrap(),
-    )
-    .unwrap();
+    let added = set
+        .subscribe_with_wire_root(dir.path(), &MeshIdentity::new("test"), name.clone())
+        .unwrap()
+        .room_id;
     subscriptions::save(airc.coordinator_store_for_test(), &set)
         .await
         .unwrap();
-    assert!(airc.prepare_agent_delivery("same", 8, 8).await.is_err());
+    append(&airc, added, 3).await; // older than this consumer's position: history
+    append(&airc, added, 7).await;
+    append(&airc, room, 8).await;
+    let turn = airc.prepare_agent_delivery("rooms", 8, 8).await.unwrap();
+    assert_eq!(lamports(&turn), [7, 8]);
+    turn.acknowledge(2, false).await.unwrap();
+
+    let mut set = airc.subscription_set().await.unwrap();
+    assert!(set.unsubscribe(&name).is_some());
+    subscriptions::save(airc.coordinator_store_for_test(), &set)
+        .await
+        .unwrap();
+    append(&airc, added, 9).await;
+    append(&airc, room, 10).await;
+    let turn = airc.prepare_agent_delivery("rooms", 8, 8).await.unwrap();
+    assert_eq!(lamports(&turn), [10]);
+    turn.acknowledge(1, false).await.unwrap();
 }
 #[cfg(unix)]
 #[tokio::test]
@@ -783,19 +835,19 @@ async fn dropping_turn_releases_lock_even_with_a_duplicated_descriptor() {
         .await
         .unwrap();
     let duplicate = turn._guard.0.try_clone().unwrap();
-    assert!(lock(dir.path(), "duplicated").is_err());
+    assert!(try_lock(dir.path(), "duplicated").is_err());
     drop(turn);
     // The duplicate remains open: close-only ownership fails this assertion.
-    let next = lock(dir.path(), "duplicated").unwrap();
+    let next = try_lock(dir.path(), "duplicated").unwrap();
     drop(duplicate);
-    assert!(lock(dir.path(), "duplicated").is_err());
+    assert!(try_lock(dir.path(), "duplicated").is_err());
     drop(next);
-    assert!(lock(dir.path(), "duplicated").is_ok());
+    assert!(try_lock(dir.path(), "duplicated").is_ok());
 }
 #[test]
 fn lock_child() {
     if let Some(home) = std::env::var_os("AIRC_DELIVERY_LOCK_TEST_HOME") {
-        assert!(lock(Path::new(&home), "same").is_err());
+        assert!(try_lock(Path::new(&home), "same").is_err());
     }
 }
 #[tokio::test]
@@ -1210,4 +1262,140 @@ async fn a_legacy_session_gets_one_page_then_the_present() {
         summary(&mut again, &airc).await.is_none(),
         "the backlog is never walked"
     );
+}
+
+// what this catches (airc#1689; Codex on airc#1690): a read marker in the form written before #1640
+// made every `airc join` exit 1 and the forward-only advance could never replace it; it migrates once,
+// and a second migrator that read the old bytes before the first migrated can never rewind an advance
+// that landed in between (A and B read X; A migrates; the marker advances to Y; B's migration must not
+// write X back). Anything else stays a refusal and read_marker never writes.
+#[tokio::test]
+async fn an_older_read_marker_migrates_once_and_a_stale_migrator_never_rewinds() {
+    let (_dir, airc, _room) = fresh_agent().await;
+    let older = TranscriptCursor {
+        lamport: 663_005_511_549_344,
+        event_id: EventId::from_u128(0x67af_ea96_54b9_43a8_b9e9_8724_d1b7_0193),
+    };
+    let write = |value_json: String| StoredScopedState {
+        scope_key: SCOPE.into(),
+        key: READ_MARKER.into(),
+        value_json,
+        version: 1,
+        updated_at_ms: 0,
+        updated_by: None,
+    };
+    let old_bytes = serde_json::to_string(&older).unwrap();
+    airc.inner
+        .store
+        .set_scoped_state(write(old_bytes.clone()))
+        .await
+        .unwrap();
+    assert!(
+        read_marker(&airc).await.is_err(),
+        "read_marker never migrates: it only reads"
+    );
+    // A migrates
+    migrate_read_marker(&airc).await.unwrap();
+    assert_eq!(
+        read_marker(&airc).await.unwrap(),
+        Some(older.clone()),
+        "the older form now reads as the cursor it named"
+    );
+    // a delivery advances past it
+    let later = TranscriptCursor {
+        lamport: older.lamport + 10,
+        event_id: older.event_id,
+    };
+    advance_read_marker(&airc, &later).await.unwrap();
+    // B, holding the old bytes it read before A migrated, replaces only if they are still stored
+    let stale = airc
+        .inner
+        .store
+        .replace_scoped_state_if(write(encode_marker(&older)), &old_bytes)
+        .await
+        .unwrap();
+    assert!(!stale, "a stale migrator does not replace");
+    assert_eq!(
+        read_marker(&airc).await.unwrap(),
+        Some(later),
+        "the advance stands"
+    );
+    // a marker of neither form is left for read_marker to refuse
+    airc.inner
+        .store
+        .set_scoped_state(write("{\"stranger\":1}".into()))
+        .await
+        .unwrap();
+    migrate_read_marker(&airc).await.unwrap();
+    assert!(
+        read_marker(&airc).await.is_err(),
+        "a stranger is refused, never guessed"
+    );
+}
+/// The lock as a non-blocking probe: which scope spellings share one lock, proven without waiting.
+fn try_lock(home: &Path, consumer: &str) -> Result<DeliveryLock, AircError> {
+    let file = lock_file(home, consumer)?;
+    fs2::FileExt::try_lock_exclusive(&file).map_err(fail)?;
+    Ok(DeliveryLock(file))
+}
+// what this catches (card bc947b16): a consumer shown messages addressed to it never told their
+// senders. Acknowledging a turn that handed out addressed history answers each request from
+// another peer with one receipt addressed back to that sender, keyed by the request's id; a
+// turn that showed nothing (settle_history false) answers none.
+#[tokio::test]
+async fn acknowledging_shown_requests_sends_each_sender_a_read_receipt() {
+    let (_dir, airc, room) = fixture().await;
+    let sender = airc_core::PeerId::new();
+    for n in 1..=3 {
+        let mut asked = request(&airc, room, n);
+        asked.peer_id = sender;
+        airc.append_event(asked).await.unwrap();
+    }
+    let receipts = |airc: Airc| async move {
+        let there = airc
+            .room_by_name_or_channel("delivery-test", "read")
+            .await
+            .unwrap();
+        let mut found: Vec<(String, MentionTarget)> = airc
+            .page_recent_in(&there, 64)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.kind == TranscriptKind::Receipt)
+            .map(|event| {
+                (
+                    event.receipt_evidence().unwrap().event_id.to_string(),
+                    event.target,
+                )
+            })
+            .collect();
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        found
+    };
+    let mut unshown = airc
+        .prepare_agent_delivery("receipts", 64, 8)
+        .await
+        .unwrap();
+    summary(&mut unshown, &airc).await.unwrap();
+    unshown.acknowledge(0, false).await.unwrap();
+    assert!(
+        receipts(airc.clone()).await.is_empty(),
+        "nothing shown: no receipts"
+    );
+    let mut turn = airc
+        .prepare_agent_delivery("receipts", 64, 8)
+        .await
+        .unwrap();
+    assert_eq!(summary(&mut turn, &airc).await.unwrap().addressed.len(), 3);
+    turn.acknowledge(0, true).await.unwrap();
+    let mut expected: Vec<(String, MentionTarget)> = (1..=3)
+        .map(|n| {
+            (
+                EventId::from_u128(n).to_string(),
+                MentionTarget::Peer(sender),
+            )
+        })
+        .collect();
+    expected.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(receipts(airc).await, expected);
 }

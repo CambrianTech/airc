@@ -13,6 +13,7 @@ mod render;
 pub mod settings;
 #[cfg(test)]
 mod tests;
+mod wake;
 
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -28,6 +29,7 @@ use crate::work_suggestions::{is_work_queue_event, render_claimable_work};
 
 pub use args::HookReadArgs;
 pub(crate) use render::{history_line, more_addressed_line, original_time};
+pub use wake::{command_exit_code as wake_exit_code, run_stop, run_wake};
 
 /// What differs between runtimes. Everything else is this module's.
 pub struct HookRuntime {
@@ -37,10 +39,8 @@ pub struct HookRuntime {
     pub name: &'static str,
     /// Prefix that turns the hook's stdin `session_id` into a runtime client id.
     pub session_prefix: &'static str,
-    /// How this runtime re-arms a live `airc join` reader. `Some` makes every digest
-    /// say in one line when no reader for this session is beating; `None` keeps the
-    /// digest silent about readers.
-    pub rearm_reader: Option<&'static str>,
+    /// The runtime label its presence is published under (`claude`, `codex`).
+    pub presence: &'static str,
 }
 
 /// The hook events both runtimes deliver context on.
@@ -79,7 +79,11 @@ impl Default for DeliverySelection {
     fn default() -> Self {
         Self {
             filter: EventFilter {
-                kinds: BTreeSet::from([TranscriptKind::Message, TranscriptKind::System]),
+                kinds: BTreeSet::from([
+                    TranscriptKind::Message,
+                    TranscriptKind::System,
+                    TranscriptKind::Receipt,
+                ]),
                 ..EventFilter::default()
             },
             include_self: false,
@@ -105,8 +109,8 @@ impl DeliverySelection {
     }
 
     /// The rest of the selection as a header predicate, for the store to count
-    /// history without reading events: liveness beats and work-queue churn are
-    /// routed out by their headers. (Own sends go through [`Self::own_sends`].)
+    /// history without reading events: liveness beats, work-queue churn and
+    /// WebRTC setup are routed out by their headers. (Own sends go through [`Self::own_sends`].)
     fn count_filter(&self) -> airc_core::HeaderFilter {
         use airc_core::HeaderFilter;
         let absent = |key: &str| {
@@ -117,6 +121,7 @@ impl DeliverySelection {
         HeaderFilter::All(vec![
             absent(airc_lib::agent_heartbeat::HEADER_HEARTBEAT_KIND),
             absent(airc_lib::HEADER_FORGE_WORK_EVENT_KIND),
+            absent(airc_lib::webrtc_signaling::HEADER_WEBRTC_SIGNALING_KIND),
         ])
     }
 }
@@ -138,7 +143,7 @@ pub async fn run_hook(
     options: &HookOptions,
     event: HookEvent,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let hook_session = io::drain_stdin(runtime)?;
+    let hook_session = io::drain_stdin(runtime)?.session;
     let airc = crate::commands::attached_airc(home).await?;
     // An identity the runtime states outright wins; then the hook's own session, which
     // names this exact task; only then the ancestor-process guess. The guess ranked
@@ -262,7 +267,7 @@ async fn compose(
         Some(text) => Some(text),
         None => work_context(airc, &turn.live_events()[..live_end]).await?,
     };
-    let mut context = delivery_context(
+    let context = delivery_context(
         turn,
         live_end,
         options.raw,
@@ -271,11 +276,6 @@ async fn compose(
         runtime.verb,
         shows,
     );
-    if context.is_some() {
-        if let Some(line) = reader_line(runtime, airc, runtime_client).await {
-            context = context.map(|text| format!("{text}\n{line}"));
-        }
-    }
     let context = continuation(runtime, context, turn.has_pending(live_end), runtime_client);
     Ok((context, live_end))
 }
@@ -337,40 +337,6 @@ async fn work_context(
         render_claimable_work(airc).await
     } else {
         Ok(None)
-    }
-}
-
-/// One line when this session has no live `airc join` reader, judged from presence
-/// beats (a join beats as its runtime client). Says when it cannot tell.
-async fn reader_line(
-    runtime: &HookRuntime,
-    airc: &Airc,
-    runtime_client: Option<&str>,
-) -> Option<String> {
-    let rearm = runtime.rearm_reader?;
-    let Some(client) = runtime_client else {
-        return Some(format!(
-            "AIRC: cannot tell whether a live `airc join` reader is attached: this hook has no session identity. {rearm}"
-        ));
-    };
-    match airc
-        .active_agents(airc_lib::agent_heartbeat::PRESENCE_TTL, 0)
-        .await
-    {
-        Ok(agents) => {
-            let attached = agents.iter().any(|agent| {
-                agent.peer == airc.peer_id() && agent.client_id.as_deref() == Some(client)
-            });
-            (!attached).then(|| {
-                format!(
-                    "AIRC: no live `airc join` reader for {client} (no presence beat in {} s); between hook calls this session hears nothing. {rearm}",
-                    airc_lib::agent_heartbeat::PRESENCE_TTL.as_secs()
-                )
-            })
-        }
-        Err(error) => Some(format!(
-            "AIRC: cannot tell whether a live `airc join` reader is attached ({error}). {rearm}"
-        )),
     }
 }
 

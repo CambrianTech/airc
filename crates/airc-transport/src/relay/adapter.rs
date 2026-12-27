@@ -71,6 +71,14 @@ impl RelayAdapter {
         }
     }
 
+    /// Whether the link is open: `read_loop` clears the outbound channel when the relay
+    /// connection closes, so a held adapter can be dead. Its holder replaces a dead one
+    /// rather than sending into it (the M5, 2026-12-15: 1,800 sends refused `NotConnected`
+    /// in a day because a closed adapter was kept and never redialed).
+    pub async fn is_connected(&self) -> bool {
+        self.inner.outbound.lock().await.is_some()
+    }
+
     /// Dial the relay, perform mTLS handshake (relay pubkey pinned via
     /// `registry`), install the outbound channel synchronously, spawn
     /// read + write loops. After this returns Ok, `send` and
@@ -174,6 +182,7 @@ async fn dispatch(inner: &Arc<Inner>, frame: Frame) {
                 let _ = tx.try_send(Ok(frame.clone()));
             }
             airc_protocol::FrameKind::Message
+            | airc_protocol::FrameKind::Receipt
             | airc_protocol::FrameKind::Control
             | airc_protocol::FrameKind::Command
             | airc_protocol::FrameKind::CommandResult

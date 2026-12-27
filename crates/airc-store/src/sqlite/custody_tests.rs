@@ -12,7 +12,7 @@ fn is_ahead(error: &(dyn Error + 'static)) -> bool {
     while let Some(error) = cursor {
         if matches!(
             error.downcast_ref::<StoreError>(),
-            Some(StoreError::AheadOfBinary { .. })
+            Some(StoreError::AheadOfBinary(_))
         ) {
             return true;
         }

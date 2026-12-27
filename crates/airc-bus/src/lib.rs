@@ -34,6 +34,7 @@
 //! - [`ring`] — the per-channel [`HotRing`] (pinned-until-persisted).
 //! - [`ephemeral`] — the coalesced [`EphemeralCache`] (latest-wins + TTL).
 //! - [`filter`] — the subscription [`Filter`] predicate.
+//! - [`history_range`] — the [`HistoryRange`] a bounded history read selects.
 //! - [`router`] — the [`EventRouter`] (publish + subscribe + write-behind).
 
 pub mod addressing;
@@ -42,6 +43,7 @@ pub mod envelope;
 pub mod ephemeral;
 pub mod error;
 pub mod filter;
+pub mod history_range;
 pub mod matched;
 pub mod ring;
 pub mod router;
@@ -55,6 +57,7 @@ pub use envelope::{Cursor, DeliveryClass, Envelope, Kind, Seq, Target};
 pub use ephemeral::{EphemeralCache, HEADER_EPHEMERAL_TTL_MS};
 pub use error::{BusError, Result};
 pub use filter::Filter;
+pub use history_range::HistoryRange;
 pub use ring::HotRing;
 pub use router::{
     EventRouter, ForwardItem, ForwardKey, ForwardLatest, LagFlag, PublishIfNew, RouterConfig,

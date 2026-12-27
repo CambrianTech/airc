@@ -91,6 +91,22 @@ async fn check_delivery_truth(ctx: &CheckContext<'_>) -> Vec<Finding> {
     delivery_findings(&snapshot.peers, now)
 }
 
+/// Inspect only the addressed host. Even a healthy host cannot prove this event was shown.
+pub(crate) fn route_warning(
+    snapshot: &airc_ipc::DeliveryStatsResponse,
+    host: airc_core::PeerId,
+) -> Option<String> {
+    let now = super::health::now_ms();
+    if let Err(reason) = super::health::snapshot_age(snapshot, now) {
+        return Some(reason);
+    }
+    let row = snapshot.peers.iter().find(|p| p.peer_id == host)?;
+    delivery_findings(std::slice::from_ref(row), now?)
+        .into_iter()
+        .find(|finding| matches!(finding.status, super::Status::Warn | super::Status::Blocked))
+        .map(|finding| finding.detail)
+}
+
 fn delivery_findings(stats: &[IpcPeerDeliveryStats], now_ms: u64) -> Vec<Finding> {
     if stats.is_empty() {
         // NOT `ok`, and NOT "no deliveries attempted yet" — the ledger being
@@ -227,6 +243,47 @@ fn delivery_findings(stats: &[IpcPeerDeliveryStats], now_ms: u64) -> Vec<Finding
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn addressed_warning_follows_only_the_target_host_and_a_fresh_snapshot() {
+        let now = super::super::health::now_ms().unwrap();
+        let host = airc_core::PeerId::from_u128(1);
+        let other = airc_core::PeerId::from_u128(2);
+        let row = IpcPeerDeliveryStats {
+            peer_id: host,
+            attempts: 2,
+            acked: 0,
+            attempts_since_ack: 2,
+            last_attempt_ms: Some(now - 840000),
+            last_ack_ms: None,
+            rtt_ema_ms: None,
+            suspect: true,
+        };
+        let mut snapshot = airc_ipc::DeliveryStatsResponse {
+            peers: vec![
+                row.clone(),
+                IpcPeerDeliveryStats {
+                    peer_id: other,
+                    suspect: false,
+                    acked: 2,
+                    attempts_since_ack: 0,
+                    last_ack_ms: Some(now),
+                    ..row
+                },
+            ],
+            sampled_at_ms: Some(now),
+            live_peers: None,
+        };
+        assert!(route_warning(&snapshot, host)
+            .unwrap()
+            .contains("half-open"));
+        assert!(route_warning(&snapshot, other).is_none());
+        snapshot.sampled_at_ms = None;
+        assert!(route_warning(&snapshot, host)
+            .unwrap()
+            .contains("UNAVAILABLE"));
+        snapshot.sampled_at_ms = Some(0);
+        assert!(route_warning(&snapshot, host).unwrap().contains("STALE"));
+    }
 
     /// what this catches: THE 10-HOUR LIE. On 2026-08-05 `airc doctor` printed
     /// `[ok] delivery truth: <peer>: last confirmed delivery 10h ago` on a route

@@ -104,7 +104,7 @@ requiring SSHD:
 | Same machine, multiple agents | local-fs or local IPC | Works for many Codex/Claude/persona processes on one host without GitHub. |
 | Same LAN | TLS-pinned LAN-TCP | Direct, signed, OS-neutral Rust. No Windows SSHD setup. |
 | Same Tailscale tailnet | TLS-pinned TCP over Tailscale address | Same route contract as LAN; Tailscale is reachability, not identity. |
-| Different tailnets / NAT boundary | `airc-relay` store-and-forward, then WebRTC/Reticulum where possible | Relay is the dependable baseline; direct routes can be promoted after discovery. |
+| Different networks / NAT boundary (another city) | WebRTC datachannel, hole-punched with STUN | Signaling rides `PeerRendezvous`: each node's account-registry gist carries its signed offers/answers for the peers it cannot reach directly; the datachannel then carries every frame. Gist never carries delivery. A relay serves only a pair that cannot punch (symmetric NAT on both ends), and only a relay reachable from both networks; a node never elects itself relay on a private (RFC1918) address. No Tailscale dependency. |
 | Browser / live-mode control | UDP or WebRTC datachannel with relay/TURN when needed | AIRC carries signaling and control events, not media frames. |
 | Offline or intermittent mesh | Reticulum or relay-backed queue | Route state is explicit: queued until an admissible route exists. |
 
@@ -338,3 +338,139 @@ depends on it; parallel work is only clean where write scopes are disjoint.
 - No hidden fallback from one route class to another.
 - No media bytes in AIRC envelopes; AIRC carries signaling and metadata.
 - No shell or Python runtime path for routing decisions.
+
+## Cross-network connections: gist rendezvous, hole-punched wire (2026-12-15)
+
+The M5 (192.168.22.x) and the 5090 (192.168.1.x) sit in different cities. With only LAN-TCP dialing, the M5
+delivered nothing off-machine for 24 h: stored LAN endpoints were refused, the daemon elected itself relay on
+its own private address ~2,200 times, every relay send failed `NotConnected`, and the receipt read "reached 0
+of 340". The ladder for a peer, in order:
+
+1. **LAN-TCP** to an endpoint on a network this node is on (same subnet), TLS pinned to identity.
+2. **WebRTC datachannel**, when no LAN endpoint answers:
+   - the initiator (the lower peer id of the pair, so exactly one side offers) gathers ICE with STUN
+     (`nat_ice.rs`) and publishes a `SignedOffer { from, to, sdp, issued_at_ms }` in its registry beacon;
+   - the responder imports it on its next registry refresh, verifies the signature against the enrolled key,
+     answers, and publishes a `SignedAnswer` in its own beacon;
+   - the initiator imports the answer and the pair connects; the DTLS fingerprint in each SDP is covered by
+     the peer's signature, so the gist cannot substitute a channel;
+   - offers and answers are setup facts: the beacon drops them once the channel is open, and a closed
+     channel re-offers.
+3. **The home node opens its own port** (`router_port.rs`), for a pair whose punch fails because one side
+   is behind a symmetric NAT (a hotel or coffee-shop network) and the other behind a home router. A node
+   asks its router over UPnP IGD to forward the port its connection already bound, and announces the
+   router's public address as one more server-reflexive candidate; the strict side's checks then arrive
+   through the forward. No user configures anything and nothing is paid for. Measured 2026-12-15: the
+   home Google Fiber router (OpenWrt MiniUPnPd, edge, public 136.37.173.32) answered SSDP; the venue
+   network refused UPnP, NAT-PMP and PCP, which is why the home side is the one that maps. A router
+   whose own external address is private (a second router behind the edge) is refused with a typed
+   reason rather than announced. The lease is the announcing signal's lifetime (`GIST_SIGNAL_TTL`); a
+   connected flow lives in the router's connection tracking after the rule lapses.
+4. **A meeting point**, for a pair whose punch fails (one side behind a symmetric NAT: the laptop on its
+   travel network, 2026-12-15, got public ports 19441 and 3824 for one socket from two STUN servers). A node
+   with no NAT in front of it (a cloud VM with UDP open) is an ordinary account daemon: each side's
+   datachannel to it needs no punch from the VM's end, so even the symmetric side connects, and the daemon
+   forwards room events between its peers. No relay protocol and no TURN server: `tests/nat-lab/run.sh
+   relay` (home B symmetric, a node on the WAN) delivered A's message to B through that node in 145 s, the
+   public node holding datachannels to both and the direct A-B attempt failing ICE.
+
+The forwarder sends durable room events over every open route to a peer (LAN, datachannel, relay), and a
+closed adapter is removed when it closes, never kept and sent to. The send receipt names the route each peer
+was reached by, or "no route to <peer>", never a count of enrolled ids.
+
+## Connectivity is one algorithm: measured profiles, candidate sources, ICE as the selector (2026-12-16)
+
+The ladder above is the set of layers; this section is the algorithm that runs them, so that a node on any
+network connects with nobody choosing a layer. Measured 2026-12-16 on the M5 at a factory network (10.6.0.x)
+reaching the home nodes in another city: production ICE bound `0.0.0.0` and announced it as its host
+candidate, so rung 3 had never run on any node (no `router_port_*` line anywhere) and rung 2 worked only when
+both NATs happened to be punchable. Each layer existed; nothing decided, measured or reported which applied.
+
+**The universal form.** Off the LAN there is one decision procedure, ICE. Every layer is a *candidate
+source*, and ICE's connectivity checks pick the pair that works:
+
+| Source | Candidate | Runs when the node's profile says |
+|---|---|---|
+| Host | the route-source interface (`route_source.rs`), never a wildcard | always |
+| Reflexive | the public address STUN reports | the node is behind a NAT |
+| Router-mapped | the router's public address for a forwarded port (UPnP IGD; NAT-PMP/PCP next) | the router answers a mapping request |
+| Meeting point | a datachannel to a reachable account node that forwards room events | the pair's verdict is `NeedsMeetingPoint` |
+
+Sources are not alternatives to choose between: every applicable source runs on every connection, and its
+cost is one request or less. LAN-TCP stays ahead of ICE only because it needs no handshake.
+
+**The profile (measured, never configured).** Each node measures its own network whenever its route source
+changes (a new network) and publishes the result in its registry beacon:
+
+- `mapping`: endpoint-independent or endpoint-dependent (symmetric), from ONE socket's reflexive port at two
+  STUN servers (equal ports = independent; the factory network gave 4359 and 49106);
+- `router`: `Mapped { external }` or `Refused { reason }` (no gateway, refused, external address not public);
+- `public`: whether the route source is itself public (a cloud VM: no NAT at all);
+- `carrier_nat`: whether the reflexive address is in 100.64/10 or the router's external address is private
+  (a second NAT that no mapping can open).
+
+**The pair verdict (a pure function of two profiles).** Before any dial, both sides compute the same verdict
+from the two beacons:
+
+| A | B | Verdict |
+|---|---|---|
+| same route-source subnet | | `Lan` |
+| public, or router `Mapped` | anything | `Direct` (the other side dials in) |
+| endpoint-independent | endpoint-independent | `Punch` |
+| endpoint-dependent | endpoint-independent, router `Refused` | `Punch` (works when B's NAT filters by address only; measured per pair) |
+| endpoint-dependent | endpoint-dependent | `NeedsMeetingPoint` |
+| any pair above with no candidate that ICE connected | | `NeedsMeetingPoint` |
+| `NeedsMeetingPoint` and no reachable account node | | `NoRoute { reason }` |
+
+The verdict decides three things and nothing else: which sources a connection runs (a `NoRoute` pair stops
+dialing until either profile changes, instead of re-offering every cycle), what the send receipt says ("no
+route to <peer>: both networks are symmetric and no account node is reachable from both"), and whether a
+meeting point is sought. ICE still makes the final choice among the candidates the verdict allows, and a
+verdict that ICE contradicts (a `Punch` pair that never connects) downgrades that pair to
+`NeedsMeetingPoint` until a profile changes: the table is a prediction, and the measurement wins.
+
+**The adapter model.** The algorithm never names a layer; layers are adapters behind two contracts, one
+module each, so a configuration nobody has designed for yet arrives as one new adapter and no change to the
+algorithm:
+
+- `NetworkProbe`: interrogates one fact of this node's network and returns a typed finding (mapping
+  behaviour, router mapping, public route source, carrier NAT; later IPv6 reachability, a captive portal, a
+  UDP-blocking firewall). The profile is the set of findings; a probe that cannot answer returns `Unknown`
+  with its reason, never a guess.
+- `CandidateSource`: declares from the profile whether it applies, and gathers its candidates for one
+  connection (host, reflexive, router-mapped, meeting point; later TURN over TCP/443 for UDP-blocked
+  networks, IPv6 host).
+
+Interrogation comes first: a probe answers in one request what a failed dial would take ICE's full timeout to
+learn. Trial and error is the last resort, used only where no probe can answer (whether a symmetric NAT's
+filtering lets a given peer through), and its outcome is recorded in a pair-trial ledger keyed by the two profiles (its own owner; `proven_reach.rs` records which peers acknowledged frames, a different fact) so the same
+trial is never repeated on an unchanged pair of profiles.
+
+**No roles, no races: the gist is the coordinator.** Nothing depends on who dials first or who is "home".
+Both sides publish candidates and their profile; the verdict is symmetric in its two inputs, and ICE checks
+run in both directions, so whichever side can open a port does (a home M5 maps for travelling peers exactly as
+a home 5090 maps for a travelling M5). Every node derives the same reachability graph from the same beacons,
+so meeting points are a deterministic function of it (the reachable nodes, more than one for redundancy), never
+an election or a first-come claim; a node that goes offline drops out when its beacon's freshness lapses and
+every node re-derives. Profiles ride the beacon publishes that already happen and change only on a network
+change: this adds no gh calls.
+
+**Every gh call through the one governor.** The gist's budget is shared by every node and scope on the
+account, so a gh call spawned around the governor is always a defect: on 2026-12-16 the daemon's ungoverned
+`gh api user` probe ran each tick, and when the window filled the refusal read as "not authenticated".
+The owner already exists and is not redesigned here: `gh/governor.rs` (both of GitHub's limiters, read from
+every response's headers) and `gh/meter.rs` with `gh/reqwest_client.rs` (card 73e67eb6, the one metered path).
+The defect is callers that spawn the gh CLI around it, without headers, so the budget never sees GitHub's
+count: the registry store, gist channel, SOS, `airc gh run`, `mesh_identity.rs`, `knock_commands.rs`,
+`merger/gate.rs`. Each moves onto the existing client, and a source-hygiene ratchet fails any gh spawn outside it.
+
+**Validators.** The verdict function is exhaustive over profile pairs in a unit test. Each row runs in
+`tests/nat-lab` before it is claimed live: `cone`, `symmetric` (now with the home router answering UPnP: B
+must connect through the mapped port), `relay`, and `carrier` (a second NAT in front of a home router: the
+mapping is refused with its reason and the pair reports `NeedsMeetingPoint`). The live outliers are the M5 at
+a factory network, a hotel, and a phone hotspot (carrier NAT).
+
+**Slices, in order.** (1) The host source on the route source (#1742).
+(2) `NetworkProfile` measured on route-source change and published in the beacon. (3) The pure verdict and
+the receipt. (4) The lab's UPnP router and carrier rows. (5) NAT-PMP/PCP beside UPnP in the router source. First, ahead of
+(2): every GitHub call on the REST client, and the ratchet.

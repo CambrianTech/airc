@@ -614,10 +614,6 @@ impl EventRouter {
         } else {
             None
         };
-        let seq = self.inner.seq.next();
-        env.seq = seq;
-        env.occurred_at_ms = self.inner.clock.now_ms();
-
         // Card 4132f48c: record the id so a later `publish_if_new` of the
         // same event (a transport echo of this publish) is a duplicate.
         // One short mutex hold; never crosses an await.
@@ -630,16 +626,23 @@ impl EventRouter {
             recent.insert(env.event_id);
         }
 
-        // Wrap ONCE: from here on every delivery (ring, ephemeral, fan-out,
-        // write-behind) is an `Arc::clone` — a refcount bump, never a deep copy
-        // of the envelope or its `headers` BTreeMap. This is the hot-path
-        // zero-copy keystone: per-subscriber CPU is one atomic increment.
-        let env = Arc::new(env);
-
         // --- synchronous hot path: NO await while the shard lock is held ---
-        {
+        let (env, seq) = {
             let shard = self.shard_for(env.channel);
             let mut map = shard.channels.lock().unwrap_or_else(|p| p.into_inner());
+            // Stamp under the lock that orders this channel's ring, so a
+            // channel's ring order IS its seq order: a reader holding this
+            // lock never sees a later seq of the channel without every
+            // earlier one. Stamped before the lock, two concurrent publishes
+            // could ring in the other order, and a history page read between
+            // them named a newest position above an event it did not hold.
+            let seq = self.inner.seq.next();
+            env.seq = seq;
+            env.occurred_at_ms = self.inner.clock.now_ms();
+            // Wrap ONCE: from here on every delivery (ring, ephemeral, fan-out,
+            // write-behind) is an `Arc::clone` — a refcount bump, never a deep
+            // copy of the envelope or its `headers` BTreeMap.
+            let env = Arc::new(env);
             let key = env.channel.0.as_u128();
             let is_new = !map.contains_key(&key);
             let state = map
@@ -710,7 +713,8 @@ impl EventRouter {
                 sent_closed,
                 "airc-bus publish: fan-out summary"
             );
-        } // shard lock released here, before any await
+            (env, seq)
+        }; // shard lock released here, before any await
 
         // Fill the reserved slot only after live fan-out, off the shard lock.
         if let Some(permit) = durable_permit {

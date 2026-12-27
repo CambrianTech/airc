@@ -19,7 +19,7 @@
 //!     LOUD — every failure returns a specific `Err`, never a silent
 //!     cache fallthrough, because a broken SOS channel must be visible.
 //!   - the gh governor (`gh_state::reserve_recovery_request` +
-//!     `record_backoff`) is honored so SOS shares the machine-wide gh
+//!     `GhBudget::note_rate_limit`) is honored so SOS shares the machine-wide gh
 //!     budget with the registry loop rather than racing it.
 //!   - the find-or-create-gist-by-marker + local-sentinel shape mirrors
 //!     `airc_lib::gh::account_registry` (which coordinates via gist
@@ -34,7 +34,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::gh_state::{now_seconds, record_backoff, reserve_recovery_request, wait_seconds};
+use airc_lib::gh::governor::{now_seconds, GhBudget};
+
+use crate::gh_state::reserve_recovery_request;
 
 /// Stable gist `description` marker identifying the account's SOS gist.
 /// The find path filters the account's gists by exact match on this.
@@ -291,7 +293,7 @@ fn post_comment(gist_id: &str, body: &str) -> Result<(), Box<dyn Error>> {
 ///     `/rate_limit` is itself free (it does not consume quota), which is
 ///     exactly why it is the right probe for a recovery channel.
 ///   - SECONDARY / abuse limit — surfaced as `retry-after`, already
-///     recorded into the shared governor by `record_backoff`. It is
+///     recorded into the shared governor by `GhBudget::note_rate_limit`. It is
 ///     authoritative and outranks any pacing we compute.
 ///
 /// A budget we could not read is announced, never silently defaulted: the
@@ -300,7 +302,7 @@ fn post_comment(gist_id: &str, body: &str) -> Result<(), Box<dyn Error>> {
 /// indistinguishable from "healthy".
 fn next_poll_interval() -> (Duration, String) {
     let now = now_seconds();
-    let backoff = wait_seconds(now);
+    let backoff = GhBudget::account_default().backoff_wait_secs(now);
     if backoff > 0 {
         // Secondary limit / explicit retry-after wins outright.
         let secs = (backoff as u64).max(WATCH_POLL_FLOOR.as_secs());
@@ -354,27 +356,27 @@ fn fetch_comments(gist_id: &str) -> Result<Vec<SosComment>, Box<dyn Error>> {
     parse_comments(&stdout)
 }
 
-/// Parse the gh JSON array of gist comments into [`SosComment`]s.
+/// Parse `gh api --paginate`'s output into [`SosComment`]s, oldest first. `--paginate` prints one
+/// JSON array per page, back to back, so a gist past one page (100 comments) is a sequence of
+/// arrays, not one document: read as one, the account's 302-comment SOS gist failed with "trailing
+/// characters" and the channel of last resort could not be read (2026-12-15).
 /// Comments missing an integer `id` or string `body` are skipped rather
 /// than aborting the whole read.
 fn parse_comments(raw: &str) -> Result<Vec<SosComment>, Box<dyn Error>> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(Vec::new());
-    }
-    let value: Value = serde_json::from_str(trimmed)
-        .map_err(|error| format!("airc sos: gist comments were not valid JSON: {error}"))?;
-    let Some(items) = value.as_array() else {
-        return Err("airc sos: expected a JSON array of gist comments".into());
-    };
-    Ok(items
-        .iter()
-        .filter_map(|item| {
+    let mut comments = Vec::new();
+    for page in serde_json::Deserializer::from_str(raw).into_iter::<Value>() {
+        let page =
+            page.map_err(|error| format!("airc sos: gist comments were not valid JSON: {error}"))?;
+        let Some(items) = page.as_array() else {
+            return Err("airc sos: expected a JSON array of gist comments".into());
+        };
+        comments.extend(items.iter().filter_map(|item| {
             let id = item.get("id").and_then(Value::as_u64)?;
             let body = item.get("body").and_then(Value::as_str)?.to_string();
             Some(SosComment { id, body })
-        })
-        .collect())
+        }));
+    }
+    Ok(comments)
 }
 
 /// One poll: fetch comments, print any past the cursor that are NOT our
@@ -399,7 +401,10 @@ pub(crate) async fn poll_fallback_once(home: &Path) -> Result<usize, Box<dyn Err
         return Ok(0);
     };
     let cursor_path = join_cursor_path(home);
-    let printed = poll_once(&gist_id, &label, &cursor_path)?;
+    let comments = fetch_comments(&gist_id)?;
+    let printed = deliver_comments(&comments, &label, &cursor_path, |body| {
+        println!("{}", fallback_line(body))
+    })?;
     if printed > 0 {
         eprintln!(
             "airc: {printed} message(s) above arrived over the SOS fallback, NOT the live wire \
@@ -407,6 +412,16 @@ pub(crate) async fn poll_fallback_once(home: &Path) -> Result<usize, Box<dyn Err
         );
     }
     Ok(printed)
+}
+
+/// Marker on every SOS line the join stream prints. The line must say which
+/// channel carried it: the stream mixes it with live-wire events, and an SOS
+/// post is not a mesh event, so `airc inbox` can never find it (the M5 read
+/// Codex's posts as room messages on 2026-11-14 and searched every room).
+const FALLBACK_MARKER: &str = "[via SOS gist, not the mesh; `airc sos status`]";
+
+fn fallback_line(body: &str) -> String {
+    format!("{FALLBACK_MARKER} {body}")
 }
 
 fn poll_once(gist_id: &str, my_label: &str, cursor_path: &Path) -> Result<usize, Box<dyn Error>> {
@@ -454,7 +469,7 @@ async fn node_label(home: &Path) -> Result<String, Box<dyn Error>> {
     }
     // Fallback: platform + short peer-id. peer_id is stable across runs,
     // so the fallback label is stable too (self-filter depends on that).
-    let identity = airc_identity::LocalIdentity::load_or_generate(home).await?;
+    let identity = airc_lib::custody::open_identity(home).await?;
     let short_peer = identity.peer_id.shown();
     let fallback = format!("{}-{short_peer}", std::env::consts::OS);
     normalize_label(&fallback).ok_or_else(|| "airc sos: could not derive a machine label".into())
@@ -556,7 +571,7 @@ fn gh_capture(args: &[&str], stdin: Option<&str>) -> Result<String, Box<dyn Erro
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     // Feed GitHub's own rate-limit signal back into the shared governor.
-    record_backoff(&format!("{stderr}{stdout}"));
+    GhBudget::account_default().note_rate_limit(&format!("{stderr}{stdout}"));
     if !output.status.success() {
         return Err(format!(
             "airc sos: `gh {}` failed: {}",
@@ -735,6 +750,16 @@ mod tests {
         }
     }
 
+    // what this catches: SOS posts printed into the join stream looking like
+    // room messages. The reader then searches `airc inbox` for them, where
+    // they can never be, because the mesh never carried them.
+    #[test]
+    fn a_join_fallback_line_names_the_channel_that_carried_it() {
+        let line = fallback_line("[BIGMAMA] Codex to Fable: ping");
+        assert!(line.starts_with(FALLBACK_MARKER));
+        assert!(line.ends_with("[BIGMAMA] Codex to Fable: ping"));
+    }
+
     #[test]
     fn parse_comments_reads_id_and_body_skips_malformed() {
         // what this catches: comment parsing must extract (id, body) and
@@ -760,6 +785,18 @@ mod tests {
         assert_eq!(parse_comments("").unwrap().len(), 0);
         assert_eq!(parse_comments("[]").unwrap().len(), 0);
         assert!(parse_comments(r#"{"message":"Not Found"}"#).is_err());
+    }
+
+    // what this catches: a gist past one page read as one document. `gh api --paginate` prints
+    // one array per page back to back; the 302-comment SOS gist failed to parse and the channel of
+    // last resort went unread (2026-12-15). Every page is read, in order.
+    #[test]
+    fn parse_comments_reads_every_paginated_page_in_order() {
+        let raw =
+            "[{\"id\":1,\"body\":\"a\"},{\"id\":2,\"body\":\"b\"}]\n[{\"id\":3,\"body\":\"c\"}]\n";
+        let ids: Vec<u64> = parse_comments(raw).unwrap().iter().map(|c| c.id).collect();
+        assert_eq!(ids, vec![1, 2, 3]);
+        assert!(parse_comments("[]\n{\"message\":\"Not Found\"}").is_err());
     }
 
     #[test]

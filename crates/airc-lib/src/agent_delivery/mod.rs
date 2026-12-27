@@ -7,16 +7,16 @@
 //! turn, oldest first, so a scope with months of backlog emitted months-old chat on
 //! every hook call and never drained (card ba22c72c, the M5 on 2026-10-26). Now a
 //! turn opens it the way a chat client opens a channel: the store's count of the
-//! range with its original times, and the newest page of room events whole, once
-//! ([`AgentDeliveryTurn::history_summary`]). Requests addressed to this identity
+//! range with its original times, once, and no event of it replayed
+//! ([`AgentDeliveryTurn::history_summary`]; card b8132290). Requests addressed to this identity
 //! page on later turns until every one is shown, and only then does the range
 //! settle. The history itself stays durable for `airc inbox`.
 //!
 //! Live delivery is oldest first, but only within what one turn can read. A
 //! consumer further behind than one turn re-attaches at the present
 //! (`prepare_delivery_owned`, the one owner of that decision): what it missed is
-//! deliberately presented as bounded history (the count with its times, the
-//! newest page whole, and every addressed request until emitted) instead of
+//! deliberately presented as bounded history (the count with its times and every
+//! addressed request until emitted) instead of
 //! being replayed in ambient live order. The re-attach never moves `live`, the
 //! delivery proof: nothing it reclassified was shown.
 use crate::{Airc, AircError, EventFilter, EventScan};
@@ -61,24 +61,32 @@ impl Drop for DeliveryLock {
         }
     }
 }
-fn lock(home: &Path, consumer: &str) -> Result<DeliveryLock, AircError> {
-    // Resolve the actual database file, including directory/file symlinks and
-    // relative aliases. A scope sharing this file therefore shares this lock.
+/// The consumer's delivery lock file. Resolves the actual database file, including directory/file
+/// symlinks and relative aliases, so a scope sharing this file shares this lock.
+fn lock_file(home: &Path, consumer: &str) -> Result<std::fs::File, AircError> {
     let db = home.join("events.sqlite").canonicalize().map_err(fail)?;
     let name = db
         .file_name()
         .ok_or_else(|| fail("database has no filename"))?
         .to_string_lossy();
     let id = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, consumer.as_bytes());
-    let file = OpenOptions::new()
+    OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(db.with_file_name(format!("{name}.agent-delivery-{id}.lock")))
-        .map_err(fail)?;
-    fs2::FileExt::try_lock_exclusive(&file)
-        .map_err(|e| fail(format!("consumer busy or lock unavailable: {e}")))?;
+        .map_err(fail)
+}
+/// One delivery turn at a time per consumer. Every holder's turn is short (a hook's digest, the
+/// wake's backlog look, the join's catch-up), so a second waits for the first's release (an OS lock,
+/// freed at the holder's exit at the latest) rather than failing "consumer busy": the M5, 2026-11-27,
+/// a wake armed while a prompt hook delivered exited at once and the session went deaf. Blocking:
+/// called off the async workers.
+fn lock(home: &Path, consumer: &str) -> Result<DeliveryLock, AircError> {
+    let file = lock_file(home, consumer)?;
+    fs2::FileExt::lock_exclusive(&file)
+        .map_err(|e| fail(format!("delivery lock unavailable: {e}")))?;
     Ok(DeliveryLock(file)) // never unlink: process-held OS ownership, no TTL takeover
 }
 async fn rooms(airc: &Airc) -> Result<Vec<RoomId>, AircError> {
@@ -131,6 +139,44 @@ async fn read_marker(airc: &Airc) -> Result<Option<TranscriptCursor>, AircError>
         Some(row) => Ok(Some(decode_marker(&row.value_json)?)),
         None => Ok(None),
     }
+}
+
+/// The one-shot migration of a read marker written before #1640 (the cursor's own JSON,
+/// `{"lamport":..,"event_id":".."}`), run when delivery opens, before any read or advance: replaced
+/// only while the row still holds exactly those bytes, so a concurrent migrator or a later advance is
+/// never rewound (Codex on airc#1690). The forward-only advance could never move past it (`{` sorts
+/// after `"`): every `airc join` exited 1 on it (airc#1689). Any other form is left for read_marker
+/// to refuse. Delete once no pre-#1640 scope remains.
+async fn migrate_read_marker(airc: &Airc) -> Result<(), AircError> {
+    let Some(row) = airc
+        .inner
+        .store
+        .get_scoped_state(SCOPE, READ_MARKER)
+        .await?
+    else {
+        return Ok(());
+    };
+    if decode_marker(&row.value_json).is_ok() {
+        return Ok(());
+    }
+    let Ok(cursor) = serde_json::from_str::<TranscriptCursor>(&row.value_json) else {
+        return Ok(());
+    };
+    airc.inner
+        .store
+        .replace_scoped_state_if(
+            StoredScopedState {
+                scope_key: SCOPE.into(),
+                key: READ_MARKER.into(),
+                value_json: encode_marker(&cursor),
+                version: 1,
+                updated_at_ms: 0,
+                updated_by: None,
+            },
+            &row.value_json,
+        )
+        .await?;
+    Ok(())
 }
 
 /// Moves only forward, atomically in the store: whatever order sessions write in, the marker
@@ -203,6 +249,84 @@ impl AgentDeliveryTurn {
     pub fn has_history(&self) -> bool {
         key(&self.state.summarized) < key(&self.state.boundary)
     }
+    /// The first event addressed to `me` that this consumer is still owed, read without delivering
+    /// anything (Codex on #1692): the history stretches whose addressed requests are not all shown
+    /// yet (`unsearched`, each shrinking from its top as requests are shown, so a shown one is never
+    /// found again), then the live range to the tip this turn captured. The store selects only the
+    /// events that could be addressed to `me`, page by page, so ambient traffic costs nothing and no
+    /// addressed event hides behind a page of others.
+    pub async fn first_addressed(
+        &self,
+        me: &crate::Addressee,
+        own: &airc_core::RuntimeSelf,
+    ) -> Result<Option<crate::AddressedWake>, AircError> {
+        let history = self.state.unsearched.iter().map(|stretch| {
+            (
+                stretch.after.clone(),
+                stretch.top.clone(),
+                stretch.top_exclusive,
+            )
+        });
+        let live = std::iter::once((self.state.scan_from().clone(), self.through.clone(), false));
+        for (after, top, top_exclusive) in history.chain(live) {
+            if let Some(found) = self
+                .first_addressed_in(me, own, after, &top, top_exclusive)
+                .await?
+            {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn first_addressed_in(
+        &self,
+        me: &crate::Addressee,
+        own: &airc_core::RuntimeSelf,
+        mut after: TranscriptCursor,
+        top: &TranscriptCursor,
+        top_exclusive: bool,
+    ) -> Result<Option<crate::AddressedWake>, AircError> {
+        while key(&after) < key(top) {
+            let page = self
+                .airc
+                .scan_agent_feed_in_channels(
+                    Some(&after),
+                    top,
+                    crate::agent_feed::AGENT_SCAN_LIMIT,
+                    &self.channels,
+                    Some(me.filter()),
+                )
+                .await?;
+            // A page sets `top_exclusive` once it has shown its top: that event is not owed again.
+            let shown_top = |event: &TranscriptEvent| {
+                top_exclusive && event.lamport == top.lamport && event.event_id == top.event_id
+            };
+            let owed = |event: &&TranscriptEvent| {
+                me.is_addressed(event) && !(own.is_self_event(event) || shown_top(event))
+            };
+            if let Some(event) = page.events.iter().find(owed) {
+                return Ok(Some(crate::AddressedWake::Addressed {
+                    from: event.peer_id,
+                    event: event.event_id,
+                }));
+            }
+            // A page below `top` that does not advance would end the search with an addressed event
+            // still stored past it, and the wake would wait forever: it is an error, never "none"
+            // (Cormac on #1695).
+            match page.scanned_through {
+                Some(next) if key(&next) > key(&after) => after = next,
+                stalled => {
+                    return Err(fail(format!(
+                    "the addressed scan stopped below its top (after {:?}, scanned through {:?})",
+                    key(&after),
+                    stalled.as_ref().map(key)
+                )))
+                }
+            }
+        }
+        Ok(None)
+    }
     /// Consumes the guard. `settle_history` records that the caller has shown what
     /// `history_summary` returned (or that it returned nothing): the count is
     /// marked shown, the addressed checkpoint moves to what was emitted, and the
@@ -221,7 +345,13 @@ impl AgentDeliveryTurn {
             }
             turn.state.live = delivered;
             advance_read_marker(&turn.airc, &turn.state.live).await?;
+            let me = turn.airc.peer_id();
+            let mut owed: Vec<crate::Owed> = turn.live.events[..live_end]
+                .iter()
+                .filter_map(|event| crate::Owed::of(event, me))
+                .collect();
             if let (true, Some(progress)) = (settle_history, turn.progress.take()) {
+                owed.extend(progress.owed);
                 turn.state.history_counted |= progress.counted_shown;
                 if turn.state.one_page {
                     // One page shown: the rest of the backlog is settled, never walked.
@@ -237,7 +367,20 @@ impl AgentDeliveryTurn {
                     turn.state.unsearched = progress.unsearched;
                 }
             }
-            persist(&turn.airc, &turn.consumer, &turn.state).await
+            persist(&turn.airc, &turn.consumer, &turn.state).await?;
+            // The consumer was shown these: their senders hear so. The delivery itself is
+            // settled above, so a refused receipt is said and never undoes it.
+            if let Err(error) = turn.airc.send_read_receipts(owed).await {
+                turn.airc.emit_diag(
+                    airc_diagnostics::DiagnosticEvent::error(
+                        airc_diagnostics::DiagnosticComponent::Subscriber,
+                        airc_diagnostics::DiagnosticCode::DeliveryAckSendFailed,
+                        "read receipts not sent for a shown delivery turn",
+                    )
+                    .with_field("error", error),
+                );
+            }
+            Ok(())
         })
         .await
         .map_err(fail)?
@@ -267,10 +410,6 @@ fn prefix(
     })
 }
 impl Airc {
-    /// Initialize the partition once, then prepare a bounded live page. History
-    /// before the first attachment is left for [`AgentDeliveryTurn::history_summary`].
-    /// Scope changes fail explicitly: a global cursor cannot safely cover newly
-    /// joined rooms' older events. Legacy checkpoints and general history are untouched.
     /// Test fixture: the agent last read before every event (its read marker at the start),
     /// the condition history tests model. Production markers only move forward.
     #[doc(hidden)]
@@ -289,6 +428,11 @@ impl Airc {
         Ok(())
     }
 
+    /// Initialize the partition once, then prepare a bounded live page. History
+    /// before the first attachment is left for [`AgentDeliveryTurn::history_summary`].
+    /// The turn reads the rooms the scope is subscribed to now: a room joined since the
+    /// last turn is read from this consumer's position on, and its older events are
+    /// history, a pull. Legacy checkpoints and general history are untouched.
     pub async fn prepare_agent_delivery(
         &self,
         consumer: &str,
@@ -330,10 +474,18 @@ impl Airc {
         budget: usize,
         attaching: bool,
     ) -> Result<AgentDeliveryTurn, AircError> {
-        if !(1..=4096).contains(&scan_limit) || budget == 0 {
+        if !(1..=crate::agent_feed::AGENT_SCAN_LIMIT).contains(&scan_limit) || budget == 0 {
             return Err(fail("invalid scan/output budget"));
         }
-        let guard = lock(self.home(), &consumer)?;
+        // a blocking wait on an OS lock, off the async workers
+        let guard = {
+            let (home, held) = (self.home().to_path_buf(), consumer.clone());
+            tokio::task::spawn_blocking(move || lock(&home, &held))
+                .await
+                .map_err(fail)??
+        };
+        // an older read marker becomes the current form once, before any read or advance (airc#1689)
+        migrate_read_marker(self).await?;
         let channels = rooms(self).await?;
         let source = if let Some(client) = self.daemon_client() {
             // The owner's stable identity identifies the router sequence authority;
@@ -365,18 +517,35 @@ impl Airc {
         }
         let mut state =
             if let Some(row) = self.inner.store.get_scoped_state(SCOPE, &consumer).await? {
-                let state: State = serde_json::from_str(&row.value_json).map_err(fail)?;
-                if row.version != 1
-                    || state.version != 1
-                    || state.rooms != channels
-                    || state.source != source
-                    || key(&state.summarized) > key(&state.boundary)
-                {
+                let mut state: State = serde_json::from_str(&row.value_json).map_err(fail)?;
+                // Positions this reader cannot interpret are refused, each by its own name:
+                // another format, another cursor authority's numbers, an order no writer makes.
+                if row.version != 1 || state.version != 1 {
                     return Err(fail(
-                        "unsupported or changed delivery scope/state; history retained",
+                        "delivery state is in another format; history retained",
                     ));
                 }
-                let mut state = state;
+                if state.source != source {
+                    return Err(fail(
+                        "delivery state belongs to another cursor authority; history retained",
+                    ));
+                }
+                if key(&state.summarized) > key(&state.boundary) {
+                    return Err(fail("delivery state is out of order; history retained"));
+                }
+                // A changed subscription is not one of them. Joining and leaving rooms is what
+                // an agent does all day, and every room's events are in the one order these
+                // positions are in, so the state follows the subscription: a room joined since
+                // is read from where this consumer already is (its older history is a pull, as
+                // for any reader) and a room left is no longer read. This used to be refused,
+                // and nothing ever repaired the row: one `airc join <room>` and every later
+                // hook call of that session failed, to stderr, until the session ended. The
+                // M5's operator agent read nothing addressed to it for a day while peers asked
+                // it four times to restart its node (2026-12-24).
+                if state.rooms != channels {
+                    state.rooms = channels.clone();
+                    persist(self, &consumer, &state).await?;
+                }
                 // A session seeded at the start of time (before read markers) owes nothing
                 // older than what this agent already read. Only that seed is clamped: a
                 // request that arrived during a later outage stays owed, as a chat client

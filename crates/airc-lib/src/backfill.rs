@@ -65,6 +65,16 @@
 //! capability echo prevents an older responder from silently ignoring this
 //! cursor and returning the same tail as if history were exhausted.
 //!
+//! ## Coverage is a durable map, never one pass
+//!
+//! A pass that restarts at the responder's newest end can only ever cover what
+//! fits in one pass: on 2026-12-16 a node was unreachable for eleven hours and
+//! a claim published in them was still absent four days later. So the asker
+//! keeps, per `(responder, channel)`, the newest responder position it has
+//! ingested up to and every stretch below it not walked yet
+//! ([`Coverage`]), written after each durably ingested page. A reconnect or a
+//! restart continues those stretches; nothing is covered by a duplicate.
+//!
 //! ## The answer is signed forward frames
 //!
 //! The responder projects each envelope onto the wire exactly as the forwarder
@@ -74,7 +84,6 @@
 //! the same channel remap, the same trust. Backfill cannot introduce anything a
 //! live relay could not.
 
-use std::collections::VecDeque;
 use std::time::Duration;
 
 use airc_core::headers::Headers;
@@ -84,6 +93,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::AircError;
 use crate::Airc;
+
+mod coverage;
+mod pass;
+mod reopen;
+
+pub use coverage::{Coverage, HeadOutcome, Hole, PageFloor, Walked};
+pub(crate) use pass::{PassEnd, ReopenStanding};
+pub use reopen::BackfillReopen;
+pub(crate) use reopen::{Asked, Reopens};
 
 /// Header marking a command-bus request as a backfill ask. Present on the
 /// request; absent on the reply (the reply is correlated by the bus).
@@ -122,6 +140,15 @@ pub struct BackfillRequest {
     /// Never put the requester's local transcript cursor here.
     #[serde(default)]
     pub before: Option<airc_bus::Cursor>,
+    /// The responder position the asker already holds up to: nothing at or
+    /// below it is sent, and a page that reaches it is the last one above it.
+    #[serde(default)]
+    pub after: Option<airc_bus::Cursor>,
+    /// The asker keeps a [`Coverage`] map and needs each page's newest position.
+    /// Missing on older requests, which are refused: a page without it cannot
+    /// be recorded, so answering would present unrecorded history as recovered.
+    #[serde(default)]
+    pub coverage: bool,
 }
 
 /// The answered page.
@@ -146,12 +173,67 @@ pub struct BackfillResponse {
     /// machine-local kinds leave no forwardable frames in this page.
     #[serde(default)]
     pub next_before: Option<airc_bus::Cursor>,
+    /// Echo of the coverage contract, absent on older responders.
+    #[serde(default)]
+    pub coverage: bool,
+    /// Position of the newest RAW envelope examined: what the asker's map
+    /// records as covered once the page is ingested. `None` for an empty page.
+    #[serde(default)]
+    pub newest: Option<airc_bus::Cursor>,
+    /// The generation of the responder's history: minted once in the store that
+    /// holds its transcript, so a replaced transcript answers with another one.
+    /// Positions recorded under one generation mean nothing under the next.
+    #[serde(default)]
+    pub history: Option<uuid::Uuid>,
+    /// Whether the page met the request's `since_ms`. Required: a reply without
+    /// it cannot say where a floored walk stopped, and is refused.
+    pub floor: PageFloor,
 }
 
-/// How far back a first ask reaches when nothing narrower is known.
+/// What a page consumes of `raw` (the owner's order, oldest first) under the
+/// floor `since_ms`: the index its consumed envelopes start at, and whether it
+/// met the floor. It stops at the FIRST envelope older than the floor, reading
+/// from the newest end, and consumes nothing from there down, so every envelope
+/// it withholds lies below the position it names, whatever their own times are
+/// (an owner whose wall clock stepped back keeps those reachable by a deeper
+/// ask). `asked_before` is the request's own upper bound, which stands when the
+/// page consumed nothing.
+/// Index in `raw` (the owner's order, oldest first) of the first envelope
+/// strictly after `after`: what lies before it the asker already holds.
+pub fn held_through(
+    raw: &[std::sync::Arc<airc_bus::Envelope>],
+    after: Option<airc_bus::Cursor>,
+) -> usize {
+    after.map_or(0, |after| {
+        raw.partition_point(|env| !env.cursor().is_after(&after))
+    })
+}
+
+pub fn consume_above_floor(
+    raw: &[std::sync::Arc<airc_bus::Envelope>],
+    since_ms: Option<u64>,
+    asked_before: Option<airc_bus::Cursor>,
+) -> (usize, PageFloor) {
+    let crossing =
+        since_ms.and_then(|since| raw.iter().rposition(|env| env.occurred_at_ms < since));
+    match crossing {
+        None => (0, PageFloor::Above),
+        Some(crossing) => (
+            crossing + 1,
+            PageFloor::Crossed {
+                resume_before: raw
+                    .get(crossing + 1)
+                    .map(|env| env.cursor())
+                    .or(asked_before),
+            },
+        ),
+    }
+}
+
+/// First contact with a responder fetches only frames this recent; what lies
+/// below stays in the asker's [`Coverage`] as unknown until a repair asks for it.
+/// Later gaps lie between two known positions and are fetched whole.
 pub const BACKFILL_LOOKBACK_MS: u64 = 24 * 60 * 60 * 1000;
-/// Pages walked per (peer, channel) per ask — bounds the cost of a long absence.
-pub const BACKFILL_MAX_PAGES: usize = 4;
 /// Frames per page; a page rides one reply event.
 pub const BACKFILL_PAGE: usize = 200;
 
@@ -207,6 +289,46 @@ fn decode_page(
             "backfill peer does not support responder cursor paging; history is incomplete"
                 .to_string(),
         ));
+    }
+    if !response.coverage {
+        return Err(AircError::Transport(
+            "backfill peer does not report page positions; coverage cannot be recorded".to_string(),
+        ));
+    }
+    // Positions that disagree with each other are refused before any frame is
+    // ingested or any map is touched: a page that examined envelopes names its
+    // newest, and a continuation never lies above it.
+    let consistent = match (response.newest, response.next_before) {
+        (None, _) => !response.truncated && response.frames.is_empty(),
+        (Some(_), None) => true,
+        (Some(newest), Some(next_before)) => !newest.is_before(&next_before),
+    };
+    if !consistent {
+        return Err(AircError::Transport(
+            "backfill reply positions are inconsistent".to_string(),
+        ));
+    }
+    if response.history.is_none() {
+        return Err(AircError::Transport(
+            "backfill reply names no history generation".to_string(),
+        ));
+    }
+    if let PageFloor::Crossed { resume_before } = response.floor {
+        // A page can only meet a floor it was asked with, names where it
+        // stopped inside what was asked, and is never also "more above".
+        let inside = match (resume_before, request.before) {
+            (Some(resume), Some(asked)) => !asked.is_before(&resume),
+            (None, Some(_)) => false,
+            (_, None) => true,
+        } && match (resume_before, request.after) {
+            (Some(resume), Some(held)) => held.is_before(&resume),
+            _ => true,
+        };
+        if request.since_ms.is_none() || response.truncated || !inside {
+            return Err(AircError::Transport(
+                "backfill reply's floor position is inconsistent".to_string(),
+            ));
+        }
     }
     if response.channel != request.channel {
         return Err(AircError::Transport(
@@ -265,6 +387,8 @@ impl Airc {
             until_ms,
             cursor_paging: true,
             before: None,
+            after: None,
+            coverage: true,
         };
         self.request_backfill_page(peer, &room, request, deadline)
             .await
@@ -369,6 +493,12 @@ impl Airc {
                     .to_string(),
             ));
         }
+        if !request.coverage {
+            return Err(AircError::Transport(
+                "backfill requires the coverage contract; an unrecorded page is not recovery"
+                    .to_string(),
+            ));
+        }
         if request.since.is_some() {
             return Err(AircError::Transport(
                 "requester transcript cursor cannot select responder history".to_string(),
@@ -377,30 +507,36 @@ impl Airc {
         let sink = self.inbound_frame_sink().ok_or_else(|| {
             AircError::Transport("backfill owner history is unavailable".to_string())
         })?;
+        let history = pass::history_generation(sink.as_ref()).await?;
         let limit = request.limit.clamp(1, DEFAULT_BACKFILL_LIMIT);
         let mut raw = sink
             .backfill_page(request.channel, request.before, limit + 1)
             .await
             .map_err(AircError::Transport)?;
-        let truncated = raw.len() > limit;
-        if truncated {
+        let more = raw.len() > limit;
+        if more {
             raw.drain(..raw.len() - limit);
         }
+        let held = held_through(&raw, request.after);
+        let (above_floor, floor) =
+            consume_above_floor(&raw[held..], request.since_ms, request.before);
+        let consumed_from = held + above_floor;
+        // A page that met its floor, or reached what the asker holds, ends the
+        // walk there: it is not "more above".
+        let truncated = more && floor == PageFloor::Above && held == 0;
         let next_before = if truncated {
             raw.first().map(|env| env.cursor())
         } else {
             None
         };
+        let newest = raw.last().map(|env| env.cursor());
         // Continue from the raw owner cursor, NOT the oldest returned frame:
-        // time filters and machine-local kinds may yield an empty full page.
-        let mut frames = Vec::with_capacity(raw.len());
-        for env in raw.iter().filter(|env| {
+        // machine-local kinds may yield an empty full page.
+        let mut frames = Vec::with_capacity(raw.len() - consumed_from);
+        for env in raw[consumed_from..].iter().filter(|env| {
             request
-                .since_ms
-                .is_none_or(|since| env.occurred_at_ms >= since)
-                && request
-                    .until_ms
-                    .is_none_or(|until| env.occurred_at_ms < until)
+                .until_ms
+                .is_none_or(|until| env.occurred_at_ms < until)
         }) {
             if let Some(frame) = crate::route_forwarder::build_forward_frame(self, env, false)
                 .map_err(AircError::Transport)?
@@ -415,140 +551,11 @@ impl Airc {
             frames,
             cursor_paging: true,
             next_before,
+            coverage: true,
+            newest,
+            history: Some(history),
+            floor,
         })
-    }
-}
-
-/// Continuation belongs to one room in one peer's bounded catch-up pass.
-/// Keep it while other rooms advance, without creating another recovery task.
-struct ChannelBackfill {
-    channel: RoomId,
-    room: Option<crate::Room>,
-    before: Option<airc_bus::Cursor>,
-    pages: usize,
-    delivered: usize,
-}
-
-impl Airc {
-    /// Advance one page through the ordinary inbound owner. A pending room goes
-    /// behind the other rooms before requesting its next (older) page.
-    async fn backfill_next_page(
-        &self,
-        peer: PeerId,
-        progress: &mut ChannelBackfill,
-        sink: &dyn crate::router_bridge::InboundFrameSink,
-        since_ms: u64,
-    ) -> Result<bool, AircError> {
-        if progress.room.is_none() {
-            progress.room = Some(self.backfill_dispatch_room(progress.channel).await?);
-        }
-        let room = progress.room.as_ref().ok_or_else(|| {
-            AircError::Transport("backfill dispatch room is unavailable".to_string())
-        })?;
-        let response = self
-            .request_backfill_page(
-                peer,
-                room,
-                BackfillRequest {
-                    channel: progress.channel,
-                    since: None,
-                    limit: BACKFILL_PAGE,
-                    since_ms: Some(since_ms),
-                    until_ms: None,
-                    cursor_paging: true,
-                    before: progress.before,
-                },
-                Duration::from_secs(30),
-            )
-            .await?;
-        progress.pages += 1;
-        for frame in &response.frames {
-            use crate::router_bridge::InboundDeliveryVerdict as V;
-            match sink.deliver(frame).await {
-                V::Delivered | V::DeliveredRemapped(_) => progress.delivered += 1,
-                V::UnknownChannel => {
-                    return Err(AircError::Transport(format!(
-                        "backfill incomplete after {} frames: local channel is unbound",
-                        progress.delivered
-                    )));
-                }
-                V::Failed(error) => {
-                    return Err(AircError::Transport(format!(
-                        "backfill incomplete after {} frames: {error}",
-                        progress.delivered
-                    )));
-                }
-            }
-        }
-        if !response.truncated {
-            return Ok(true);
-        }
-        progress.before = response.next_before;
-        if progress.pages == BACKFILL_MAX_PAGES {
-            return Err(AircError::Transport(format!(
-                "backfill incomplete: page budget {BACKFILL_MAX_PAGES} reached after {} frames; next_before={:?}",
-                progress.delivered, progress.before
-            )));
-        }
-        Ok(false)
-    }
-
-    /// On an authenticated connection, ask what this node missed on every
-    /// subscribed channel, one page per room in round-robin order. A busy room
-    /// cannot consume its whole history budget before quiet rooms get a turn.
-    /// Each pass retains the bounded recent-history policy.
-    /// Never fails the caller — a peer that cannot answer is logged, not fatal.
-    pub(crate) async fn backfill_all_from_peer(&self, peer: PeerId) {
-        let Some(sink) = self.inbound_frame_sink() else {
-            tracing::warn!(target: "airc::backfill", %peer, "backfill skipped: no owner history boundary");
-            return;
-        };
-        let channels = match sink.backfill_channels().await {
-            Ok(channels) => channels,
-            Err(error) => {
-                tracing::warn!(target: "airc::backfill", %peer, %error, "backfill skipped: owner room bindings unavailable");
-                return;
-            }
-        };
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0); // JUSTIFIED unwrap_or: a broken clock asks from the epoch = everything the page bound allows
-        let since_ms = now_ms.saturating_sub(BACKFILL_LOOKBACK_MS);
-        let mut pending: VecDeque<_> = channels
-            .into_iter()
-            .map(|channel| ChannelBackfill {
-                channel,
-                room: None,
-                before: None,
-                pages: 0,
-                delivered: 0,
-            })
-            .collect();
-        while let Some(mut progress) = pending.pop_front() {
-            let channel = progress.channel;
-            match self
-                .backfill_next_page(peer, &mut progress, sink.as_ref(), since_ms)
-                .await
-            {
-                Ok(false) => pending.push_back(progress),
-                Ok(true) => tracing::info!(
-                    target: "airc::backfill",
-                    %peer,
-                    %channel,
-                    delivered = progress.delivered,
-                    since_ms,
-                    "finished bounded recent-history backfill; older history is outside this pass"
-                ),
-                Err(error) => tracing::warn!(
-                    target: "airc::backfill",
-                    %peer,
-                    %channel,
-                    %error,
-                    "backfill did not complete"
-                ),
-            }
-        }
     }
 }
 
@@ -569,6 +576,8 @@ mod tests {
             until_ms: None,
             cursor_paging: true,
             before: None,
+            after: None,
+            coverage: true,
         }
     }
 
@@ -626,6 +635,10 @@ mod tests {
                 airc_bus::Seq::new(3, 7),
                 EventId::from_u128(8),
             )),
+            coverage: true,
+            newest: None,
+            history: None,
+            floor: PageFloor::Above,
         };
         let decoded: BackfillResponse =
             serde_json::from_value(serde_json::to_value(&full).unwrap()).unwrap();
@@ -700,8 +713,9 @@ mod tests {
         let old = serde_json::json!({
             "channel": request.channel, "events": [], "frames": [], "truncated": false
         });
-        let error = decode_page(old, &request).unwrap_err().to_string();
-        assert!(error.contains("does not support"), "{error}");
+        // an old reply carries no `floor`: it is refused at decode, whatever
+        // else it says, never read as a page that met no floor
+        assert!(decode_page(old, &request).is_err());
         let failed = serde_json::json!({"error": "owner history read failed"});
         assert!(serde_json::from_value::<BackfillResponse>(failed.clone()).is_err());
         let error = decode_page(failed, &request).unwrap_err().to_string();
@@ -719,14 +733,201 @@ mod tests {
             truncated: true,
             cursor_paging: true,
             next_before: Some(cursor),
+            coverage: true,
+            newest: Some(cursor),
+            history: Some(uuid::Uuid::from_u128(7)),
+            floor: PageFloor::Above,
         };
         assert!(decode_page(serde_json::to_value(&response).unwrap(), &request).is_ok());
         request.before = Some(cursor);
         assert!(decode_page(serde_json::to_value(&response).unwrap(), &request).is_err());
         response.next_before = None;
         assert!(decode_page(serde_json::to_value(&response).unwrap(), &request).is_err());
+        // a responder that does not report page positions is refused, never read
+        // as a page whose coverage cannot be recorded
+        request.before = None;
+        response.next_before = Some(cursor);
+        response.coverage = false;
+        assert!(decode_page(serde_json::to_value(&response).unwrap(), &request).is_err());
+        // positions that disagree are refused before anything is ingested: a
+        // truncated page with no newest position, and a reply with no history
+        // generation (Codex's review of #1759: head_walked would read the first
+        // as an empty history and drop the map)
+        response.coverage = true;
+        assert!(decode_page(serde_json::to_value(&response).unwrap(), &request).is_ok());
+        response.newest = None;
+        assert!(decode_page(serde_json::to_value(&response).unwrap(), &request).is_err());
+        response.newest = Some(cursor);
+        response.history = None;
+        assert!(decode_page(serde_json::to_value(&response).unwrap(), &request).is_err());
         response.truncated = false;
         response.channel = RoomId::new();
         assert!(decode_page(serde_json::to_value(&response).unwrap(), &request).is_err());
+    }
+
+    fn aged(counter: u64, occurred_at_ms: u64) -> std::sync::Arc<airc_bus::Envelope> {
+        let mut env = airc_bus::Envelope::new(
+            RoomId::from_uuid(uuid::Uuid::from_u128(1)),
+            (PeerId::from_u128(1), airc_core::ClientId::from_u128(1)),
+            airc_bus::envelope::Kind::Message,
+            airc_bus::DeliveryClass::Durable,
+            bytes::Bytes::new(),
+        )
+        .with_event_id(EventId::from_u128(counter as u128));
+        env.seq = airc_bus::Seq::new(1, counter);
+        env.occurred_at_ms = occurred_at_ms;
+        std::sync::Arc::new(env)
+    }
+
+    // what this catches: the page that crosses the floor losing the envelopes it
+    // withheld (Codex's review of #1759: continuing from the whole raw page's
+    // oldest position skips them for good), in each shape the crossing takes: in
+    // the middle of a page, a page that is all older (the ask's own bound stands),
+    // a page that is all newer, and an owner whose clock stepped back, where the
+    // walk stops at the FIRST older envelope so the newer one below it stays
+    // reachable.
+    #[test]
+    fn a_page_stops_at_the_first_envelope_older_than_its_floor_and_names_where() {
+        let asked = airc_bus::Cursor::new(airc_bus::Seq::new(1, 99), EventId::from_u128(99));
+        let at = |env: &std::sync::Arc<airc_bus::Envelope>| env.cursor();
+        // oldest first: 10 and 11 are old, 12 and 13 are recent
+        let raw = vec![aged(10, 50), aged(11, 60), aged(12, 500), aged(13, 600)];
+        assert_eq!(
+            consume_above_floor(&raw, Some(100), Some(asked)),
+            (
+                2,
+                PageFloor::Crossed {
+                    resume_before: Some(at(&raw[2]))
+                }
+            ),
+            "the next ask, before the oldest consumed, starts at the first withheld"
+        );
+        assert_eq!(
+            consume_above_floor(&raw, Some(1_000), Some(asked)),
+            (
+                4,
+                PageFloor::Crossed {
+                    resume_before: Some(asked)
+                }
+            ),
+            "nothing consumed: the ask's own upper bound stands"
+        );
+        assert_eq!(
+            consume_above_floor(&raw, Some(1_000), None),
+            (
+                4,
+                PageFloor::Crossed {
+                    resume_before: None
+                }
+            )
+        );
+        assert_eq!(
+            consume_above_floor(&raw, Some(10), Some(asked)),
+            (0, PageFloor::Above)
+        );
+        assert_eq!(
+            consume_above_floor(&raw, None, Some(asked)),
+            (0, PageFloor::Above)
+        );
+        assert_eq!(
+            consume_above_floor(&[], Some(100), Some(asked)),
+            (0, PageFloor::Above)
+        );
+        // the clock stepped back: 21 is old, 20 below it is recent again
+        let stepped = vec![aged(20, 700), aged(21, 50), aged(22, 800)];
+        assert_eq!(
+            consume_above_floor(&stepped, Some(100), Some(asked)),
+            (
+                2,
+                PageFloor::Crossed {
+                    resume_before: Some(at(&stepped[2]))
+                }
+            ),
+            "it stops at the first older envelope; the newer one below it is not sent and not skipped"
+        );
+    }
+
+    // what this catches: a page sending what the asker already holds, or what
+    // lies below a stretch's lower edge (Codex's review of #1759 at ce451da8: a
+    // repeated newest-end page with few new events carried the rows below the
+    // head, old ones included). Only envelopes strictly after `after` are
+    // consumed, and the floor is met only among those.
+    #[test]
+    fn a_page_consumes_nothing_at_or_below_what_the_asker_holds() {
+        let raw = vec![aged(10, 50), aged(11, 60), aged(12, 500), aged(13, 600)];
+        assert_eq!(held_through(&raw, None), 0);
+        assert_eq!(held_through(&raw, Some(raw[1].cursor())), 2);
+        assert_eq!(held_through(&raw, Some(raw[3].cursor())), 4);
+        let below_all = airc_bus::Cursor::new(airc_bus::Seq::new(1, 3), EventId::from_u128(3));
+        assert_eq!(held_through(&raw, Some(below_all)), 0);
+        // above the held position nothing is old: the floor is not met, though
+        // older rows sit in the same raw page
+        let held = held_through(&raw, Some(raw[1].cursor()));
+        assert_eq!(
+            consume_above_floor(&raw[held..], Some(100), None),
+            (0, PageFloor::Above)
+        );
+    }
+
+    // what this catches: a reply whose floor position the asker would record
+    // although it cannot be true: a floor met with none asked, a position above
+    // what was asked, a floor met on a page that also says there is more, and a
+    // reply with no floor field at all.
+    #[test]
+    fn a_reply_whose_floor_position_cannot_be_true_is_refused() {
+        let mut request = a_request();
+        let asked = airc_bus::Cursor::new(airc_bus::Seq::new(2, 40), EventId::from_u128(40));
+        let below = airc_bus::Cursor::new(airc_bus::Seq::new(2, 30), EventId::from_u128(30));
+        let above = airc_bus::Cursor::new(airc_bus::Seq::new(2, 50), EventId::from_u128(50));
+        request.before = Some(asked);
+        request.since_ms = Some(1_000);
+        let mut response = BackfillResponse {
+            channel: request.channel,
+            events: Vec::new(),
+            frames: Vec::new(),
+            truncated: false,
+            cursor_paging: true,
+            next_before: None,
+            coverage: true,
+            newest: Some(below),
+            history: Some(uuid::Uuid::from_u128(7)),
+            floor: PageFloor::Crossed {
+                resume_before: Some(below),
+            },
+        };
+        let decode = |response: &BackfillResponse, request: &BackfillRequest| {
+            decode_page(serde_json::to_value(response).unwrap(), request)
+        };
+        assert!(decode(&response, &request).is_ok());
+        response.floor = PageFloor::Crossed {
+            resume_before: Some(asked),
+        };
+        assert!(decode(&response, &request).is_ok(), "nothing consumed");
+        response.floor = PageFloor::Crossed {
+            resume_before: Some(above),
+        };
+        assert!(decode(&response, &request).is_err(), "above what was asked");
+        response.floor = PageFloor::Crossed {
+            resume_before: None,
+        };
+        assert!(
+            decode(&response, &request).is_err(),
+            "an asked bound was dropped"
+        );
+        response.floor = PageFloor::Crossed {
+            resume_before: Some(below),
+        };
+        request.since_ms = None;
+        assert!(decode(&response, &request).is_err(), "no floor was asked");
+        request.since_ms = Some(1_000);
+        response.truncated = true;
+        response.next_before = Some(below);
+        assert!(
+            decode(&response, &request).is_err(),
+            "met the floor and more above"
+        );
+        let mut bare = serde_json::to_value(&response).unwrap();
+        bare.as_object_mut().unwrap().remove("floor");
+        assert!(decode_page(bare, &request).is_err(), "no floor field");
     }
 }

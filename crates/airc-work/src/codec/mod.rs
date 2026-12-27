@@ -67,6 +67,7 @@ pub(crate) fn work_event_body_hint(event: &WorkEvent) -> &'static str {
         | WorkEvent::PullRequestLinked(_)
         | WorkEvent::PullRequestRelinked(_)
         | WorkEvent::PullRequestMerged(_)
+        | WorkEvent::ApprovedPullRequestMerged(_)
         | WorkEvent::HygieneReportRecorded(_)
         | WorkEvent::ManagerHatClaimed(_)
         | WorkEvent::ManagerHatReleased(_)
@@ -188,6 +189,7 @@ pub(crate) fn event_kind(event: &WorkEvent) -> &'static str {
         WorkEvent::PullRequestLinked(_) => "pull_request_linked",
         WorkEvent::PullRequestRelinked(_) => "pull_request_relinked",
         WorkEvent::PullRequestMerged(_) => "pull_request_merged",
+        WorkEvent::ApprovedPullRequestMerged(_) => "approved_pull_request_merged",
         WorkEvent::HygieneReportRecorded(_) => "hygiene_report_recorded",
         WorkEvent::ManagerHatClaimed(_) => "manager_hat_claimed",
         WorkEvent::ManagerHatReleased(_) => "manager_hat_released",

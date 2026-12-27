@@ -299,27 +299,27 @@ impl std::fmt::Display for IdentityError {
                  migration required: establish a binding from independently verified evidence before this home can open as that agent; \
                  the row and key file are preserved, and load refuses to sign with an unbound secret"
             ),
-                        IdentityError::KeyBindingMismatch { agent_name } => write!(
-                            f,
-                            "the secret at identity-{agent_name}.key does not derive the public key bound by the row for agent {agent_name:?} — \
-                              restore the correct key or repair the binding from independently verified evidence before this home can open; \
-                              load refuses to serve a swapped or drifted signing identity"
-                        ),
-                        IdentityError::AlreadyBound { agent_name } => write!(
-                            f,
-                            "the identity row for agent {agent_name:?} already carries a custody binding (expected_public_key is not NULL) — \
-                              bind is the one-shot migration from an unbound row and never overwrites; repair of an established binding is deliberate row-level work with full evidence"
-                        ),
-                        IdentityError::BadEvidenceLength(got) => write!(
-                            f,
-                            "public-key evidence for the custody bind is {got} bytes, expected 32 (raw Ed25519 public key)"
-                        ),
-                        IdentityError::EvidenceMismatch { agent_name } => write!(
-                            f,
-                            "the independently verified evidence does not match the public key derived from identity-{agent_name}.key for agent {agent_name:?} — \
-                              either the evidence is wrong or the local secret was swapped; no binding was established, and load keeps refusing this home until the two agree"
-                        ),
-                    }
+            IdentityError::KeyBindingMismatch { agent_name } => write!(
+                f,
+                "the secret at identity-{agent_name}.key does not derive the public key bound by the row for agent {agent_name:?} — \
+                  restore the correct key or repair the binding from independently verified evidence before this home can open; \
+                  load refuses to serve a swapped or drifted signing identity"
+            ),
+            IdentityError::AlreadyBound { agent_name } => write!(
+                f,
+                "the identity row for agent {agent_name:?} already carries a custody binding (expected_public_key is not NULL) — \
+                  bind is the one-shot migration from an unbound row and never overwrites; repair of an established binding is deliberate row-level work with full evidence"
+            ),
+            IdentityError::BadEvidenceLength(got) => write!(
+                f,
+                "public-key evidence for the custody bind is {got} bytes, expected 32 (raw Ed25519 public key)"
+            ),
+            IdentityError::EvidenceMismatch { agent_name } => write!(
+                f,
+                "the independently verified evidence does not match the public key derived from identity-{agent_name}.key for agent {agent_name:?} — \
+                  either the evidence is wrong or the local secret was swapped; no binding was established, and load keeps refusing this home until the two agree"
+            ),
+        }
     }
 }
 
@@ -597,7 +597,7 @@ impl LocalIdentity {
     /// Establish the custody binding on an existing row whose
     /// `expected_public_key` is still NULL — the explicit migration path for
     /// rows that predate verified custody (card 0f3b3126; the residue
-    /// migration000023 leaves behind).
+    /// migration 000024 leaves behind).
     ///
     /// The evidence must come from a source INDEPENDENT of this home (a peer-
     /// trust store record, an old backup): bind cross-checks it against the
@@ -1679,7 +1679,7 @@ mod tests {
         assert!(!store.has_local_identity_rows().await.unwrap());
     }
 
-    // what this catches (card e17a082b): migration000023 leaves existing rows
+    // what this catches (card e17a082b): migration 000024 leaves existing rows
     // with expected_public_key=NULL, and load rejects NULL with
     // KeyBindingMissing — an old home that predates verified custody can never
     // open again. bind is the explicit migration step: independently verified
@@ -1696,7 +1696,7 @@ mod tests {
             .unwrap();
         let store = open_store(home.path()).await.unwrap();
 
-        // Simulate the pre-migration state migration000023 leaves behind: her
+        // Simulate the pre-migration state migration 000024 leaves behind: her
         // row survives, but its custody binding is NULL.
         assert!(store
             .delete_local_identity_if_matching(

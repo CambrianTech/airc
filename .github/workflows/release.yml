@@ -62,7 +62,7 @@ jobs:
 
       - name: install rust toolchain
         run: |
-          rustup toolchain install stable --profile minimal
+          rustup toolchain install # the version rust-toolchain.toml names
           rustup target add ${{ matrix.target }}
 
       - name: cache cargo

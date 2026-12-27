@@ -7,11 +7,36 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 
+use airc_lib::gh::governor::{now_seconds, split_include_output, GhBudget};
+
 use crate::gh_state::{
-    append_audit, audit_path, backoff_path, backoff_until, budget_path, budget_snapshot,
-    command_class, cwd, guarded_command, now_seconds, recent_events, record_backoff,
-    reserve_guarded_request, safe_args, split_include_output, wait_seconds,
+    append_audit, audit_path, budget_snapshot, command_class, cwd, recent_events,
+    reserve_guarded_request, safe_args,
 };
+
+/// The exit status of a call the governor held back: EX_TEMPFAIL (sysexits 75), "try again later",
+/// so a caller (continuum's code/github) reads a typed Throttled and waits for the budget instead of
+/// treating it as a failure (card 73e67eb6).
+const THROTTLED_EXIT: u8 = 75;
+
+/// A gh call the governor held back for the account's budget.
+#[derive(Debug)]
+pub struct Throttled {
+    reason: String,
+}
+
+impl std::fmt::Display for Throttled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "gh request held back by the governor: {}", self.reason)
+    }
+}
+
+impl Error for Throttled {}
+
+/// The exit status a gh-command error carries: 75 for a call held back.
+pub fn command_exit_code(error: &(dyn Error + 'static)) -> Option<u8> {
+    error.is::<Throttled>().then_some(THROTTLED_EXIT)
+}
 
 pub fn run_gh(gh_args: Vec<String>) -> Result<(), Box<dyn Error>> {
     let gh_args = strip_separator(gh_args);
@@ -84,7 +109,7 @@ fn run_gh_with_input(gh_args: Vec<String>, input: Option<String>) -> Result<(), 
 
     let now = now_seconds();
     let (allowed, reason) = if env::var("AIRC_GH_GUARD_DISABLE").ok().as_deref() == Some("1")
-        || !guarded_command(&gh_args)
+        || !airc_lib::gh::governor::is_quota_relevant(&gh_args)
     {
         (true, "unguarded".to_string())
     } else {
@@ -99,7 +124,7 @@ fn run_gh_with_input(gh_args: Vec<String>, input: Option<String>) -> Result<(), 
         "args": safe_args(&gh_args),
         "allowed": allowed,
         "reason": reason,
-        "backoff_until": backoff_until() as i64,
+        "backoff_until": GhBudget::account_default().backoff_until() as i64,
     });
 
     if !allowed {
@@ -112,11 +137,11 @@ fn run_gh_with_input(gh_args: Vec<String>, input: Option<String>) -> Result<(), 
                 .collect::<Vec<_>>()
                 .join(" ")
         );
-        event["rc"] = json!(75);
+        event["rc"] = json!(THROTTLED_EXIT);
         event["outcome"] = json!("blocked");
         append_audit(&event);
         eprint!("{msg}");
-        return Err("gh request blocked by governor".into());
+        return Err(Throttled { reason }.into());
     }
 
     let output = if let Some(input) = input {
@@ -142,24 +167,27 @@ fn run_gh_with_input(gh_args: Vec<String>, input: Option<String>) -> Result<(), 
 
     if output.status.success() {
         let (headers, _) = split_include_output(&stdout);
-        record_backoff(&headers);
+        GhBudget::account_default().note_rate_limit(&headers);
         event["rc"] = json!(0);
         event["outcome"] = json!("ok");
     } else {
-        record_backoff(&format!("{stderr}{stdout}"));
+        GhBudget::account_default().note_rate_limit(&format!("{stderr}{stdout}"));
         event["rc"] = json!(output.status.code().unwrap_or(1));
         event["outcome"] = json!("error");
-        event["backoff_until"] = json!(backoff_until() as i64);
+        event["backoff_until"] = json!(GhBudget::account_default().backoff_until() as i64);
         append_audit(&event);
         return Err(format!("gh exited with status {}", output.status).into());
     }
-    event["backoff_until"] = json!(backoff_until() as i64);
+    event["backoff_until"] = json!(GhBudget::account_default().backoff_until() as i64);
     append_audit(&event);
     Ok(())
 }
 
 pub fn run_wait_seconds() {
-    println!("{}", wait_seconds(now_seconds()));
+    println!(
+        "{}",
+        GhBudget::account_default().backoff_wait_secs(now_seconds())
+    );
 }
 
 pub fn run_audit(
@@ -169,12 +197,7 @@ pub fn run_audit(
     clear_audit: bool,
 ) -> Result<(), Box<dyn Error>> {
     if reset {
-        let mut removed = Vec::new();
-        for path in [backoff_path(), budget_path()] {
-            if fs::remove_file(&path).is_ok() {
-                removed.push(path);
-            }
-        }
+        let removed = GhBudget::account_default().reset();
         println!("AIRC gh guard reset: cleared shared backoff/budget state.");
         for path in removed {
             println!("  removed {}", path.display());
@@ -218,7 +241,7 @@ pub fn run_audit(
         println!(
             "recent events: {}; blocked: {blocked}; shared backoff: {}s",
             rows.len(),
-            wait_seconds(now_seconds())
+            GhBudget::account_default().backoff_wait_secs(now_seconds())
         );
         let mut counts: Vec<_> = counts.into_iter().collect();
         counts.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
@@ -250,7 +273,7 @@ pub fn run_audit(
 
 pub fn run_doctor(count: usize) -> Result<(), Box<dyn Error>> {
     let now = now_seconds();
-    let wait = wait_seconds(now);
+    let wait = GhBudget::account_default().backoff_wait_secs(now);
     let rows = recent_events(count);
     let blocked = rows
         .iter()
@@ -310,6 +333,19 @@ fn strip_separator(mut args: Vec<String>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // what this catches (card 73e67eb6): a held call exiting with a generic failure, so a caller
+    // (continuum's code/github) cannot tell "wait for the budget" from "the command failed".
+    #[test]
+    fn a_held_call_exits_75_and_nothing_else_does() {
+        let held: Box<dyn Error> = Throttled {
+            reason: "shared gh backoff active for 30s".into(),
+        }
+        .into();
+        assert_eq!(command_exit_code(held.as_ref()), Some(75));
+        let failed: Box<dyn Error> = "gh exited with status 1".into();
+        assert_eq!(command_exit_code(failed.as_ref()), None);
+    }
 
     #[test]
     fn patch_gist_file_input_targets_exact_filename() {

@@ -289,6 +289,23 @@ impl GhBudget {
         (self.read_backoff() - now).max(0.0).ceil() as i64
     }
 
+    /// The epoch second GitHub said to wait until (0 when it has not said to wait).
+    pub fn backoff_until(&self) -> f64 {
+        self.read_backoff()
+    }
+
+    /// Clear the shared backoff and the local request window (`airc gh audit --reset`); the
+    /// files actually removed.
+    pub fn reset(&self) -> Vec<PathBuf> {
+        [
+            self.dir.join("backoff-until"),
+            self.dir.join("budget.jsonl"),
+        ]
+        .into_iter()
+        .filter(|path| fs::remove_file(path).is_ok())
+        .collect()
+    }
+
     // --- internals (file-locked state under `dir`) ---
 
     fn local_window_frees_in(&self, now: f64) -> std::io::Result<i64> {
@@ -369,18 +386,28 @@ impl Drop for GuardLock {
     }
 }
 
-/// Which gh commands consume rate-limit budget. `api` and `gist` are real
-/// REST traffic; `auth status` is the cheap-but-throttleable probe the
-/// gate runs. Everything else (`--version`, local config) is free.
+/// Whether a gh invocation can spend the account's rate limit: every one that talks to GitHub,
+/// which is every one but gh's local commands (its version and help, shell completion, its own
+/// config and aliases, and the auth verbs that read or change local credentials). Matching only
+/// `api`, `gist` and `auth status` let every `pr`, `run`, `issue` and `workflow` call pass
+/// unbudgeted, and they emptied the account's limit (card 73e67eb6, 2026-11-30).
 pub fn is_quota_relevant(args: &[String]) -> bool {
-    matches!(args.first().map(String::as_str), Some("api" | "gist"))
-        || matches!(
-            (
-                args.first().map(String::as_str),
-                args.get(1).map(String::as_str)
-            ),
-            (Some("auth"), Some("status"))
-        )
+    let first = args.first().map(String::as_str);
+    let second = args.get(1).map(String::as_str);
+    !matches!(
+        (first, second),
+        (None, _)
+            | (
+                Some(
+                    "--version" | "version" | "help" | "--help" | "completion" | "config" | "alias"
+                ),
+                _
+            )
+            | (
+                Some("auth"),
+                Some("token" | "login" | "refresh" | "setup-git" | "switch")
+            )
+    )
 }
 
 fn header_value(body: &str, name: &str) -> Option<String> {
@@ -653,14 +680,47 @@ mod tests {
     }
 
     #[test]
-    fn quota_relevant_only_for_api_gist_authstatus() {
-        // what this catches: free commands (--version) must not consume
-        // budget; only real REST traffic does.
-        assert!(is_quota_relevant(&["api".into(), "/gists".into()]));
-        assert!(is_quota_relevant(&["gist".into(), "edit".into()]));
-        assert!(is_quota_relevant(&["auth".into(), "status".into()]));
-        assert!(!is_quota_relevant(&["--version".into()]));
-        assert!(!is_quota_relevant(&["auth".into(), "token".into()]));
+    fn every_call_to_github_is_quota_relevant_and_local_ones_are_not() {
+        // what this catches (card 73e67eb6, 2026-11-30): a pr/run/issue/workflow call passing
+        // unbudgeted (the account hit its limit on unguarded `pr checks` loops), or a free local
+        // command (--version, config, auth token) spending budget.
+        let args = |line: &str| {
+            line.split_whitespace()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        };
+        for spends in [
+            "api /gists",
+            "gist edit",
+            "auth status",
+            "pr view 6322",
+            "pr checks 6322",
+            "pr list",
+            "pr merge 6322",
+            "run view 1",
+            "run list",
+            "issue view 5",
+            "workflow run ci",
+            "repo view",
+            "release list",
+            "search prs x",
+        ] {
+            assert!(is_quota_relevant(&args(spends)), "{spends} talks to GitHub");
+        }
+        for free in [
+            "--version",
+            "version",
+            "help",
+            "config get git_protocol",
+            "alias list",
+            "completion -s bash",
+            "auth token",
+            "auth login",
+            "auth refresh",
+        ] {
+            assert!(!is_quota_relevant(&args(free)), "{free} is local");
+        }
+        assert!(!is_quota_relevant(&[]), "no command spends nothing");
     }
 
     #[test]

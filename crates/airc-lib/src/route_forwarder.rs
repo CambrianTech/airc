@@ -64,7 +64,7 @@
 //! peer from head-of-line-blocking forwards to healthy peers, and
 //! keep per-peer delivery in publish order.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -80,11 +80,13 @@ use airc_protocol::{
     DELIVERY_ACK_REQUEST, HEADER_AIRC_DELIVERY_ACK,
 };
 use airc_transport::transport::Transport;
-use airc_transport::LanTcpAdapter;
 use tokio::sync::mpsc;
 
 use crate::route::delivery_ledger::DeliveryLedger;
 use crate::Airc;
+use backfill_owner::request_backfill;
+
+mod backfill_owner;
 
 /// Tunables for a [`RoutedForwarder`]. Defaults fit the production
 /// daemon; tests shrink the queues/timeouts to make saturation and
@@ -103,6 +105,10 @@ pub struct RoutedForwarderConfig {
     pub max_attempts: u32,
     /// Pause between attempts.
     pub retry_backoff: Duration,
+    /// How long a backfill pass waits on its peer: for the one addressed
+    /// handshake, and for each page's reply. A peer that does not answer in it
+    /// costs the pass this once, then every room of that peer waits suspended.
+    pub backfill_reply_within: Duration,
 }
 
 impl Default for RoutedForwarderConfig {
@@ -113,6 +119,7 @@ impl Default for RoutedForwarderConfig {
             ack_timeout: Duration::from_secs(10),
             max_attempts: 3,
             retry_backoff: Duration::from_millis(500),
+            backfill_reply_within: Duration::from_secs(30),
         }
     }
 }
@@ -125,22 +132,12 @@ enum AckWait {
     NoAck,
 }
 
-/// One machine, several peer ids (the identity spine): a frame addressed to the
-/// connected MACHINE identity is acked by the SCOPE identity hosted behind it. Both
-/// rows carry the same pubkey. An ack from any id that shares the target's key is
-/// this peer's ack — otherwise every ack from such a host is discarded and the
-/// ledger reads "never confirmed" in both directions (M5 ↔ 5090, 2026-09-15: 442
-/// unacked attempts one way, 522 the other, while every frame arrived).
-pub(crate) fn ack_is_for(ack_receiver: PeerId, target: PeerId, aliases: &HashSet<PeerId>) -> bool {
-    ack_receiver == target || aliases.contains(&ack_receiver)
+/// Delivery is acknowledged by the exact authenticated target machine.
+pub(crate) fn ack_is_for(ack_receiver: PeerId, target: PeerId) -> bool {
+    ack_receiver == target
 }
 
-/// How long a computed alias set stands before the trust store is read again.
-const ALIAS_CACHE_TTL: Duration = Duration::from_secs(60);
-
 struct ForwarderInner {
-    /// Per target peer: the ids sharing its pubkey (see [`ack_is_for`]), cached.
-    aliases: std::sync::Mutex<HashMap<PeerId, (tokio::time::Instant, HashSet<PeerId>)>>,
     /// Transport-owning handles whose live LAN connections this
     /// forwarder may reuse (the daemon registers its listener and
     /// dialer handles). Never dialed from here — route discovery owns
@@ -148,7 +145,12 @@ struct ForwarderInner {
     links: tokio::sync::RwLock<Vec<Airc>>,
     /// One bounded recovery pass per peer. A connection arriving during a pass
     /// sets its pending bit, so completion rechecks history without overlap.
-    backfills: std::sync::Mutex<HashMap<PeerId, bool>>,
+    /// One entry per peer with a pass owner: the count of passes requested of
+    /// it. The owner task holds the receiver, so a request wakes only that
+    /// peer's owner, and dropping the forwarder closes every one of them.
+    backfills: std::sync::Mutex<HashMap<PeerId, tokio::sync::watch::Sender<u64>>>,
+    /// Reopen requests waiting for each peer's pass owner to apply them.
+    reopens: Arc<crate::backfill::Reopens>,
     config: RoutedForwarderConfig,
     diag: std::sync::RwLock<Arc<dyn DiagnosticSink>>,
     /// Frames actually flushed to a LAN connection (post `send_to`
@@ -198,10 +200,10 @@ impl RoutedForwarder {
         let (tx, rx) = mpsc::channel::<ForwardItem>(config.queue_capacity.max(1));
         let forward_latest = router.set_forward_sink(tx);
         let inner = Arc::new(ForwarderInner {
-            aliases: std::sync::Mutex::new(HashMap::new()),
             forward_latest,
             links: tokio::sync::RwLock::new(Vec::new()),
             backfills: std::sync::Mutex::new(HashMap::new()),
+            reopens: Arc::default(),
             config,
             diag: std::sync::RwLock::new(Arc::new(StderrJsonDiagnosticSink)),
             forwarded: AtomicU64::new(0),
@@ -232,10 +234,12 @@ impl RoutedForwarder {
         }));
         // Register before the snapshot: handles may already be connected when
         // added, while later sessions are observed directly, without traffic.
-        if let Some(adapter) = link.inner.lan_tcp.lock().await.clone() {
-            for peer in adapter.connected_peers().await {
-                request_backfill(&self.inner, peer);
-            }
+        let lan_peers = match link.inner.lan_tcp.lock().await.clone() {
+            Some(adapter) => adapter.connected_peers().await,
+            None => Vec::new(),
+        };
+        for peer in lan_peers.into_iter().chain(link.datachannel_peers().await) {
+            request_backfill(&self.inner, peer);
         }
     }
 
@@ -264,49 +268,6 @@ impl RoutedForwarder {
     pub fn delivery_ledger(&self) -> Arc<DeliveryLedger> {
         Arc::clone(&self.inner.ledger)
     }
-}
-
-fn request_backfill(inner: &Arc<ForwarderInner>, peer: PeerId) {
-    {
-        let mut active = inner.backfills.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pending) = active.get_mut(&peer) {
-            *pending = true;
-            return;
-        }
-        active.insert(peer, false);
-    }
-    let weak = Arc::downgrade(inner);
-    tokio::spawn(async move {
-        loop {
-            let Some(inner) = weak.upgrade() else { return };
-            let link = resolve_link(&inner, peer).await.map(|(link, _)| link);
-            drop(inner);
-            if let Some(link) = link {
-                link.backfill_all_from_peer(peer).await;
-            }
-            let Some(inner) = weak.upgrade() else { return };
-            let mut active = inner.backfills.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(pending) = active.get_mut(&peer) {
-                if *pending {
-                    *pending = false;
-                    continue;
-                }
-            }
-            active.remove(&peer);
-            drop(active);
-            emit(
-                &inner,
-                DiagnosticEvent::new(
-                    airc_diagnostics::DiagnosticSeverity::Debug,
-                    DiagnosticComponent::Daemon,
-                    DiagnosticCode::RoutedBackfillSettled,
-                    "recovery owner settled its active pass and queued reruns",
-                )
-                .with_field("peer", peer),
-            );
-            return;
-        }
-    });
 }
 
 fn emit(inner: &ForwarderInner, event: DiagnosticEvent) {
@@ -505,6 +466,10 @@ async fn forward_one_to_relay(inner: &ForwarderInner, env: Arc<Envelope>) {
     for link in &links {
         let relay = link.inner.relay.lock().await.clone();
         let Some(relay) = relay else { continue };
+        // A closed link is redialed by route refresh; sending into it only fails.
+        if !relay.is_connected().await {
+            continue;
+        }
         let frame = match build_forward_frame(link, &env, false) {
             Ok(Some(frame)) => frame,
             Ok(None) => return, // machine-local kind — no wire FrameKind
@@ -550,8 +515,11 @@ async fn forward_one_to_relay(inner: &ForwarderInner, env: Arc<Envelope>) {
 async fn any_relay_connected(inner: &ForwarderInner) -> bool {
     let links = inner.links.read().await.clone();
     for link in &links {
-        if link.inner.relay.lock().await.is_some() {
-            return true;
+        let relay = link.inner.relay.lock().await.clone();
+        if let Some(relay) = relay {
+            if relay.is_connected().await {
+                return true;
+            }
         }
     }
     false
@@ -565,9 +533,13 @@ async fn connected_peers(inner: &ForwarderInner) -> Vec<PeerId> {
     let mut seen = std::collections::HashSet::new();
     let mut peers = Vec::new();
     for link in &links {
-        let adapter = link.inner.lan_tcp.lock().await.clone();
-        let Some(adapter) = adapter else { continue };
-        for peer in adapter.connected_peers().await {
+        let lan = link.inner.lan_tcp.lock().await.clone();
+        let lan_peers = match lan {
+            Some(adapter) => adapter.connected_peers().await,
+            None => Vec::new(),
+        };
+        // A peer in another city is reached over its punched datachannel (crate::peer_route).
+        for peer in lan_peers.into_iter().chain(link.datachannel_peers().await) {
             if peer != link.peer_id() && seen.insert(peer) {
                 peers.push(peer);
             }
@@ -579,13 +551,14 @@ async fn connected_peers(inner: &ForwarderInner) -> Vec<PeerId> {
 /// Find a link whose adapter currently holds a connection to `peer`.
 /// Re-resolved per attempt: the connection may drop and re-establish
 /// on the other handle between retries.
-async fn resolve_link(inner: &ForwarderInner, peer: PeerId) -> Option<(Airc, LanTcpAdapter)> {
+async fn resolve_link(
+    inner: &ForwarderInner,
+    peer: PeerId,
+) -> Option<(Airc, crate::peer_route::PeerRoute)> {
     let links = inner.links.read().await.clone();
     for link in links {
-        let adapter = link.inner.lan_tcp.lock().await.clone();
-        let Some(adapter) = adapter else { continue };
-        if adapter.connected_peers().await.contains(&peer) {
-            return Some((link, adapter));
+        if let Some(route) = link.peer_route(peer).await {
+            return Some((link, route));
         }
     }
     None
@@ -620,8 +593,8 @@ async fn forward_one(inner: &ForwarderInner, peer: PeerId, env: Arc<Envelope>) {
         }
         // Reuse the live route — NEVER dial per frame. No connection =
         // a retryable condition (route refresh may restore it).
-        let Some((link, adapter)) = resolve_link(inner, peer).await else {
-            last_failure = "no live LAN connection to peer".to_string();
+        let Some((link, route)) = resolve_link(inner, peer).await else {
+            last_failure = "no open route to peer (LAN or datachannel)".to_string();
             continue;
         };
         let frame = match build_forward_frame(&link, &env, true) {
@@ -646,8 +619,8 @@ async fn forward_one(inner: &ForwarderInner, peer: PeerId, env: Arc<Envelope>) {
         };
         // Subscribe BEFORE the send so a fast ack cannot be missed.
         let mut ack_rx = link.inner.ack_tx.subscribe();
-        if let Err(error) = adapter.send_to(peer, frame).await {
-            last_failure = format!("send_to: {error}");
+        if let Err(error) = route.send(peer, frame).await {
+            last_failure = format!("{} send: {error}", route.kind());
             continue;
         }
         inner.forwarded.fetch_add(1, Ordering::SeqCst);
@@ -659,16 +632,8 @@ async fn forward_one(inner: &ForwarderInner, peer: PeerId, env: Arc<Envelope>) {
         let now_ms = crate::time::now_ms().unwrap_or(0);
         let sent_at = tokio::time::Instant::now();
         inner.ledger.record_attempt(peer, now_ms);
-        let aliases = same_key_aliases(inner, &link, peer).await;
-        match wait_for_ack(
-            &mut ack_rx,
-            env.event_id,
-            peer,
-            &aliases,
-            inner.config.ack_timeout,
-        )
-        .await
-        {
+
+        match wait_for_ack(&mut ack_rx, env.event_id, peer, inner.config.ack_timeout).await {
             AckWait::Delivered => {
                 inner.confirmed.fetch_add(1, Ordering::SeqCst);
                 record_ack(inner, peer, sent_at);
@@ -733,44 +698,6 @@ async fn forward_one(inner: &ForwarderInner, peer: PeerId, env: Arc<Envelope>) {
 
 /// #1306: an ack of ANY outcome proves the pipe end-to-end — stamp the
 /// ledger with the measured send→ack round trip.
-/// The ids sharing `peer`'s pubkey in this link's trust store, cached per peer for
-/// [`ALIAS_CACHE_TTL`] so the store is not read per frame.
-async fn same_key_aliases(inner: &ForwarderInner, link: &Airc, peer: PeerId) -> HashSet<PeerId> {
-    if let Some((at, set)) = inner
-        .aliases
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get(&peer)
-    {
-        if at.elapsed() < ALIAS_CACHE_TTL {
-            return set.clone();
-        }
-    }
-    let set: HashSet<PeerId> = match link.peers().await {
-        Ok(peers) => {
-            let key = peers
-                .iter()
-                .find(|p| p.peer_id == peer)
-                .map(|p| p.pubkey_b64.clone());
-            match key {
-                Some(key) => peers
-                    .into_iter()
-                    .filter(|p| p.pubkey_b64 == key && p.peer_id != peer)
-                    .map(|p| p.peer_id)
-                    .collect(),
-                None => HashSet::new(),
-            }
-        }
-        Err(_) => HashSet::new(),
-    };
-    inner
-        .aliases
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert(peer, (tokio::time::Instant::now(), set.clone()));
-    set
-}
-
 fn record_ack(inner: &ForwarderInner, peer: PeerId, sent_at: tokio::time::Instant) {
     let rtt_ms = u32::try_from(sent_at.elapsed().as_millis()).ok();
     inner
@@ -782,7 +709,7 @@ async fn wait_for_ack(
     ack_rx: &mut tokio::sync::broadcast::Receiver<airc_protocol::DeliveryAck>,
     event_id: EventId,
     peer: PeerId,
-    aliases: &HashSet<PeerId>,
+
     timeout: Duration,
 ) -> AckWait {
     let deadline = tokio::time::Instant::now() + timeout;
@@ -793,7 +720,7 @@ async fn wait_for_ack(
             Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => return AckWait::NoAck,
             Ok(Ok(ack)) => ack,
         };
-        if ack.for_event != event_id || !ack_is_for(ack.receiver, peer, aliases) {
+        if ack.for_event != event_id || !ack_is_for(ack.receiver, peer) {
             continue;
         }
         return match ack.outcome {
@@ -833,6 +760,7 @@ pub(crate) fn build_forward_frame(
         Kind::Message => FrameKind::Message,
         Kind::Event => FrameKind::Event,
         Kind::Control => FrameKind::Control,
+        Kind::Receipt => FrameKind::Receipt,
         Kind::Command | Kind::CommandResult | Kind::Signal | Kind::StreamChunk => {
             return Ok(None);
         }
@@ -908,31 +836,6 @@ fn mention_for_target(target: &Target) -> MentionTarget {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // what this catches: the M5 ↔ 5090 split (2026-09-15) — a frame sent to the
-    // connected machine id (4731e245) is acked by the scope id hosted there
-    // (e85a5bb3, same pubkey). That ack is THIS peer's ack; an ack from a peer with a
-    // different key still is not.
-    #[test]
-    fn an_ack_from_an_id_sharing_the_targets_key_counts_and_a_stranger_does_not() {
-        let machine = PeerId::from_u128(0x4731);
-        let scope = PeerId::from_u128(0xe85a);
-        let stranger = PeerId::from_u128(0x5159);
-        let aliases: HashSet<PeerId> = [scope].into_iter().collect();
-        assert!(ack_is_for(machine, machine, &aliases));
-        assert!(
-            ack_is_for(scope, machine, &aliases),
-            "the hosted scope's ack is the machine's ack"
-        );
-        assert!(
-            !ack_is_for(stranger, machine, &aliases),
-            "a different key never counts"
-        );
-        assert!(
-            !ack_is_for(scope, machine, &HashSet::new()),
-            "no alias knowledge = the old strict match"
-        );
-    }
     use airc_bus::envelope::DeliveryClass;
     use bytes::Bytes;
 
@@ -948,6 +851,14 @@ mod tests {
         env
     }
 
+    // A stale same-key twin cannot acknowledge delivery to the actual machine.
+    #[test]
+    fn acknowledgement_names_the_exact_target() {
+        let machine = PeerId::from_u128(0xe85a);
+        let stale = PeerId::from_u128(0x4731);
+        assert!(ack_is_for(machine, machine));
+        assert!(!ack_is_for(stale, machine));
+    }
     #[test]
     fn rpc_kinds_are_machine_local_targets_round_trip() {
         assert_eq!(

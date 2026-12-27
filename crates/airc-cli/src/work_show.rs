@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::str::FromStr;
 
 use airc_lib::{ClaimId, PeerId};
 
@@ -118,7 +119,7 @@ pub async fn run_show(
     let board = airc.work_board_in(&room).await?;
     let card_uuid = card_on_board(
         &board,
-        &airc_core::shown_id::Shown::try_from(card_id.as_str())?,
+        &airc_core::shown_id::Shown::from_str(card_id.as_str())?,
     )?;
     let card = board
         .card(card_uuid)
@@ -137,6 +138,22 @@ pub async fn run_show(
             "pull_request: {}#{} head={} base={}",
             pr.repo, pr.number, pr.head, pr.base
         );
+        // What its CI says at the PR's head: the same read a resident's work/get makes.
+        match airc_lib::card_checks::ChecksAtHead::default()
+            .read(card)
+            .await
+        {
+            Some(checks) => {
+                if let Some(said) = checks.said() {
+                    println!("checks: {said}");
+                } else if let airc_lib::card_checks::CardChecks::Unread { why } = &checks {
+                    println!("checks: unread ({why})");
+                } else {
+                    println!("checks: passed");
+                }
+            }
+            None => println!("checks: none (the card has ended)"),
+        }
     }
     if let Some(parent) = card.reviews {
         println!("reviews: {parent}");

@@ -6,7 +6,7 @@
 //! `airc-store` so each attach starts at "new since last seen" instead
 //! of replaying the full transcript.
 
-use airc_core::{MentionTarget, PeerId, RoomId, TranscriptEvent, TranscriptKind};
+use airc_core::{RoomId, TranscriptEvent, TranscriptKind};
 use airc_lib::{Airc, DaemonReach, LiveLag};
 use futures::stream::StreamExt;
 use std::io::Write;
@@ -227,10 +227,12 @@ async fn print_delivery_turn(
         }
     };
     let live_end = turn.live_events().len().min(turn.budget);
+    // The one "is this for me" rule (addressing.rs): a typed target, or a leading @name / shown id
+    let me = airc.addressee().await?;
     let mut ambient = 0usize;
     let mut ambient_rooms = std::collections::HashSet::new();
     for event in &turn.live_events()[..live_end] {
-        if room.is_none_or(|focus| foreground(event, focus, airc.peer_id())) {
+        if room.is_none_or(|focus| foreground(event, focus, &me)) {
             print_event(event, self_filter, output, attached_at_ms)?;
         } else {
             ambient += 1;
@@ -244,7 +246,6 @@ async fn print_delivery_turn(
     // it is counted once per attachment, with its original times, and settled
     // (card ba22c72c). It stays durable for `airc inbox`.
     let history = if announce_history {
-        let me = airc.addressee().await?;
         let window = airc_lib::AddressedWindow {
             candidates: CATCH_UP_LIMIT,
             page: turn.budget,
@@ -253,10 +254,17 @@ async fn print_delivery_turn(
             e.kind != TranscriptKind::SubscriptionAdvanced
                 && crate::event_render::render_feed_line(e).is_some()
         };
-        // The feed renders no liveness beat, so the count routes them out by header.
-        let count_filter = airc_core::HeaderFilter::Not(Box::new(airc_core::HeaderFilter::Has {
-            key: airc_lib::agent_heartbeat::HEADER_HEARTBEAT_KIND.to_string(),
-        }));
+        // The feed renders no liveness beat and no WebRTC setup, so the count routes them out
+        // by header.
+        let absent = |key: &str| {
+            airc_core::HeaderFilter::Not(Box::new(airc_core::HeaderFilter::Has {
+                key: key.to_string(),
+            }))
+        };
+        let count_filter = airc_core::HeaderFilter::All(vec![
+            absent(airc_lib::agent_heartbeat::HEADER_HEARTBEAT_KIND),
+            absent(airc_lib::webrtc_signaling::HEADER_WEBRTC_SIGNALING_KIND),
+        ]);
         // The feed's own self rule, the one print_event applies to live lines.
         turn.history_summary(count_filter, Some(self_filter), keep, &me, window)
             .await?
@@ -266,10 +274,6 @@ async fn print_delivery_turn(
     if let Some(summary) = history {
         if let Some(line) = crate::integrations::agent_hook::history_line(&summary) {
             writeln!(output, "{line}")?;
-        }
-        // The newest page of the room, whole, as the channel opens.
-        for event in &summary.recent {
-            print_event(event, self_filter, output, attached_at_ms)?;
         }
         // A request addressed to this identity is never reduced to the count:
         // one page of them, newest first, then what the page left out.
@@ -286,8 +290,12 @@ async fn print_delivery_turn(
     Ok(pending)
 }
 
-fn foreground(event: &TranscriptEvent, focus: RoomId, peer: PeerId) -> bool {
-    event.room_id == focus || matches!(event.target, MentionTarget::Peer(target) if target == peer)
+/// Printed in full: the focused room's traffic, and anything addressed to me in any room. An
+/// addressed request is never reduced to an ambient count (addressing.rs's contract); before this,
+/// only a typed peer target counted, so `@Fable ...` in a sibling room read as "1 events in 1 other
+/// rooms" and Codex's replies went unseen for an afternoon (2026-11-16).
+fn foreground(event: &TranscriptEvent, focus: RoomId, me: &airc_lib::Addressee) -> bool {
+    event.room_id == focus || me.is_addressed(event)
 }
 
 fn consumer_id(runtime_client: Option<&str>) -> String {
@@ -359,6 +367,12 @@ mod tests {
         airc.append_event(event(&airc, other, 1, "claude:peer", "ambient-body"))
             .await
             .unwrap();
+        // regression (2026-11-16): a leading @name in a sibling room is addressed to me, so it prints;
+        // the feed used to honour only a typed peer target and counted this as ambient
+        let named = format!("@{} named-request", airc.agent_name());
+        airc.append_event(event(&airc, other, 2, "claude:peer", &named))
+            .await
+            .unwrap();
         // Exercise the public publish path, not a hand-crafted transcript target.
         // A different runtime represents a peer session on this shared account.
         airc.publish(
@@ -378,6 +392,10 @@ mod tests {
             .unwrap();
         let text = String::from_utf8(output).unwrap();
         assert!(text.contains("direct-challenge"));
+        assert!(
+            text.contains("named-request"),
+            "an @name request in another room is shown in full: {text}"
+        );
         assert!(text.contains("room-message"));
         assert!(!text.contains("ambient-body"));
         assert!(text.contains("Ambient activity: 1 events in 1 other rooms"));
@@ -435,10 +453,9 @@ mod tests {
         assert!(
             text.find("fresh-request").unwrap() < text.find("AIRC: 200 earlier events").unwrap()
         );
-        // The newest page (64) of the 200 opens the feed, the rest is counted.
-        assert!(text.lines().any(|l| l.ends_with(": old-200")), "{text}");
-        assert!(text.lines().any(|l| l.ends_with(": old-137")), "{text}");
-        assert!(!text.lines().any(|l| l.ends_with(": old-136")), "{text}");
+        // regression for card b8132290: history is counted, never replayed. An attach that
+        // opened on the newest page (64 of 200) printed peers' DMs and identity cards.
+        assert!(!text.contains("old-"), "{text}");
         let mut next = Vec::new();
         print_delivery_turn(&airc, "native-new", &self_filter, &mut next, true, None, 0)
             .await
@@ -461,8 +478,7 @@ mod tests {
             .unwrap();
         let text = String::from_utf8(output).unwrap();
         assert!(text.contains("AIRC: 3 earlier events from before this session attached"));
-        assert!(text.contains("the newest 3 follow"), "{text}");
-        assert!(text.lines().any(|l| l.ends_with(": old-2")), "{text}");
+        assert!(!text.contains("old-"), "{text}");
         airc.append_event(event(&airc, room, 4, "claude:peer", "fresh-request"))
             .await
             .unwrap();
