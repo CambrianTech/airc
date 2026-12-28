@@ -65,6 +65,46 @@ fn worktree_path_is_a_pure_function_of_the_card_id() {
     }
 }
 
+// what this catches (card 16a32e04): nothing excluded a tool still running in a checkout, so
+// retiring an unheld or finished card's tree could delete the directory under it. The use guard
+// is that exclusion: any number hold it together, the checkout cannot be taken alone while one
+// does, and it can once the last has gone. Keyed by the full card id like the lifecycle lock.
+#[test]
+fn a_checkout_in_use_is_never_taken_alone_and_its_users_do_not_exclude_each_other() {
+    let tmp = tempfile::tempdir().unwrap();
+    temp_env::with_var("HOME", Some(tmp.path()), || {
+        let a = WorkCardId::from_u128(0xabcd_ef01_0000_0000_0000_0000_0000_0001);
+        let b = WorkCardId::from_u128(0xabcd_ef01_0000_0000_0000_0000_0000_0002);
+        let (ordered_a, ordered_b) = (lifecycle_lock(a).unwrap(), lifecycle_lock(b).unwrap());
+        let first = hold_use(a, &ordered_a).expect("a user takes its share");
+        let second = hold_use(a, &ordered_a).expect("a second user is not excluded by the first");
+        assert!(
+            take_unused(a, &ordered_a).unwrap().is_none(),
+            "in use: a retirement keeps the checkout"
+        );
+        assert!(
+            take_unused(b, &ordered_b).unwrap().is_some(),
+            "same prefix, different card: nobody is in it"
+        );
+        drop(first);
+        assert!(
+            take_unused(a, &ordered_a).unwrap().is_none(),
+            "one user left is still use"
+        );
+        drop(second);
+        // Waited for on the file itself, never asked for at once: a git another test starts in this
+        // moment holds a copy of every open file until it has started, this guard's among them.
+        let guard = tmp
+            .path()
+            .join(LEASE_ZONE_RELATIVE)
+            .join(".locks")
+            .join(format!("{a}.use"));
+        let file =
+            std::fs::File::open(&guard).expect("the guard is a file beside the lifecycle lock");
+        fs2::FileExt::lock_exclusive(&file).expect("the last user gone, it can be held alone");
+    });
+}
+
 // what this catches: an existing worktree must be REUSED, never clobbered —
 // re-claiming a card an agent is mid-work on would otherwise destroy
 // uncommitted work.

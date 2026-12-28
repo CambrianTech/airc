@@ -244,6 +244,137 @@ fn work_close_retires_the_cards_clean_worktree_through_its_own_lifecycle_lock() 
     );
 }
 
+// what this catches (card 16a32e04): retirement had no way to know a tool was still running in
+// a checkout, so closing a card (or the steward, or cleanup) could remove the directory under a
+// build or an editor. `airc work in` starts the tool holding the card's use guard, and the hold
+// belongs to the open file, so it lasts as long as anything the tool started: here a background
+// process that outlives both `airc work in` and the shell it ran. The close keeps the checkout;
+// once that process has gone, cleanup retires it.
+#[cfg(unix)]
+#[test]
+fn a_tool_that_outlives_the_command_that_started_it_keeps_the_checkout() {
+    let workspace = common::daemon_tempdir();
+    let home = workspace.path().join("agent");
+    run_ok(&home, &["init"]);
+    let create = run_ok(
+        &home,
+        &[
+            "work",
+            "create",
+            "--repo",
+            "CambrianTech/airc",
+            "--title",
+            "held by a tool",
+        ],
+    );
+    let card_id = extract_field(&create, "card_id:").expect("create prints card_id");
+
+    let git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(["-c", "user.name=F", "-c", "user.email=f@e.t"])
+            .args(args)
+            .output()
+            .expect("git spawns");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let repo = workspace.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["commit", "--allow-empty", "-m", "base"]);
+    git(&repo, &["update-ref", "refs/remotes/origin/canary", "HEAD"]);
+    let tree = workspace.path().join(".airc/worktrees").join(&card_id[..8]);
+    let branch = format!("{}/fix", &card_id[..8]);
+    git(
+        &repo,
+        &["worktree", "add", "-b", &branch, tree.to_str().unwrap()],
+    );
+
+    // The barrier: a reader of this pipe stays until the test opens it for writing.
+    let barrier = workspace.path().join("barrier");
+    assert!(Command::new("mkfifo")
+        .arg(&barrier)
+        .status()
+        .expect("mkfifo spawns")
+        .success());
+    let airc = |args: &[&str]| {
+        Command::new(airc_core())
+            .current_dir(workspace.path())
+            .env("HOME", workspace.path())
+            .env("USERPROFILE", workspace.path())
+            .arg("--home")
+            .arg(&home)
+            .args(args)
+            .output()
+            .expect("airc spawns")
+    };
+    // The shell starts the reader in the background and exits at once; the reader's own
+    // streams are closed to the test so this call returns when the shell does.
+    let started = airc(&[
+        "work",
+        "in",
+        card_id,
+        "--",
+        "sh",
+        "-c",
+        "pwd; cat \"$0\" >/dev/null 2>&1 &",
+        barrier.to_str().unwrap(),
+    ]);
+    assert!(
+        started.status.success(),
+        "work in failed: {}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let ran_in = String::from_utf8_lossy(&started.stdout);
+    assert!(
+        ran_in.trim_end().ends_with(&card_id[..8]),
+        "the tool starts in the checkout's root: {ran_in}"
+    );
+
+    let closed = airc(&["work", "close", card_id]);
+    let stderr = String::from_utf8_lossy(&closed.stderr);
+    assert!(closed.status.success(), "close failed: {stderr}");
+    assert!(
+        stderr.contains("a tool is running in the checkout"),
+        "the close says why it kept the checkout: {stderr}"
+    );
+    assert!(tree.exists(), "in use: the checkout stays");
+
+    // Let the reader go, and wait for its hold to end on the guard itself (the kernel wakes
+    // this when the last holder's file closes), never by asking again.
+    drop(
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&barrier)
+            .expect("the reader is waiting on the barrier"),
+    );
+    let guard = std::fs::File::open(
+        workspace
+            .path()
+            .join(".airc/worktrees/.locks")
+            .join(format!("{card_id}.use")),
+    )
+    .expect("the guard is a file beside the lifecycle lock");
+    fs2::FileExt::lock_exclusive(&guard).expect("the tool has gone");
+    drop(guard);
+
+    let cleaned = airc(&["work", "cleanup", "--force"]);
+    assert!(
+        cleaned.status.success(),
+        "cleanup failed: {}",
+        String::from_utf8_lossy(&cleaned.stderr)
+    );
+    assert!(
+        !tree.exists(),
+        "nobody in it and its card closed: retired. {}",
+        String::from_utf8_lossy(&cleaned.stdout)
+    );
+}
+
 // what this catches (card cc99488d): a card's body (its repro, measurements and acceptance)
 // could not be read from the CLI; board and next print titles only, so a claimant had to ask
 // the author for the work it had claimed. `work show` prints the card in full, by its short

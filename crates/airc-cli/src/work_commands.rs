@@ -734,10 +734,14 @@ async fn retire_under_lifecycle(
     asked: Asked,
 ) -> Result<crate::worktree_retirement::Retirement, crate::worktree_retirement::NotRetired> {
     use crate::worktree_retirement::NotRetired;
-    let _acquired = match held {
-        Some(_) => None,
+    let taken;
+    let ordered = match held {
+        Some(lock) => lock,
         None => match airc_lib::work_worktree::try_lifecycle_lock(card_id)? {
-            Some(lock) => Some(lock),
+            Some(lock) => {
+                taken = lock;
+                &taken
+            }
             None => {
                 return Err(NotRetired::kept(
                     "in use",
@@ -745,6 +749,14 @@ async fn retire_under_lifecycle(
                 ))
             }
         },
+    };
+    // Nobody is working in it, and nobody can start until the removal below has returned
+    // (airc_lib::work_worktree `use_guard`). A tool still running there keeps the checkout.
+    let Some(_unused) = airc_lib::work_worktree::take_unused(card_id, ordered)? else {
+        return Err(NotRetired::kept(
+            "in use",
+            format!("a tool is running in the checkout of {card_id}; retained"),
+        ));
     };
     let proof = airc
         .work_boards_in_subscribed_rooms()

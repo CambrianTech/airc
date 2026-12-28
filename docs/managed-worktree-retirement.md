@@ -19,8 +19,9 @@ under `SkipOwnCommits`: a later claim resumes pushed work only through a pull
 request, so those stay.
 
 `--include-unheld` is an operator's statement that no agent or resident is
-working on the machine. Nothing in AIRC excludes use yet: the lifecycle lock is
-held by claim and state-change commands, not by a tool running in a checkout. A
+working on the machine. AIRC excludes only the use it is told about: a tool started
+through `airc work in` holds its checkout (see "Use guard"); anything else running
+in a checkout holds nothing yet. A
 claim whose lease lapsed is held for the same reason: a lapsed lease shows the
 card is anyone's to take, not that its holder left the directory.
 
@@ -53,29 +54,49 @@ upstream alone never proves them disposable. Standalone
 branches whose worktrees were removed by older versions are not automatically
 attributed to a card or swept. Recovery refs have no automatic expiration.
 
-## Use guard (designed, not built)
+## Use guard
 
-Unattended retirement of unheld and lapsed checkouts waits on this. Until it is
-built and proven, the table above is the whole rule.
+A checkout in use is held by a guard, and retirement keeps a checkout it cannot
+take alone. Slice 1 is built (card 16a32e04); the rest is designed.
 
-- One guard per card, beside the lifecycle lock (`worktrees/.locks/<card id>.use`).
-  Users hold it shared and never serialize with each other; retirement takes it
-  exclusive without waiting, and keeps the checkout when it cannot.
-- A long-lived owner holds it for a session's lifetime (a resident's turn bound to
-  the card's hands, an agent session started in the checkout), and each child tool
-  holds it for its own lifetime, so a child that outlives its turn still protects
-  the tree.
+Built:
+
+- One guard per card, beside the lifecycle lock (`worktrees/.locks/<card id>.use`):
+  a kernel file lock, owner `airc_lib::work_worktree` (`use_guard`). Users hold it
+  shared and never exclude each other; retirement takes it alone without waiting
+  (`take_unused`), and keeps the checkout as "in use" when it cannot.
+- The hold belongs to the open file, not to a process or a record. `airc work in
+  <card> -- <command>` starts a tool in the checkout with the guard's file open, so
+  the checkout is held for as long as the tool, or anything the tool starts, is
+  alive. Nothing is released by hand and nothing goes stale after a crash: the
+  kernel ends the hold when the last process holding the file has gone.
+- Order: the lifecycle lock, then the guard. A user takes its share under the
+  lifecycle lock, where no retirement can be in flight. Retirement never waits on
+  the guard, so a tool that changes its card's state from inside the checkout
+  cannot deadlock with it.
 - Absence of use is never inferred from the operating system (a working directory,
-  open handles): editors and background jobs hide from that. An OS check may only
-  veto a retirement.
-- Under the exclusive guard the checkout moves to a unique, recoverable quarantine
+  open handles): editors and background jobs hide from that. Only the guard is
+  evidence, and until the holders below exist it is evidence only for tools started
+  through `airc work in`. So the table above is still the whole rule for what may
+  be retired: this slice adds a reason to keep, never a reason to remove.
+- Proven: a background process that outlives both `airc work in` and the shell it
+  ran keeps the checkout through a close; once it has gone, cleanup retires it.
+
+Designed, not built:
+
+- Holders for a whole session: a resident's turn bound to the card's hands (the
+  continuum core holds the share and its tools inherit it), and an agent session
+  started in the checkout.
+- The two claim-time movers in `work_worktree` (a linked checkout replaced by a
+  card clone, an unanchored clone reallocated) take the checkout alone first.
+- Under the guard held alone the checkout moves to a unique, recoverable quarantine
   with a durable record of its origin and head. A linked worktree moves through
   Git (`git worktree move`), never a raw rename. The guard is released, and a
   separate later pass deletes the quarantined tree only after proving it again;
   anything it cannot classify stays.
-- Proof before the steward uses it: a tool held at a barrier across a claim
-  released from another node keeps the checkout; a child outliving its turn keeps
-  it; a crash between quarantine and cleanup, and a reclaim before cleanup, both
-  restore the tree.
+- Proof before the steward retires unheld or lapsed checkouts: a tool held at a
+  barrier across a claim released from another node keeps the checkout; a crash
+  between quarantine and cleanup, and a reclaim before cleanup, both restore the
+  tree.
 - The older lease drain (`airc-work` `drain_policy`, `WorkspaceLease`) is folded
   into this or deleted with it. There is one drain.
