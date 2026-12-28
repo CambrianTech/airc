@@ -1,10 +1,7 @@
 //! The daemon keeps its own card checkouts healthy, continuously, with no one asking.
 //!
-//! A card's checkout is cache of what git already holds, kept only while someone can be working
-//! in it (`WorkCard::checkout_use`). It is retired when the card becomes terminal (Merged or
-//! Closed) or is let go (its claim released, the card back to Open) on any node, not only on the
-//! node that did it. Retirement proves nothing unsaved or unpushed is in the checkout, and for a
-//! card that was only let go, that no commit in it is the card's own; or it keeps it. History: on the M5, 438 checkouts (185 GB) had piled up by 2026-11-27,
+//! A card's checkout is retired when the card becomes terminal (Merged or Closed) on any node, not
+//! only on the node that closed it: on the M5, 438 checkouts (185 GB) had piled up by 2026-11-27,
 //! many for cards merged elsewhere, and nothing but a manual `airc work cleanup --force` would
 //! ever look at them. The steward hears every card's state from every peer as typed work events
 //! and retires through the same guarded path a state change on this node takes
@@ -19,19 +16,14 @@ use airc_lib::{Airc, WorkEvent, WorkEventFilter};
 use airc_work::model::CardState;
 use futures::StreamExt;
 
-/// The card a work event may leave with nobody to work in its checkout, if it does: one made
-/// terminal, or let go. Retirement re-reads the card under its lock and keeps a held one.
+/// The card a work event makes terminal, if it does.
 fn terminal_card(event: &WorkEvent) -> Option<airc_lib::WorkCardId> {
     match event {
         WorkEvent::CardStateChanged(changed)
-            if matches!(
-                changed.state,
-                CardState::Merged | CardState::Closed | CardState::Open
-            ) =>
+            if matches!(changed.state, CardState::Merged | CardState::Closed) =>
         {
             Some(changed.card_id)
         }
-        WorkEvent::ClaimReleased(released) => Some(released.card_id),
         WorkEvent::PullRequestMerged(merged) => Some(merged.card_id),
         // Retirement re-reads the card under its lock, so an approved merge the fold refused retires nothing.
         WorkEvent::ApprovedPullRequestMerged(merged) => Some(merged.card_id),
@@ -109,10 +101,10 @@ async fn retire(airc: &Airc, card: airc_lib::WorkCardId) {
 mod tests {
     use super::*;
 
-    // what this catches: a checkout retired while its card is held (claimed, in review), or one
-    // never retired after its card merged, closed or was let go on another node.
+    // what this catches: a checkout retired while its card can still be worked (claimed, in
+    // review, reopened), or one never retired after its card merged or closed on another node.
     #[test]
-    fn only_a_finished_or_let_go_card_is_retired() {
+    fn only_a_merged_or_closed_card_is_retired() {
         let card = airc_lib::WorkCardId::from_uuid(uuid::Uuid::from_u128(7));
         let peer = airc_core::PeerId::from_uuid(uuid::Uuid::from_u128(9));
         let changed = |state| {
@@ -127,6 +119,6 @@ mod tests {
         assert_eq!(terminal_card(&changed(CardState::Closed)), Some(card));
         assert_eq!(terminal_card(&changed(CardState::Review)), None);
         assert_eq!(terminal_card(&changed(CardState::Claimed)), None);
-        assert_eq!(terminal_card(&changed(CardState::Open)), Some(card));
+        assert_eq!(terminal_card(&changed(CardState::Open)), None);
     }
 }

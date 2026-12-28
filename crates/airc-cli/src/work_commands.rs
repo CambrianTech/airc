@@ -23,6 +23,8 @@ use airc_lib::{
 use airc_core::shown_id::{Shown, ShownIdError};
 use airc_work::CheckoutUse;
 
+use crate::worktree_retirement::{Asked, Proof};
+
 use crate::lease;
 use crate::work_cli::{CliAvailabilityState, CliCardState, CliPriority};
 
@@ -688,9 +690,15 @@ pub(crate) async fn cleanup_card_worktree(
     let root = lease::lease_root().ok_or("cannot resolve managed worktree root")?;
     let parent = root.join(card_id.shown());
     if parent.exists() {
-        let outcome =
-            retire_under_lifecycle(airc, card_id, &resolve_worktree_path(&parent), &root, held)
-                .await?;
+        let outcome = retire_under_lifecycle(
+            airc,
+            card_id,
+            &resolve_worktree_path(&parent),
+            &root,
+            held,
+            Asked::Unattended,
+        )
+        .await?;
         if let Some(retained) = outcome.retained_branch {
             return Err(retained.into());
         }
@@ -710,7 +718,8 @@ async fn hold_lifecycle(
 }
 
 /// Retire `path` only while holding the card's lifecycle lock, and only if the board, re-read
-/// under that lock, still shows the card Merged or Closed — never on a snapshot taken before
+/// under that lock, still shows a card `asked` may take (`Proof::of`: Merged or Closed for
+/// anyone, Open for the operator) — never on a snapshot taken before
 /// a claim or reopen could land (card bac19e3c). `held` is the caller's own guard when it
 /// already holds the lock: taking it again would see itself as the holder and refuse every
 /// close (Codex b1fe8f13). Otherwise it is try-acquired, and a held lock retains rather than
@@ -722,6 +731,7 @@ async fn retire_under_lifecycle(
     path: &Path,
     root: &Path,
     held: Option<&airc_lib::work_worktree::WorktreeLifecycleLock>,
+    asked: Asked,
 ) -> Result<crate::worktree_retirement::Retirement, crate::worktree_retirement::NotRetired> {
     use crate::worktree_retirement::NotRetired;
     let _acquired = match held {
@@ -743,11 +753,13 @@ async fn retire_under_lifecycle(
         .iter()
         .flat_map(|board| board.snapshot().cards)
         .find(|card| card.card_id == card_id)
-        .and_then(|card| crate::worktree_retirement::Proof::of(card.checkout_use()));
+        .and_then(|card| Proof::of(card.checkout_use(), asked));
     let Some(proof) = proof else {
         return Err(NotRetired::kept(
             "active card",
-            format!("{card_id} is held on the board, or no longer on it; retained"),
+            format!(
+                "{card_id} is held on the board, not on it, or not this pass's to take; retained"
+            ),
         ));
     };
     // Blocking git and directory removal run on the blocking pool, never the daemon's runtime
@@ -923,10 +935,17 @@ impl Cleanup {
     fn needs_probe(self, checkout_use: Option<CheckoutUse>) -> bool {
         match self {
             Self::Manual { .. } => true,
-            Self::Reconcile => matches!(
-                checkout_use,
-                Some(CheckoutUse::Finished | CheckoutUse::Unheld)
-            ),
+            Self::Reconcile => {
+                checkout_use.is_some_and(|held| Proof::of(held, self.asked()).is_some())
+            }
+        }
+    }
+
+    /// Who this pass answers to: the operator who typed it, or nobody.
+    fn asked(self) -> Asked {
+        match self {
+            Self::Manual { .. } => Asked::Operator,
+            Self::Reconcile => Asked::Unattended,
         }
     }
 }
@@ -1115,7 +1134,8 @@ pub(crate) async fn cleanup(
             swept.failed += 1;
             continue;
         };
-        match retire_under_lifecycle(airc, card_id, &c.path, &lease_root, None).await {
+        match retire_under_lifecycle(airc, card_id, &c.path, &lease_root, None, mode.asked()).await
+        {
             Ok(outcome) => {
                 swept.removed += 1;
                 if let Some(retained) = outcome.retained_branch {
@@ -3270,6 +3290,24 @@ mod tests {
         assert!(manual.needs_probe(Some(CheckoutUse::Held)));
     }
 
+    // what this catches: Codex's review of airc#1775. A claim released on another node says
+    // nothing about a tool still running in the checkout here, so the daemon on its own takes
+    // a finished card's checkout only; an unheld card's is the operator's explicit act.
+    #[test]
+    fn only_the_operator_takes_an_unheld_cards_checkout() {
+        assert_eq!(
+            Proof::of(CheckoutUse::Unheld, Asked::Operator),
+            Some(Proof::Unworked)
+        );
+        assert_eq!(Proof::of(CheckoutUse::Unheld, Asked::Unattended), None);
+        for asked in [Asked::Operator, Asked::Unattended] {
+            assert_eq!(Proof::of(CheckoutUse::Finished, asked), Some(Proof::Pushed));
+            assert_eq!(Proof::of(CheckoutUse::Held, asked), None);
+        }
+        assert!(!Cleanup::Reconcile.needs_probe(Some(CheckoutUse::Unheld)));
+        assert!(Cleanup::Reconcile.needs_probe(Some(CheckoutUse::Finished)));
+    }
+
     // what this catches: a checkout kept because its card is merely not finished (nobody holds
     // an Open card), or one retired under a claim: a lapsed lease does not show its holder left
     // the directory (Codex's review of airc#1775), so every claimed state is held.
@@ -3291,7 +3329,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn startup_scan_only_probes_unique_unheld_cards_without_blocking_requests() {
+    async fn startup_scan_only_probes_unique_terminal_cards_without_blocking_requests() {
         let tmp = tempfile::tempdir().unwrap();
         let mut cards = Vec::new();
         for (n, state, lease) in [
@@ -3334,11 +3372,9 @@ mod tests {
         });
         let mut rows = result.unwrap();
         rows.sort_by_key(|row| row.short.clone());
+        // The unattended start pass takes finished cards only: the Open card is the operator's.
         let states: Vec<_> = rows.iter().filter_map(|row| row.card_state).collect();
-        assert_eq!(
-            states,
-            [CardState::Closed, CardState::Merged, CardState::Open]
-        );
+        assert_eq!(states, [CardState::Closed, CardState::Merged]);
     }
 
     #[tokio::test(flavor = "current_thread")]
