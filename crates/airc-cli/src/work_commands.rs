@@ -21,6 +21,7 @@ use airc_lib::{
 };
 
 use airc_core::shown_id::{Shown, ShownIdError};
+use airc_work::CheckoutUse;
 
 use crate::lease;
 use crate::work_cli::{CliAvailabilityState, CliCardState, CliPriority};
@@ -735,18 +736,19 @@ async fn retire_under_lifecycle(
             }
         },
     };
-    let terminal = airc
+    let now = now_ms();
+    let unheld = airc
         .work_boards_in_subscribed_rooms()
         .await
         .map_err(|error| format!("the board could not be read: {error}"))?
         .iter()
         .flat_map(|board| board.snapshot().cards)
         .find(|card| card.card_id == card_id)
-        .is_some_and(|card| matches!(card.state, CardState::Merged | CardState::Closed));
-    if !terminal {
+        .is_some_and(|card| card.checkout_use_at(now) != CheckoutUse::Held);
+    if !unheld {
         return Err(NotRetired::kept(
             "active card",
-            format!("{card_id} is no longer Merged or Closed on the board; retained"),
+            format!("{card_id} is held on the board, or no longer on it; retained"),
         ));
     }
     // Blocking git and directory removal run on the blocking pool, never the daemon's runtime
@@ -919,10 +921,13 @@ pub(crate) enum Cleanup {
 }
 
 impl Cleanup {
-    fn needs_probe(self, state: Option<CardState>) -> bool {
+    fn needs_probe(self, checkout_use: Option<CheckoutUse>) -> bool {
         match self {
             Self::Manual { .. } => true,
-            Self::Reconcile => matches!(state, Some(CardState::Merged | CardState::Closed)),
+            Self::Reconcile => matches!(
+                checkout_use,
+                Some(CheckoutUse::Finished | CheckoutUse::Unheld)
+            ),
         }
     }
 }
@@ -934,7 +939,7 @@ async fn scan_checkouts(
     root: std::path::PathBuf,
     cards: Vec<airc_work::WorkCard>,
     mode: Cleanup,
-    classify: impl Fn(&Path, Option<&CardState>) -> (std::path::PathBuf, DirtyStatus, Disposition)
+    classify: impl Fn(&Path, Option<CheckoutUse>) -> (std::path::PathBuf, DirtyStatus, Disposition)
         + Send
         + 'static,
 ) -> std::io::Result<Vec<WorktreeClassification>> {
@@ -944,6 +949,7 @@ async fn scan_checkouts(
     tokio::task::spawn_blocking(move || {
         let lease_root = root;
         let index = WorktreeCards::new(&cards);
+        let now = now_ms();
         // Collect classifications. Pure-function classifier lives below so
         // every disposition gets a unit test.
         let mut classifications: Vec<WorktreeClassification> = Vec::new();
@@ -966,7 +972,8 @@ async fn scan_checkouts(
                 WorktreeCard::NoCard | WorktreeCard::Ambiguous => None,
             };
             let card_state = card.as_ref().map(|c| c.state);
-            if !mode.needs_probe(card_state) {
+            let checkout_use = card.as_ref().map(|c| c.checkout_use_at(now));
+            if !mode.needs_probe(checkout_use) {
                 continue;
             }
             let pr_number = card
@@ -979,7 +986,7 @@ async fn scan_checkouts(
                 classifications.len() + 1,
                 path.display()
             );
-            let (effective, dirty_status, mut disposition) = classify(&path, card_state.as_ref());
+            let (effective, dirty_status, mut disposition) = classify(&path, checkout_use);
             if matches!(matched, WorktreeCard::Ambiguous) {
                 disposition = Disposition::SkipAmbiguousCard;
             }
@@ -1155,10 +1162,10 @@ struct WorktreeClassification {
 /// What the operator should do with this worktree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Disposition {
-    /// Card is Closed or Merged; worktree is clean. Safe to remove.
+    /// Nobody will work in it or nobody holds its card (`CheckoutUse::Finished` or `Unheld`),
+    /// and the worktree is clean. Safe to remove.
     Removable,
-    /// Card is still active (Open / Claimed / InProgress / Review /
-    /// Blocked / Merged-but-projection-not-caught-up). Keep.
+    /// Someone holds the card or waits on its review (`CheckoutUse::Held`). Keep.
     KeepActive,
     /// Worktree has uncommitted or unpushed work (detected by
     /// `probe_dirty_status`). Operator's WIP outranks hygiene;
@@ -1270,15 +1277,15 @@ pub(crate) enum DirtyStatus {
 /// Pure classifier. Card c9b28925 — table-driven so every disposition
 /// gets exercised in tests without spinning up a real worktree.
 ///
-/// A missing remote branch is not proof of completion. Only terminal cards
-/// are eligible; dirty and unknown checkouts are retained.
+/// A missing remote branch is not proof of completion. Only checkouts of cards
+/// nobody holds are eligible; dirty and unknown checkouts are retained.
 pub(crate) fn classify_worktree_path(
     path: &std::path::Path,
-    card_state: Option<&CardState>,
+    checkout_use: Option<CheckoutUse>,
 ) -> (std::path::PathBuf, DirtyStatus, Disposition) {
     let effective = resolve_worktree_path(path);
     let dirty_status = probe_dirty_status_at(&effective);
-    let mut disposition = classify_worktree(card_state, &dirty_status);
+    let mut disposition = classify_worktree(checkout_use, &dirty_status);
     if disposition == Disposition::Removable {
         disposition = match crate::worktree_retirement::attached_branch(&effective) {
             Ok(Some(_)) => disposition,
@@ -1290,26 +1297,19 @@ pub(crate) fn classify_worktree_path(
 }
 
 pub(crate) fn classify_worktree(
-    card_state: Option<&airc_work::CardState>,
+    checkout_use: Option<CheckoutUse>,
     dirty: &DirtyStatus,
 ) -> Disposition {
-    use airc_work::CardState;
     if matches!(dirty, DirtyStatus::Unknown) {
         return Disposition::SkipNotGit;
     }
     if matches!(dirty, DirtyStatus::Dirty) {
         return Disposition::SkipDirty;
     }
-    let Some(state) = card_state else {
-        return Disposition::SkipUnknownCard;
-    };
-    match state {
-        CardState::Closed | CardState::Merged => Disposition::Removable,
-        CardState::Open
-        | CardState::Claimed
-        | CardState::InProgress
-        | CardState::Review
-        | CardState::Blocked => Disposition::KeepActive,
+    match checkout_use {
+        None => Disposition::SkipUnknownCard,
+        Some(CheckoutUse::Finished | CheckoutUse::Unheld) => Disposition::Removable,
+        Some(CheckoutUse::Held) => Disposition::KeepActive,
     }
 }
 
@@ -2533,28 +2533,24 @@ mod tests {
 
     #[test]
     fn classifier_closed_clean_removes() {
-        let d = classify_worktree(Some(&CardState::Closed), &DirtyStatus::Clean);
+        let d = classify_worktree(Some(CheckoutUse::Finished), &DirtyStatus::Clean);
         assert_eq!(d, Disposition::Removable);
     }
 
+    // what this catches: the M5, 2026-12-28. Checkouts were retired only for Merged or Closed
+    // cards, so 112 clean checkouts of Open cards and 97 of lapsed claims stayed for good.
     #[test]
-    fn classifier_merged_clean_removes() {
-        let d = classify_worktree(Some(&CardState::Merged), &DirtyStatus::Clean);
+    fn classifier_unheld_clean_removes_and_held_keeps() {
+        let d = classify_worktree(Some(CheckoutUse::Unheld), &DirtyStatus::Clean);
         assert_eq!(d, Disposition::Removable);
-    }
-
-    #[test]
-    fn classifier_active_states_keep() {
-        for state in [
-            CardState::Open,
-            CardState::Claimed,
-            CardState::InProgress,
-            CardState::Review,
-            CardState::Blocked,
-        ] {
-            let d = classify_worktree(Some(&state), &DirtyStatus::Clean);
-            assert_eq!(d, Disposition::KeepActive, "state={state:?}");
-        }
+        let d = classify_worktree(Some(CheckoutUse::Held), &DirtyStatus::Clean);
+        assert_eq!(d, Disposition::KeepActive);
+        let d = classify_worktree(Some(CheckoutUse::Unheld), &DirtyStatus::Dirty);
+        assert_eq!(
+            d,
+            Disposition::SkipDirty,
+            "unsaved work outranks an unheld card"
+        );
     }
 
     #[test]
@@ -2562,9 +2558,7 @@ mod tests {
         // Operator's WIP outranks hygiene. Closed card + dirty
         // worktree still classifies as SkipDirty — print, never
         // remove silently.
-        let d = classify_worktree(Some(&CardState::Closed), &DirtyStatus::Dirty);
-        assert_eq!(d, Disposition::SkipDirty);
-        let d = classify_worktree(Some(&CardState::Merged), &DirtyStatus::Dirty);
+        let d = classify_worktree(Some(CheckoutUse::Finished), &DirtyStatus::Dirty);
         assert_eq!(d, Disposition::SkipDirty);
     }
 
@@ -2583,7 +2577,7 @@ mod tests {
         // git status probe failure (not a git dir, permissions) ⇒
         // refuse to classify as either Clean or Dirty. SkipNotGit
         // surfaces the diagnostic and the operator decides.
-        let d = classify_worktree(Some(&CardState::Closed), &DirtyStatus::Unknown);
+        let d = classify_worktree(Some(CheckoutUse::Finished), &DirtyStatus::Unknown);
         assert_eq!(d, Disposition::SkipNotGit);
     }
 
@@ -2961,7 +2955,7 @@ mod tests {
         let dirty = probe_dirty_status(&parent);
         assert_eq!(dirty, DirtyStatus::Clean);
 
-        let disp = classify_worktree(Some(&CardState::Closed), &dirty);
+        let disp = classify_worktree(Some(CheckoutUse::Finished), &dirty);
         assert_eq!(
             disp,
             Disposition::Removable,
@@ -3259,21 +3253,47 @@ mod tests {
             force: false,
         };
         assert!(manual.needs_probe(None));
-        assert!(manual.needs_probe(Some(CardState::InProgress)));
+        assert!(manual.needs_probe(Some(CheckoutUse::Held)));
+    }
+
+    // what this catches: a checkout kept because its card is merely not finished. Nobody holds
+    // an Open card or one whose lease lapsed; a live claim, a claim with no recorded lease and
+    // a card in review are held, whatever the clock says.
+    #[test]
+    fn a_checkout_is_held_only_while_someone_can_be_working_in_it() {
+        let at = |state, lease| make_card(state, None, None, lease).checkout_use_at(100);
+        assert_eq!(at(CardState::Merged, None), CheckoutUse::Finished);
+        assert_eq!(at(CardState::Closed, Some(500)), CheckoutUse::Finished);
+        assert_eq!(at(CardState::Open, None), CheckoutUse::Unheld);
+        for state in [CardState::Claimed, CardState::InProgress] {
+            assert_eq!(
+                at(state, Some(100)),
+                CheckoutUse::Unheld,
+                "lapsed {state:?}"
+            );
+            assert_eq!(at(state, Some(101)), CheckoutUse::Held, "live {state:?}");
+            assert_eq!(at(state, None), CheckoutUse::Held, "no lease {state:?}");
+        }
+        for state in [CardState::Review, CardState::Blocked] {
+            assert_eq!(at(state, Some(1)), CheckoutUse::Held, "{state:?}");
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn startup_scan_only_probes_unique_terminal_cards_without_blocking_requests() {
+    async fn startup_scan_only_probes_unique_unheld_cards_without_blocking_requests() {
         let tmp = tempfile::tempdir().unwrap();
         let mut cards = Vec::new();
-        for (n, state) in [
-            (1, CardState::Closed),
-            (2, CardState::Merged),
-            (3, CardState::InProgress),
-            (4, CardState::Closed),
-            (4, CardState::InProgress),
+        for (n, state, lease) in [
+            (1, CardState::Closed, None),
+            (2, CardState::Merged, None),
+            (3, CardState::InProgress, Some(u64::MAX)),
+            (4, CardState::Closed, None),
+            (4, CardState::InProgress, None),
+            (5, CardState::Open, None),
+            (6, CardState::Claimed, Some(1)),
+            (7, CardState::Review, Some(1)),
         ] {
-            let mut card = make_card(state, None, None, None);
+            let mut card = make_card(state, None, None, lease);
             card.card_id = WorkCardId::from_u128((n << 96) | cards.len() as u128);
             std::fs::create_dir_all(tmp.path().join(card.card_id.shown())).unwrap();
             cards.push(card);
@@ -3303,9 +3323,16 @@ mod tests {
         });
         let mut rows = result.unwrap();
         rows.sort_by_key(|row| row.short.clone());
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].card_state, Some(CardState::Closed));
-        assert_eq!(rows[1].card_state, Some(CardState::Merged));
+        let states: Vec<_> = rows.iter().filter_map(|row| row.card_state).collect();
+        assert_eq!(
+            states,
+            [
+                CardState::Closed,
+                CardState::Merged,
+                CardState::Open,
+                CardState::Claimed
+            ]
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -783,7 +783,7 @@ mod tests {
         let head = git(&f.tree, &["rev-parse", "HEAD"]).unwrap();
         let (_, _, disposition) = crate::work_commands::classify_worktree_path(
             &f.tree,
-            Some(&airc_work::CardState::Closed),
+            Some(airc_work::CheckoutUse::Finished),
         );
         assert_eq!(disposition, crate::work_commands::Disposition::SkipDetached);
         assert!(retire(&f.tree, &f.root)

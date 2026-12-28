@@ -248,6 +248,36 @@ impl WorkCard {
     pub fn latest_submission(&self) -> Option<&crate::event::WorkSubmission> {
         self.submissions.first()
     }
+
+    /// What a checkout of this card is for at `now_ms`: the one owner of "may it be retired".
+    /// A checkout is cache of what git already holds; it stays only while someone can be
+    /// working in it. On the M5, 2026-12-28, 376 checkouts held 164 GB and only 5 belonged
+    /// to finished cards: 112 were of Open cards and 97 of claims nobody was renewing.
+    pub fn checkout_use_at(&self, now_ms: u64) -> CheckoutUse {
+        match self.state {
+            CardState::Merged | CardState::Closed => CheckoutUse::Finished,
+            CardState::Open => CheckoutUse::Unheld,
+            // A claim whose lease lapsed is anyone's to take: its holder stopped renewing it.
+            // A claim with no recorded lease is not known to have lapsed, so it is held.
+            CardState::Claimed | CardState::InProgress => match self.claim_expires_at_ms {
+                Some(lapsed_at) if lapsed_at <= now_ms => CheckoutUse::Unheld,
+                Some(_) | None => CheckoutUse::Held,
+            },
+            // In review the author is waiting on a verdict and returns to the same branch.
+            CardState::Review | CardState::Blocked => CheckoutUse::Held,
+        }
+    }
+}
+
+/// What a card's checkout is for ([`WorkCard::checkout_use_at`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckoutUse {
+    /// The card is Merged or Closed: nobody will work in the checkout again.
+    Finished,
+    /// Nobody holds the card: it is Open, or its claim's lease lapsed.
+    Unheld,
+    /// Someone holds the card, or waits on its review.
+    Held,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
