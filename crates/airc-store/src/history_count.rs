@@ -95,8 +95,8 @@ impl CountHistory for SqliteEventStore {
 }
 
 impl SqliteEventStore {
-    /// The count by the store's indexes: newest first, at most one past the cap, so it never
-    /// walks the whole range.
+    /// The count by the store's indexes, within the newest rows of the range the cap allows
+    /// ([`Self::walk_floor`]): it never walks the whole range.
     async fn count_indexed(
         &self,
         after: &TranscriptCursor,
@@ -106,6 +106,8 @@ impl SqliteEventStore {
         exclude: Option<&RuntimeSelf>,
         reads_derived: bool,
     ) -> Result<HistoryCount, StoreError> {
+        let floor = self.walk_floor(after, through, channels).await?;
+        let after = floor.as_ref().unwrap_or(after);
         let mut query = event::Entity::find()
             .filter(crate::event_query::in_range(after, through, channels))
             .filter(crate::header_query::predicate::<event::Entity>(headers));
@@ -129,6 +131,35 @@ impl SqliteEventStore {
             .into_iter()
             .map(|ms| to_u64("occurred_at_ms", ms))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(HistoryCount::of_newest(times))
+        Ok(HistoryCount::of_newest(times).of_walk(floor.is_none()))
+    }
+
+    /// Where a count of `(after, through]` stops reading: the cursor just below its newest
+    /// [`airc_core::HISTORY_COUNT_CAP`] rows, or `None` when the range holds no more than that.
+    /// Only the order key is read.
+    async fn walk_floor(
+        &self,
+        after: &TranscriptCursor,
+        through: &TranscriptCursor,
+        channels: &[RoomId],
+    ) -> Result<Option<TranscriptCursor>, StoreError> {
+        let below: Option<(i64, uuid::Uuid)> = event::Entity::find()
+            .filter(crate::event_query::in_range(after, through, channels))
+            .select_only()
+            .columns([event::Column::Lamport, event::Column::EventId])
+            .order_by_desc(event::Column::Lamport)
+            .order_by_desc(event::Column::EventId)
+            .offset(airc_core::HISTORY_COUNT_CAP)
+            .into_tuple()
+            .one(self.connection())
+            .await?;
+        below
+            .map(|(lamport, event_id)| {
+                Ok(TranscriptCursor {
+                    lamport: to_u64("lamport", lamport)?,
+                    event_id: airc_core::EventId(event_id),
+                })
+            })
+            .transpose()
     }
 }
