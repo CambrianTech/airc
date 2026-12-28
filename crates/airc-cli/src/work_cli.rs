@@ -177,7 +177,8 @@ pub enum WorkAction {
         card_id: String,
     },
     /// Prune worktrees whose work card has reached a terminal state
-    /// (Closed or Merged). Card c9b28925: the substrate accumulates a
+    /// (Closed or Merged); with `--include-unheld`, also those of Open
+    /// cards that hold no commit of their own. Card c9b28925: the substrate accumulates a
     /// worktree per claimed card; once the card ships, the worktree
     /// is L1 cache, not durable state ([[local-worktree-is-temp-dir]]).
     /// Default is dry-run (prints what WOULD be removed); pass
@@ -186,14 +187,22 @@ pub enum WorkAction {
     /// WIP outranks hygiene.
     Cleanup {
         /// Explicit dry-run flag. Default behaviour even without it,
-        /// but useful in scripts so the intent is loud.
-        #[arg(long)]
+        /// but useful in scripts so the intent is loud. Refused beside
+        /// `--force`: a pass that says dry run never removes.
+        #[arg(long, conflicts_with = "force")]
         dry_run: bool,
         /// Actually `git worktree remove` everything classified as
         /// Removable. Dirty / unknown / locked worktrees are still
         /// reported but NEVER touched.
         #[arg(long)]
         force: bool,
+        /// With `--force`, also remove clean checkouts of Open cards
+        /// that hold no commit of their own. Nothing excludes a tool
+        /// still running in such a checkout: pass this only when no
+        /// agent or resident is working on this machine. The dry run
+        /// always lists them under RemovableUnheld.
+        #[arg(long, requires = "force")]
+        include_unheld: bool,
     },
     /// Print a room's projected work board (the current room by default).
     ///
@@ -579,8 +588,16 @@ impl WorkArgs {
             WorkAction::Close { room, card_id } => {
                 work_commands::run_close(&home, room, card_id).await
             }
-            WorkAction::Cleanup { dry_run, force } => {
-                work_commands::run_cleanup(&home, dry_run, force).await
+            WorkAction::Cleanup {
+                dry_run,
+                force,
+                include_unheld,
+            } => {
+                let reach = match include_unheld {
+                    true => crate::worktree_retirement::Asked::IncludeUnheld,
+                    false => crate::worktree_retirement::Asked::FinishedOnly,
+                };
+                work_commands::run_cleanup(&home, dry_run, force, reach).await
             }
             WorkAction::Board {
                 room,
@@ -700,6 +717,36 @@ impl WorkArgs {
                 )
                 .await
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    fn parses(args: &[&str]) -> bool {
+        let line = ["airc", "work", "cleanup"].iter().chain(args).copied();
+        crate::cli::Cli::try_parse_from(line).is_ok()
+    }
+
+    // what this catches: Codex's review of airc#1775. `--dry-run --force` parsed and cleanup
+    // branched on `force` alone, so a pass that said dry run removed checkouts; with
+    // `--include-unheld` that reached Open cards. Also: `--include-unheld` without `--force`.
+    #[test]
+    fn a_cleanup_that_says_dry_run_cannot_also_force() {
+        assert!(!parses(&["--dry-run", "--force"]));
+        assert!(!parses(&["--dry-run", "--force", "--include-unheld"]));
+        assert!(!parses(&["--include-unheld"]));
+        for accepted in [
+            &[][..],
+            &["--dry-run"],
+            &["--force"],
+            &["--force", "--include-unheld"],
+            // No `--force`, so nothing is removed: the preview of what the flag would take.
+            &["--dry-run", "--include-unheld"],
+        ] {
+            assert!(parses(accepted), "{accepted:?}");
         }
     }
 }

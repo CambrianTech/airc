@@ -61,10 +61,10 @@ pub use local_git::{
     LocalGitSnapshot, LocalGitWorkspace,
 };
 pub use model::{
-    AgentAvailabilityState, BranchName, CardState, ClaimProvenance, DirtyState, DrainCandidate,
-    DrainCandidateCategory, DrainOutcome, GitObjectId, HygieneReport, LaneState, PrCheckState,
-    PrMergeState, PrReviewState, PressureLevel, Priority, PullRequestRef, WorkCard, WorkspaceLease,
-    WorkspaceStatus,
+    AgentAvailabilityState, BranchName, CardState, CheckoutUse, ClaimProvenance, DirtyState,
+    DrainCandidate, DrainCandidateCategory, DrainOutcome, GitObjectId, HygieneReport, LaneState,
+    PrCheckState, PrMergeState, PrReviewState, PressureLevel, Priority, PullRequestRef, WorkCard,
+    WorkspaceLease, WorkspaceStatus,
 };
 pub use projection::{
     AgentAvailabilityRecord, BoardSnapshot, BranchTrackingRecord, Fold, LaneRecord, ManagerHat,
