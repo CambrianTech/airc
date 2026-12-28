@@ -45,24 +45,24 @@ pub(super) fn pushed_work(
     pull_request: Option<&PullRequestRef>,
     base: &str,
 ) -> Result<Option<Resumed>, String> {
-    let repo = spec.clone_path;
-    let mut ahead = Vec::new();
     let advertised = advertised(spec, pull_request.filter(|pr| pr.repo == *spec.repo))?;
-    if advertised.is_empty() {
-        return Ok(None);
+    match advertised.is_empty() {
+        true => Ok(None),
+        false => latest(spec.clone_path, advertised, base),
     }
+}
+
+/// The one of `advertised` that holds all the others `base` lacks.
+fn latest(repo: &Path, advertised: Vec<Pushed>, base: &str) -> Result<Option<Resumed>, String> {
     let mut fetch = vec!["fetch", "--quiet", "--no-tags", "origin"];
     fetch.extend(advertised.iter().map(|pushed| pushed.from.as_str()));
     git_in(repo, &fetch)?;
+    unmoved(repo, &advertised)?;
     // In a shallow clone "not contained" can mean only that the history is missing.
     complete_card_history(repo)?;
+    let mut ahead = Vec::new();
     for pushed in advertised {
-        resolve_commit(repo, &pushed.head).map_err(|error| {
-            format!(
-                "{} moved while it was read; claim again: {error}",
-                pushed.from
-            )
-        })?;
+        resolve_commit(repo, &pushed.head)?;
         if !contains(repo, base, &pushed.head)? {
             ahead.push(pushed);
         }
@@ -108,6 +108,27 @@ pub(super) fn pushed_work(
     }
 }
 
+/// Origin still holds every head it advertised, asked again after the fetch. Having the object proves nothing: an old
+/// head this clone already had would pass, be resumed, and be recorded as what origin holds.
+fn unmoved(repo: &Path, advertised: &[Pushed]) -> Result<(), String> {
+    let mut ask = vec!["ls-remote", "origin"];
+    ask.extend(advertised.iter().map(|pushed| pushed.from.as_str()));
+    let listed = git_in(repo, &ask)?;
+    let now: Vec<(&str, &str)> = listed
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .collect();
+    for pushed in advertised {
+        if !now.contains(&(pushed.head.as_str(), pushed.from.as_str())) {
+            return Err(format!(
+                "{} moved from {} while it was read; claim again",
+                pushed.from, pushed.head
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Every head origin has for the card now, its own branches first.
 fn advertised(
     spec: &WorktreeSpec<'_>,
@@ -146,7 +167,8 @@ fn advertised(
         // A fork's PR, or a deleted branch, leaves no branch here to continue. A branch of that name with another
         // head is someone else's, so the card's own branch takes the PR's head.
         let from_branch = at(&branch).is_some_and(|(branch_head, _)| branch_head == head);
-        if !found.iter().any(|pushed| pushed.from == branch) {
+        // Only the same commit is the same work. One name at two heads is both, for containment to settle or refuse.
+        if !found.iter().any(|pushed| pushed.head == *head) {
             found.push(Pushed {
                 branch: match from_branch {
                     true => branch.trim_start_matches("refs/heads/").to_owned(),

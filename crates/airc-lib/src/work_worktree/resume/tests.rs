@@ -28,6 +28,14 @@ fn git(dir: &Path, args: &[&str]) -> String {
     }
 }
 
+/// `to` with a leading `+` is a forced push.
+fn refspec(head: &str, to: &str) -> String {
+    match to.strip_prefix('+') {
+        Some(to) => format!("+{head}:{to}"),
+        None => format!("{head}:{to}"),
+    }
+}
+
 fn commit(dir: &Path, file: &str) -> String {
     std::fs::write(dir.join(file), file).expect("test: write");
     git(dir, &["add", "."]);
@@ -68,10 +76,7 @@ impl Nodes {
     fn push(&self, from: &str, file: &str, to: &str) -> String {
         git(&self.here, &["checkout", "-q", "--detach", from]);
         let head = commit(&self.here, file);
-        git(
-            &self.here,
-            &["push", "-q", "origin", &format!("{head}:{to}")],
-        );
+        git(&self.here, &["push", "-q", "origin", &refspec(&head, to)]);
         head
     }
 
@@ -301,5 +306,60 @@ fn a_clone_with_part_of_the_history_completes_it_before_it_judges() {
         let outcome = nodes.claim(None, clone).expect("test: claim");
         assert_eq!(git(outcome.path(), &["rev-parse", "HEAD"]), pushed);
         assert_eq!(creation_base(outcome.path()), Ok(left));
+    }
+}
+
+// what this catches (Codex on #1773): the PR's head dropped because the card's branch has its name at another commit, so
+// the only newer work was lost and a divergence went unsaid.
+#[test]
+fn a_pr_head_that_differs_from_its_branch_is_never_dropped() {
+    let named = "b27687f9/fix";
+    let nodes = nodes();
+    let first = nodes.push("main", "first", "refs/heads/b27687f9/fix");
+    let newer = nodes.push(&first, "newer", "refs/pull/7/head");
+    let outcome = nodes
+        .claim(Some(&nodes.pr(named)), true)
+        .expect("test: claim");
+    assert_eq!(git(outcome.path(), &["rev-parse", "HEAD"]), newer);
+
+    let nodes = self::nodes();
+    let ours = nodes.push("main", "ours", "refs/heads/b27687f9/fix");
+    let theirs = nodes.push("main", "theirs", "refs/pull/7/head");
+    let refused = nodes
+        .claim(Some(&nodes.pr(named)), true)
+        .expect_err("test: they disagree");
+    assert!(
+        refused.contains(&ours) && refused.contains(&theirs),
+        "{refused}"
+    );
+}
+
+// what this catches (Codex on #1773): a head that moved after it was listed resumed at the old commit because this clone
+// already had it, and origin's branch then recorded as being there.
+#[test]
+fn a_head_that_moves_while_it_is_read_is_refused_even_when_its_old_commit_is_here() {
+    for forced in [false, true] {
+        let nodes = nodes();
+        let old = nodes.push("main", "old", "refs/heads/b27687f9/fix");
+        git(
+            &nodes.there,
+            &["fetch", "-q", "origin", "refs/heads/b27687f9/fix"],
+        );
+        let spec = WorktreeSpec {
+            card_id: card(),
+            repo: &nodes.repo,
+            clone_path: &nodes.there,
+            branch: "b27687f9/fix",
+            start: Start::PushedWork { pull_request: None },
+        };
+        let listed = super::advertised(&spec, None).expect("test: listed");
+        let from = if forced { "main" } else { old.as_str() };
+        nodes.push(from, "moved", "+refs/heads/b27687f9/fix");
+        let base = git(&nodes.there, &["rev-parse", "origin/main"]);
+        let refused = super::latest(&nodes.there, listed, &base).expect_err("test: it moved");
+        assert!(
+            refused.contains("claim again") && refused.contains(&old),
+            "{refused}"
+        );
     }
 }
