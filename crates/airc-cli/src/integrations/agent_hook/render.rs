@@ -28,11 +28,17 @@ pub(super) fn is_correspondence(event: &TranscriptEvent) -> bool {
 
 /// One line for history this consumer was never attached for: counted by the
 /// store, not replayed, with the original times of its oldest and newest events.
-/// `None` when nothing was counted.
+/// `None` when nothing was counted. A count of none among the newest events of a range
+/// read only in part is said as such: older events were not read, and may match.
 pub(crate) fn history_line(summary: &HistorySummary) -> Option<String> {
     let counted = summary.counted?;
     let (Some(oldest), Some(newest)) = (counted.oldest_ms, counted.newest_ms) else {
-        return None;
+        return (!counted.says_nothing()).then(|| {
+            format!(
+                "AIRC: earlier events from before this session attached were not replayed; none of the newest {} is counted here and older ones were not read; read them with `airc inbox --all --json`.",
+                airc_core::HISTORY_COUNT_CAP,
+            )
+        });
     };
     (counted.count > 0).then(|| {
         format!(

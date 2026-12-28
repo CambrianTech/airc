@@ -615,8 +615,9 @@ fn of_kinds(kinds: &[Kind]) -> sea_orm::sea_query::SimpleExpr {
 }
 
 impl SqliteDurableSink {
-    /// The count by the store's indexes: newest first, at most one past the cap, so it never
-    /// walks the whole range and no header JSON or payload leaves SQLite.
+    /// The count by the store's indexes, within the newest rows of the range the cap allows
+    /// ([`Self::walk_floor`]): it never walks the whole range and no header JSON or payload leaves
+    /// SQLite.
     async fn count_indexed(
         &self,
         range: HistoryRange<'_>,
@@ -624,6 +625,11 @@ impl SqliteDurableSink {
         exclude: Option<&airc_core::RuntimeSelf>,
         reads_derived: bool,
     ) -> Result<airc_core::HistoryCount, BusError> {
+        let floor = self.walk_floor(range).await?;
+        let range = HistoryRange {
+            after: floor.unwrap_or(range.after),
+            ..range
+        };
         let mut rows = matching_rows(range, headers);
         if reads_derived {
             // An owed row has no header rows yet, so a negated filter would count it falsely.
@@ -649,8 +655,36 @@ impl SqliteDurableSink {
             .into_iter()
             .map(|ms| i64_to_u64("occurred_at_ms", ms))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(airc_core::HistoryCount::of_newest(times))
+        Ok(airc_core::HistoryCount::of_newest(times).of_walk(floor.is_none()))
     }
+
+    /// Where a count of `range` stops reading: the cursor just below its newest
+    /// [`airc_core::HISTORY_COUNT_CAP`] rows, or `None` when the range holds no more than that.
+    /// Read from the order index alone (room, epoch, counter, event id): no row, header or kind is
+    /// looked at, so finding it costs the cap in index entries however long the range is.
+    async fn walk_floor(&self, range: HistoryRange<'_>) -> Result<Option<Cursor>, BusError> {
+        let below: Option<(i64, i64, uuid::Uuid)> = floor_row(range)
+            .into_tuple()
+            .one(&self.readers)
+            .await
+            .map_err(BusError::sink_source)?;
+        Ok(below.map(|(epoch, counter, event_id)| {
+            Cursor::new(
+                airc_bus::Seq::new(epoch as u64, counter as u64),
+                EventId(event_id),
+            )
+        }))
+    }
+}
+
+/// The row just below the newest [`airc_core::HISTORY_COUNT_CAP`] rows of `range`'s cursor span, its
+/// cursor columns only: every kind and header counts as a row read, so neither is filtered here.
+fn floor_row(range: HistoryRange<'_>) -> sea_orm::Select<bus_event::Entity> {
+    tip_row(range.channel)
+        .filter(crate::cursor_range::bus_after(range.after))
+        .filter(crate::cursor_range::bus_through(range.through))
+        .offset(airc_core::HISTORY_COUNT_CAP)
+        .limit(1)
 }
 
 /// `channel`'s newest cursor, its columns only.

@@ -26,6 +26,28 @@ async fn summarize(
 use crate::integrations::claude::CLAUDE;
 use crate::integrations::codex::hook::CODEX;
 
+// what this catches: Codex's review of airc#1774. A count of none among the newest rows of a
+// range read only in part has no times; the line was dropped with it, so the reader was never
+// told older history exists. It is said; a count of none in a range read whole stays silent.
+#[test]
+fn a_partial_read_that_counted_none_still_says_older_history_exists() {
+    let summary = |more| airc_lib::HistorySummary {
+        counted: Some(airc_core::HistoryCount {
+            more,
+            ..airc_core::HistoryCount::default()
+        }),
+        addressed: Vec::new(),
+        more_addressed: 0,
+        addressed_complete: true,
+    };
+    let Some(line) = super::history_line(&summary(true)) else {
+        panic!("a partial read that counted none says nothing");
+    };
+    assert!(line.contains("older ones were not read"), "{line}");
+    assert!(line.contains("airc inbox --all --json"), "{line}");
+    assert_eq!(super::history_line(&summary(false)), None);
+}
+
 #[test]
 fn lease_renewals_do_not_bury_peer_messages_and_remain_in_raw_output() {
     let mut renewal = event(Body::Json(json!({"kind":"claim_heartbeat"})));

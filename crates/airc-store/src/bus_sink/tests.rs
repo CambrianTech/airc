@@ -907,6 +907,68 @@ async fn the_store_and_the_matcher_select_the_same_range() {
     }
 }
 
+// what this catches: a count that reads a whole room for one number. Its cap bounded the rows
+// MATCHED, so a filter matching few rows walked every row of the range (the M5 daemon,
+// 2026-12-28: 14 counts over a 241,630-row room took 3.7 to 23.0 s against a 5 s agent hook, and
+// the hook that never finished never acknowledged, so the next prompt counted again). The count
+// reads the newest cap rows of its range and says "more" for whatever lies below them.
+#[tokio::test]
+async fn a_count_reads_only_the_newest_rows_its_cap_allows() {
+    let cap = airc_core::HISTORY_COUNT_CAP;
+    let sink = SqliteDurableSink::in_memory().await.unwrap();
+    let ch = RoomId::from_u128(0x71c);
+    // 2,500 rows, a message every 100th: 25 messages in all, 10 of them in the newest 999.
+    let rows: Vec<Envelope> = (1..=2_500)
+        .map(|n| {
+            let kind = if n % 100 == 0 {
+                Kind::Message
+            } else {
+                Kind::Event
+            };
+            durable_kind_at(ch, kind, 1, n)
+        })
+        .collect();
+    for batch in rows.chunks(100) {
+        sink.append_batch(&batch.iter().collect::<Vec<_>>())
+            .await
+            .unwrap();
+    }
+    let tip = rows[rows.len() - 1].cursor();
+    let messages: &[Kind] = &[Kind::Message];
+    let whole = HistoryRange::from_start(ch, tip).of_kinds(Some(messages));
+    let counted = sink
+        .count_matching(whole, &airc_core::HeaderFilter::Any, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        (counted.count, counted.more),
+        (10, true),
+        "the messages among the newest {cap} rows, and more below them"
+    );
+    assert_eq!(
+        sink.walk_floor(whole).await.unwrap(),
+        Some(rows[rows.len() - 1 - cap as usize].cursor()),
+        "the floor is the row just below the newest {cap}"
+    );
+    // A range no longer than the cap is read whole and says what it holds.
+    let short = HistoryRange::new(ch, rows[1_999].cursor(), tip).of_kinds(Some(messages));
+    let counted = sink
+        .count_matching(short, &airc_core::HeaderFilter::Any, None)
+        .await
+        .unwrap();
+    assert_eq!((counted.count, counted.more), (5, false));
+    assert_eq!(sink.walk_floor(short).await.unwrap(), None);
+    // The floor comes from the order index alone: no row of the table is read to find it.
+    let built = sea_orm::QueryTrait::build(&floor_row(whole), sea_orm::DbBackend::Sqlite);
+    let plan = crate::sqlite_only::query_plan(&sink.readers, built)
+        .await
+        .unwrap();
+    assert!(
+        plan.iter().any(|step| step.contains("COVERING INDEX")),
+        "{plan:?}"
+    );
+}
+
 // what this catches: a tip read that fetches the newest row, payload and all, for a cursor its
 // index already holds. Every attach and every count asks for a room's tip.
 #[tokio::test]

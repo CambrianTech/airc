@@ -11,6 +11,10 @@ use serde::{Deserialize, Serialize};
 /// reader as a number, and past this one "999+" tells it as much as the exact figure, so no
 /// store walks a range longer than this to answer (Joel, 2026-11-01: every read is bounded;
 /// recency is the common path).
+/// It bounds the rows READ, not only the rows matched: a store counts within the newest
+/// `HISTORY_COUNT_CAP` rows of the range. Bounding only the matches let a filter that matches
+/// few rows walk a whole room for one number (the M5 daemon, 2026-12-28: 14 counts over a
+/// 241,630-row room took 3.7 to 23.0 s each against a 5 s agent hook).
 pub const HISTORY_COUNT_CAP: u64 = 999;
 
 /// Matching events in a range, and the original times of the oldest and newest counted.
@@ -57,6 +61,22 @@ impl HistoryCount {
             count = count.with_event(ms);
         }
         count
+    }
+
+    /// The same count, of a range the store read only the newest [`HISTORY_COUNT_CAP`] rows of
+    /// (`walked_whole` false): older rows were never looked at, so it says "more".
+    pub fn of_walk(self, walked_whole: bool) -> HistoryCount {
+        HistoryCount {
+            more: self.more || !walked_whole,
+            ..self
+        }
+    }
+
+    /// Whether this count tells a reader nothing: no match, in a range read whole. A zero
+    /// from a range read only in part is not nothing: a match may lie below what was read,
+    /// and a reader told nothing would settle past it unseen (Codex's review of airc#1774).
+    pub fn says_nothing(&self) -> bool {
+        self.count == 0 && !self.more
     }
 
     /// Count one event at `occurred_at_ms` into this range.
@@ -107,6 +127,13 @@ mod tests {
         assert_eq!(past.count, HISTORY_COUNT_CAP);
         assert!(past.more);
         assert_eq!(past.newest_ms, Some(HISTORY_COUNT_CAP + 4));
+        // A range read only in part says "more" whatever it counted; one read whole says what it is.
+        assert!(HistoryCount::of_newest([7]).of_walk(false).more);
+        assert!(!HistoryCount::of_newest([7]).of_walk(true).more);
+        // No match among the rows read is nothing only when the range was read whole.
+        let none = HistoryCount::of_newest([]);
+        assert!(none.of_walk(true).says_nothing());
+        assert!(!none.of_walk(false).says_nothing());
         let under = HistoryCount::of_newest([7, 3]);
         assert_eq!(
             (under.count, under.more, under.oldest_ms),
