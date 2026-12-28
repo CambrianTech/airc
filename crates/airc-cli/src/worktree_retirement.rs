@@ -91,16 +91,17 @@ pub(crate) enum Proof {
     Unworked,
 }
 
-/// Who asks for a retirement: it decides what may be taken.
+/// How far a retirement pass may reach: it decides what may be taken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Asked {
-    /// The daemon on its own (the steward, a merge). Only a finished card's checkout: a claim
-    /// released on another node says nothing about a tool still running in the checkout
-    /// here, and nothing excludes one (Codex's review of airc#1775).
-    Unattended,
-    /// The operator's own `airc work cleanup --force`, run when they know nobody is in the
-    /// checkouts (a node stopped): an unheld card's unworked checkout too.
-    Operator,
+    /// Finished cards only: the daemon on its own (the steward, a merge) and a plain
+    /// `airc work cleanup --force`. A claim released on another node says nothing about a
+    /// tool still running in the checkout here, and nothing excludes one (Codex's review of
+    /// airc#1775).
+    FinishedOnly,
+    /// `airc work cleanup --force --include-unheld`, typed by an operator who knows nobody
+    /// is in the checkouts (a node stopped): an unheld card's unworked checkout too.
+    IncludeUnheld,
 }
 
 impl Proof {
@@ -109,8 +110,8 @@ impl Proof {
     pub(crate) fn of(checkout_use: airc_work::CheckoutUse, asked: Asked) -> Option<Self> {
         match (checkout_use, asked) {
             (airc_work::CheckoutUse::Finished, _) => Some(Self::Pushed),
-            (airc_work::CheckoutUse::Unheld, Asked::Operator) => Some(Self::Unworked),
-            (airc_work::CheckoutUse::Unheld, Asked::Unattended)
+            (airc_work::CheckoutUse::Unheld, Asked::IncludeUnheld) => Some(Self::Unworked),
+            (airc_work::CheckoutUse::Unheld, Asked::FinishedOnly)
             | (airc_work::CheckoutUse::Held, _) => None,
         }
     }

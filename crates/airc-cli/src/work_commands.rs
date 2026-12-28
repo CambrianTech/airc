@@ -696,7 +696,7 @@ pub(crate) async fn cleanup_card_worktree(
             &resolve_worktree_path(&parent),
             &root,
             held,
-            Asked::Unattended,
+            Asked::FinishedOnly,
         )
         .await?;
         if let Some(retained) = outcome.retained_branch {
@@ -920,14 +920,27 @@ pub async fn run_cleanup(
     home: &Path,
     dry_run: bool,
     force: bool,
+    reach: Asked,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let airc = crate::commands::attached_airc(home).await?;
-    cleanup(&airc, Cleanup::Manual { dry_run, force }).await
+    cleanup(
+        &airc,
+        Cleanup::Manual {
+            dry_run,
+            force,
+            reach,
+        },
+    )
+    .await
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum Cleanup {
-    Manual { dry_run: bool, force: bool },
+    Manual {
+        dry_run: bool,
+        force: bool,
+        reach: Asked,
+    },
     Reconcile,
 }
 
@@ -941,11 +954,11 @@ impl Cleanup {
         }
     }
 
-    /// Who this pass answers to: the operator who typed it, or nobody.
+    /// How far this pass reaches: what the operator typed, or finished cards only.
     fn asked(self) -> Asked {
         match self {
-            Self::Manual { .. } => Asked::Operator,
-            Self::Reconcile => Asked::Unattended,
+            Self::Manual { reach, .. } => reach,
+            Self::Reconcile => Asked::FinishedOnly,
         }
     }
 }
@@ -1053,7 +1066,7 @@ pub(crate) async fn cleanup(
     let mut classifications =
         scan_checkouts(lease_root.clone(), cards, mode, classify_worktree_path).await?;
     let (dry_run, force) = match mode {
-        Cleanup::Manual { dry_run, force } => (dry_run, force),
+        Cleanup::Manual { dry_run, force, .. } => (dry_run, force),
         Cleanup::Reconcile => (false, true),
     };
     // Sort: Removable first (most actionable), then KeepActive, then
@@ -1097,6 +1110,14 @@ pub(crate) async fn cleanup(
     }
     println!();
 
+    // What this pass reaches is removable; an unheld checkout it was not asked for stays listed.
+    if mode.asked() == Asked::IncludeUnheld {
+        for c in &mut classifications {
+            if c.disposition == Disposition::RemovableUnheld {
+                c.disposition = Disposition::Removable;
+            }
+        }
+    }
     let removable: Vec<&WorktreeClassification> = classifications
         .iter()
         .filter(|c| matches!(c.disposition, Disposition::Removable))
@@ -1193,6 +1214,9 @@ pub(crate) enum Disposition {
     SkipNotGit,
     /// Clean detached checkout: retain until an explicit branch owner is established.
     SkipDetached,
+    /// Clean, unworked checkout of a card nobody holds: removed only by
+    /// `--force --include-unheld`, since nothing excludes a tool still running in it.
+    RemovableUnheld,
     /// Nobody holds the card, but the checkout has commits of its own: a later claim would
     /// start again from the base without them, so it stays.
     SkipOwnCommits,
@@ -1248,6 +1272,7 @@ impl Disposition {
             Disposition::SkipNotGit => 3,
             Disposition::SkipDetached => 6,
             Disposition::SkipOwnCommits => 7,
+            Disposition::RemovableUnheld => 8,
             Disposition::SkipUnknownCard => 4,
             Disposition::SkipAmbiguousCard => 5,
         }
@@ -1261,6 +1286,7 @@ impl Disposition {
             Disposition::SkipNotGit => "SkipNotGit",
             Disposition::SkipDetached => "SkipDetached",
             Disposition::SkipOwnCommits => "SkipOwnCommits",
+            Disposition::RemovableUnheld => "RemovableUnheld",
             Disposition::SkipUnknownCard => "SkipUnknownCard",
             Disposition::SkipAmbiguousCard => "SkipAmbiguousCard",
         }
@@ -1275,6 +1301,9 @@ impl Disposition {
             Disposition::SkipDetached => "  detached HEAD; checkout retained",
             Disposition::SkipOwnCommits => {
                 "  nobody holds the card; checkout has commits of its own"
+            }
+            Disposition::RemovableUnheld => {
+                "  nobody holds the card, no commit of its own  (would remove on --force --include-unheld)"
             }
             Disposition::SkipUnknownCard => "  no matching card on board",
             Disposition::SkipAmbiguousCard => "  short id matches more than one card",
@@ -1312,7 +1341,10 @@ pub(crate) fn classify_worktree_path(
     let effective = resolve_worktree_path(path);
     let dirty_status = probe_dirty_status_at(&effective);
     let mut disposition = classify_worktree(checkout_use, &dirty_status);
-    if disposition == Disposition::Removable {
+    if matches!(
+        disposition,
+        Disposition::Removable | Disposition::RemovableUnheld
+    ) {
         disposition = match crate::worktree_retirement::attached_branch(&effective) {
             Ok(Some(_)) => disposition,
             Ok(None) => Disposition::SkipDetached,
@@ -1321,8 +1353,7 @@ pub(crate) fn classify_worktree_path(
     }
     // The same proof retirement asks of an unheld card's checkout, so a dry run says what a
     // real one would do.
-    if disposition == Disposition::Removable
-        && checkout_use == Some(CheckoutUse::Unheld)
+    if disposition == Disposition::RemovableUnheld
         && crate::worktree_retirement::unworked(&effective).is_err()
     {
         disposition = Disposition::SkipOwnCommits;
@@ -1342,7 +1373,8 @@ pub(crate) fn classify_worktree(
     }
     match checkout_use {
         None => Disposition::SkipUnknownCard,
-        Some(CheckoutUse::Finished | CheckoutUse::Unheld) => Disposition::Removable,
+        Some(CheckoutUse::Finished) => Disposition::Removable,
+        Some(CheckoutUse::Unheld) => Disposition::RemovableUnheld,
         Some(CheckoutUse::Held) => Disposition::KeepActive,
     }
 }
@@ -2574,9 +2606,9 @@ mod tests {
     // what this catches: the M5, 2026-12-28. Checkouts were retired only for Merged or Closed
     // cards, so 112 clean checkouts of Open cards and 97 of lapsed claims stayed for good.
     #[test]
-    fn classifier_unheld_clean_removes_and_held_keeps() {
+    fn classifier_names_an_unheld_clean_checkout_apart_and_keeps_a_held_one() {
         let d = classify_worktree(Some(CheckoutUse::Unheld), &DirtyStatus::Clean);
-        assert_eq!(d, Disposition::Removable);
+        assert_eq!(d, Disposition::RemovableUnheld);
         let d = classify_worktree(Some(CheckoutUse::Held), &DirtyStatus::Clean);
         assert_eq!(d, Disposition::KeepActive);
         let d = classify_worktree(Some(CheckoutUse::Unheld), &DirtyStatus::Dirty);
@@ -3285,6 +3317,7 @@ mod tests {
         let manual = Cleanup::Manual {
             dry_run: true,
             force: false,
+            reach: Asked::FinishedOnly,
         };
         assert!(manual.needs_probe(None));
         assert!(manual.needs_probe(Some(CheckoutUse::Held)));
@@ -3296,11 +3329,11 @@ mod tests {
     #[test]
     fn only_the_operator_takes_an_unheld_cards_checkout() {
         assert_eq!(
-            Proof::of(CheckoutUse::Unheld, Asked::Operator),
+            Proof::of(CheckoutUse::Unheld, Asked::IncludeUnheld),
             Some(Proof::Unworked)
         );
-        assert_eq!(Proof::of(CheckoutUse::Unheld, Asked::Unattended), None);
-        for asked in [Asked::Operator, Asked::Unattended] {
+        assert_eq!(Proof::of(CheckoutUse::Unheld, Asked::FinishedOnly), None);
+        for asked in [Asked::IncludeUnheld, Asked::FinishedOnly] {
             assert_eq!(Proof::of(CheckoutUse::Finished, asked), Some(Proof::Pushed));
             assert_eq!(Proof::of(CheckoutUse::Held, asked), None);
         }
