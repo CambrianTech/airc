@@ -1,10 +1,10 @@
 //! The daemon keeps its own card checkouts healthy, continuously, with no one asking.
 //!
 //! A card's checkout is cache of what git already holds, kept only while someone can be working
-//! in it (`WorkCard::checkout_use_at`). It is retired when the card becomes terminal (Merged or
+//! in it (`WorkCard::checkout_use`). It is retired when the card becomes terminal (Merged or
 //! Closed) or is let go (its claim released, the card back to Open) on any node, not only on the
-//! node that did it; a claim whose lease lapsed is found at the start reconciliation. Retirement
-//! proves nothing unsaved or unpushed is in the checkout, or keeps it. History: on the M5, 438 checkouts (185 GB) had piled up by 2026-11-27,
+//! node that did it. Retirement proves nothing unsaved or unpushed is in the checkout, and for a
+//! card that was only let go, that no commit in it is the card's own; or it keeps it. History: on the M5, 438 checkouts (185 GB) had piled up by 2026-11-27,
 //! many for cards merged elsewhere, and nothing but a manual `airc work cleanup --force` would
 //! ever look at them. The steward hears every card's state from every peer as typed work events
 //! and retires through the same guarded path a state change on this node takes

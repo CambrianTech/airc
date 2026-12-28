@@ -30,6 +30,7 @@ impl Swept {
                 Disposition::KeepActive => "active card",
                 Disposition::SkipDirty => "local work",
                 Disposition::SkipDetached => "detached",
+                Disposition::SkipOwnCommits => "own commits",
                 Disposition::SkipUnknownCard => "unknown card",
                 Disposition::SkipAmbiguousCard => "ambiguous card",
             };
@@ -86,6 +87,7 @@ mod tests {
             SkipDirty,
             SkipNotGit,
             SkipDetached,
+            SkipOwnCommits,
             SkipUnknownCard,
             SkipAmbiguousCard,
         ];
@@ -99,8 +101,8 @@ mod tests {
         *swept.kept.entry("ignored files").or_default() += 1;
         assert_eq!(
             swept.to_string(),
-            "swept: removed 1, failed 0, unjudged 1, branches kept 0, checkouts kept 7 (active card 2, ambiguous card 1, \
-             detached 1, ignored files 1, local work 1, unknown card 1)"
+            "swept: removed 1, failed 0, unjudged 1, branches kept 0, checkouts kept 8 (active card 2, ambiguous card 1, \
+             detached 1, ignored files 1, local work 1, own commits 1, unknown card 1)"
         );
         assert_eq!(
             Swept::default().to_string(),

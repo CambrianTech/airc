@@ -736,25 +736,24 @@ async fn retire_under_lifecycle(
             }
         },
     };
-    let now = now_ms();
-    let unheld = airc
+    let proof = airc
         .work_boards_in_subscribed_rooms()
         .await
         .map_err(|error| format!("the board could not be read: {error}"))?
         .iter()
         .flat_map(|board| board.snapshot().cards)
         .find(|card| card.card_id == card_id)
-        .is_some_and(|card| card.checkout_use_at(now) != CheckoutUse::Held);
-    if !unheld {
+        .and_then(|card| crate::worktree_retirement::Proof::of(card.checkout_use()));
+    let Some(proof) = proof else {
         return Err(NotRetired::kept(
             "active card",
             format!("{card_id} is held on the board, or no longer on it; retained"),
         ));
-    }
+    };
     // Blocking git and directory removal run on the blocking pool, never the daemon's runtime
     // (Cormac on #1694); the lifecycle lock above is held until it returns.
     let (path, root) = (path.to_path_buf(), root.to_path_buf());
-    tokio::task::spawn_blocking(move || crate::worktree_retirement::retire(&path, &root))
+    tokio::task::spawn_blocking(move || crate::worktree_retirement::retire(&path, &root, proof))
         .await
         .map_err(|error| format!("retirement did not finish: {error}"))?
 }
@@ -949,7 +948,6 @@ async fn scan_checkouts(
     tokio::task::spawn_blocking(move || {
         let lease_root = root;
         let index = WorktreeCards::new(&cards);
-        let now = now_ms();
         // Collect classifications. Pure-function classifier lives below so
         // every disposition gets a unit test.
         let mut classifications: Vec<WorktreeClassification> = Vec::new();
@@ -972,7 +970,7 @@ async fn scan_checkouts(
                 WorktreeCard::NoCard | WorktreeCard::Ambiguous => None,
             };
             let card_state = card.as_ref().map(|c| c.state);
-            let checkout_use = card.as_ref().map(|c| c.checkout_use_at(now));
+            let checkout_use = card.as_ref().map(|c| c.checkout_use());
             if !mode.needs_probe(checkout_use) {
                 continue;
             }
@@ -1175,6 +1173,9 @@ pub(crate) enum Disposition {
     SkipNotGit,
     /// Clean detached checkout: retain until an explicit branch owner is established.
     SkipDetached,
+    /// Nobody holds the card, but the checkout has commits of its own: a later claim would
+    /// start again from the base without them, so it stays.
+    SkipOwnCommits,
     /// No card matches the worktree's short id. Orphan — surface but
     /// don't touch; could be from a deleted card or a different scope.
     SkipUnknownCard,
@@ -1226,6 +1227,7 @@ impl Disposition {
             Disposition::SkipDirty => 2,
             Disposition::SkipNotGit => 3,
             Disposition::SkipDetached => 6,
+            Disposition::SkipOwnCommits => 7,
             Disposition::SkipUnknownCard => 4,
             Disposition::SkipAmbiguousCard => 5,
         }
@@ -1238,6 +1240,7 @@ impl Disposition {
             Disposition::SkipDirty => "SkipDirty",
             Disposition::SkipNotGit => "SkipNotGit",
             Disposition::SkipDetached => "SkipDetached",
+            Disposition::SkipOwnCommits => "SkipOwnCommits",
             Disposition::SkipUnknownCard => "SkipUnknownCard",
             Disposition::SkipAmbiguousCard => "SkipAmbiguousCard",
         }
@@ -1250,6 +1253,9 @@ impl Disposition {
             Disposition::SkipDirty => "  uncommitted or unpushed work",
             Disposition::SkipNotGit => "  not a git worktree",
             Disposition::SkipDetached => "  detached HEAD; checkout retained",
+            Disposition::SkipOwnCommits => {
+                "  nobody holds the card; checkout has commits of its own"
+            }
             Disposition::SkipUnknownCard => "  no matching card on board",
             Disposition::SkipAmbiguousCard => "  short id matches more than one card",
         }
@@ -1292,6 +1298,14 @@ pub(crate) fn classify_worktree_path(
             Ok(None) => Disposition::SkipDetached,
             Err(_) => Disposition::SkipNotGit,
         };
+    }
+    // The same proof retirement asks of an unheld card's checkout, so a dry run says what a
+    // real one would do.
+    if disposition == Disposition::Removable
+        && checkout_use == Some(CheckoutUse::Unheld)
+        && crate::worktree_retirement::unworked(&effective).is_err()
+    {
+        disposition = Disposition::SkipOwnCommits;
     }
     (effective, dirty_status, disposition)
 }
@@ -3256,26 +3270,23 @@ mod tests {
         assert!(manual.needs_probe(Some(CheckoutUse::Held)));
     }
 
-    // what this catches: a checkout kept because its card is merely not finished. Nobody holds
-    // an Open card or one whose lease lapsed; a live claim, a claim with no recorded lease and
-    // a card in review are held, whatever the clock says.
+    // what this catches: a checkout kept because its card is merely not finished (nobody holds
+    // an Open card), or one retired under a claim: a lapsed lease does not show its holder left
+    // the directory (Codex's review of airc#1775), so every claimed state is held.
     #[test]
-    fn a_checkout_is_held_only_while_someone_can_be_working_in_it() {
-        let at = |state, lease| make_card(state, None, None, lease).checkout_use_at(100);
-        assert_eq!(at(CardState::Merged, None), CheckoutUse::Finished);
-        assert_eq!(at(CardState::Closed, Some(500)), CheckoutUse::Finished);
-        assert_eq!(at(CardState::Open, None), CheckoutUse::Unheld);
-        for state in [CardState::Claimed, CardState::InProgress] {
-            assert_eq!(
-                at(state, Some(100)),
-                CheckoutUse::Unheld,
-                "lapsed {state:?}"
-            );
-            assert_eq!(at(state, Some(101)), CheckoutUse::Held, "live {state:?}");
-            assert_eq!(at(state, None), CheckoutUse::Held, "no lease {state:?}");
-        }
-        for state in [CardState::Review, CardState::Blocked] {
-            assert_eq!(at(state, Some(1)), CheckoutUse::Held, "{state:?}");
+    fn a_checkout_is_unheld_only_when_its_card_is_open() {
+        let of = |state, lease| make_card(state, None, None, lease).checkout_use();
+        assert_eq!(of(CardState::Merged, None), CheckoutUse::Finished);
+        assert_eq!(of(CardState::Closed, Some(500)), CheckoutUse::Finished);
+        assert_eq!(of(CardState::Open, None), CheckoutUse::Unheld);
+        for state in [
+            CardState::Claimed,
+            CardState::InProgress,
+            CardState::Review,
+            CardState::Blocked,
+        ] {
+            assert_eq!(of(state, Some(1)), CheckoutUse::Held, "lapsed {state:?}");
+            assert_eq!(of(state, None), CheckoutUse::Held, "no lease {state:?}");
         }
     }
 
@@ -3326,12 +3337,7 @@ mod tests {
         let states: Vec<_> = rows.iter().filter_map(|row| row.card_state).collect();
         assert_eq!(
             states,
-            [
-                CardState::Closed,
-                CardState::Merged,
-                CardState::Open,
-                CardState::Claimed
-            ]
+            [CardState::Closed, CardState::Merged, CardState::Open]
         );
     }
 

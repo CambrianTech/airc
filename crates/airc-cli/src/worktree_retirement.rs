@@ -80,10 +80,57 @@ pub(crate) fn attached_branch(path: &Path) -> Result<Option<String>, String> {
     Ok(Some(branch.to_owned()))
 }
 
-/// Caller must establish terminal card ownership. This function checks the
+/// What a retirement must prove about the commits a checkout holds, by what its card says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Proof {
+    /// A finished card: every commit is pushed. The branch goes; a recovery ref keeps it.
+    Pushed,
+    /// A card nobody holds: the checkout has no commit of its own, so a later claim starting
+    /// again from the base has lost nothing (a claim resumes pushed work only through a pull
+    /// request: Codex's review of airc#1775).
+    Unworked,
+}
+
+impl Proof {
+    /// The proof for a card's checkout; `None` when someone can be working in it.
+    pub(crate) fn of(checkout_use: airc_work::CheckoutUse) -> Option<Self> {
+        match checkout_use {
+            airc_work::CheckoutUse::Finished => Some(Self::Pushed),
+            airc_work::CheckoutUse::Unheld => Some(Self::Unworked),
+            airc_work::CheckoutUse::Held => None,
+        }
+    }
+}
+
+/// The branches work is integrated into: never a card's own, and what "no commit of its own"
+/// is measured against.
+const INTEGRATION_BRANCHES: [&str; 3] = ["main", "master", "canary"];
+
+/// HEAD is reachable from an integration branch as this checkout last fetched it: no commit
+/// here is the card's own. A branch that moved on since only makes the proof harder to give.
+pub(crate) fn unworked(path: &Path) -> Result<(), NotRetired> {
+    let reached = INTEGRATION_BRANCHES.iter().any(|branch| {
+        let remote = format!("refs/remotes/origin/{branch}");
+        // Exit 1 (not an ancestor) and a missing ref both leave it unproven: it is kept.
+        git(path, &["merge-base", "--is-ancestor", "HEAD", &remote]).is_ok()
+    });
+    if reached {
+        return Ok(());
+    }
+    Err(NotRetired::kept(
+        "own commits",
+        "nobody holds the card, but the checkout has commits of its own; retained",
+    ))
+}
+
+/// Caller must establish from the card what may be removed (`proof`). This function checks the
 /// filesystem again immediately before removing anything. A recovery ref keeps
 /// the exact history available even after a squash merge removes the remote ref.
-pub(crate) fn retire(path: &Path, managed_root: &Path) -> Result<Retirement, NotRetired> {
+pub(crate) fn retire(
+    path: &Path,
+    managed_root: &Path,
+    proof: Proof,
+) -> Result<Retirement, NotRetired> {
     let root = managed_root.canonicalize().map_err(|e| e.to_string())?;
     let path = path.canonicalize().map_err(|e| e.to_string())?;
     if path == root || !path.starts_with(&root) {
@@ -94,8 +141,8 @@ pub(crate) fn retire(path: &Path, managed_root: &Path) -> Result<Retirement, Not
     }
     let mirrors = root.parent().map(|airc| airc.join("mirrors"));
     match Checkout::of(&path, mirrors.as_deref())? {
-        Checkout::Worktree => retire_worktree(&path),
-        Checkout::CardClone { mirror } => retire_card_clone(&path, &mirror),
+        Checkout::Worktree => retire_worktree(&path, proof),
+        Checkout::CardClone { mirror } => retire_card_clone(&path, &mirror, proof),
     }
 }
 
@@ -154,10 +201,10 @@ impl Checkout {
 
 /// The proofs every shape keeps before anything is removed: a card branch, nothing uncommitted
 /// or unpushed, no ignored files. Returns the branch and the HEAD they were proven at.
-fn proven_terminal(path: &Path) -> Result<(String, String), NotRetired> {
+fn proven_terminal(path: &Path, proof: Proof) -> Result<(String, String), NotRetired> {
     let branch = attached_branch(path)?
         .ok_or_else(|| NotRetired::kept("detached", "detached HEAD; checkout retained"))?;
-    if matches!(branch.as_str(), "main" | "master" | "canary") {
+    if INTEGRATION_BRANCHES.contains(&branch.as_str()) {
         return Err(NotRetired::kept(
             "integration branch",
             format!("refusing integration branch {branch}"),
@@ -193,6 +240,9 @@ fn proven_terminal(path: &Path) -> Result<(String, String), NotRetired> {
         ));
     }
     scope_authored_nothing(path)?;
+    if proof == Proof::Unworked {
+        unworked(path)?;
+    }
     let head = git(path, &["rev-parse", "HEAD"])?;
     Ok((branch, head))
 }
@@ -233,8 +283,8 @@ const SCOPE_STORE: &str = "events.sqlite";
 
 /// A card clone: its recovery ref is written into the mirror its objects come from, then the
 /// clone (a directory that is only this card's) is removed. Proven again just before removal.
-fn retire_card_clone(path: &Path, mirror: &Path) -> Result<Retirement, NotRetired> {
-    let (branch, head) = proven_terminal(path)?;
+fn retire_card_clone(path: &Path, mirror: &Path, proof: Proof) -> Result<Retirement, NotRetired> {
+    let (branch, head) = proven_terminal(path, proof)?;
     let recovery = format!("refs/airc/retired/{branch}/{head}");
     git(
         path,
@@ -247,7 +297,7 @@ fn retire_card_clone(path: &Path, mirror: &Path) -> Result<Retirement, NotRetire
         ],
     )?;
     release_submodules(path)?;
-    if proven_terminal(path)? != (branch.clone(), head) {
+    if proven_terminal(path, proof)? != (branch.clone(), head) {
         return Err(NotRetired::kept(
             "in use",
             "branch or HEAD changed during retirement; checkout retained",
@@ -263,9 +313,9 @@ fn retire_card_clone(path: &Path, mirror: &Path) -> Result<Retirement, NotRetire
     })
 }
 
-fn retire_worktree(path: &Path) -> Result<Retirement, NotRetired> {
+fn retire_worktree(path: &Path, proof: Proof) -> Result<Retirement, NotRetired> {
     let path = path.to_path_buf();
-    let (branch, head) = proven_terminal(&path)?;
+    let (branch, head) = proven_terminal(&path, proof)?;
     let common = git(
         &path,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -683,7 +733,7 @@ mod tests {
     fn retires_a_pushed_card_clone_and_keeps_its_recovery_ref_in_the_mirror() {
         let (f, clone, mirror) = card_clone();
         let head = git(&clone, &["rev-parse", "HEAD"]).unwrap();
-        retire(&clone, &f.root).unwrap();
+        retire(&clone, &f.root, Proof::Pushed).unwrap();
         assert!(!clone.exists());
         // The mirror's next refresh keeps it (Cormac: a plain --prune deleted every one).
         airc_lib::work_worktree::refresh_mirror(&mirror).unwrap();
@@ -710,7 +760,9 @@ mod tests {
             &["commit", "--allow-empty", "-q", "-m", "not pushed"],
         )
         .unwrap();
-        let refused = retire(&clone, &f.root).unwrap_err().to_string();
+        let refused = retire(&clone, &f.root, Proof::Pushed)
+            .unwrap_err()
+            .to_string();
         assert!(refused.contains("unpushed"), "{refused}");
         assert!(clone.exists());
     }
@@ -718,7 +770,7 @@ mod tests {
     fn retires_branch_and_preserves_exact_recovery_commit() {
         let f = Fixture::new();
         let head = git(&f.tree, &["rev-parse", "HEAD"]).unwrap();
-        retire(&f.tree, &f.root).unwrap();
+        retire(&f.tree, &f.root, Proof::Pushed).unwrap();
         assert!(!f.tree.exists());
         assert!(git(
             &f.repo,
@@ -737,6 +789,53 @@ mod tests {
             head
         );
     }
+    // what this catches: the M5, 2026-12-28: 84 clean checkouts of Open cards held no commit of
+    // their own and stayed for good. A checkout at its base is retired for a card nobody holds.
+    #[test]
+    fn an_unheld_cards_unworked_checkout_is_retired() {
+        let f = Fixture::new();
+        retire(&f.tree, &f.root, Proof::Unworked).unwrap();
+        assert!(!f.tree.exists());
+    }
+
+    // what this catches: Codex's review of airc#1775. A later claim resumes pushed work only
+    // through a pull request, so retiring an unheld card's checkout that holds a commit of its
+    // own, even a pushed one, would start her again from the base. It is kept, untouched; the
+    // same checkout of a finished card is retired.
+    #[test]
+    fn an_unheld_cards_checkout_with_a_commit_of_its_own_is_kept() {
+        let f = Fixture::new();
+        git(
+            &f.tree,
+            &["commit", "--allow-empty", "-q", "-m", "her work"],
+        )
+        .unwrap();
+        let head = git(&f.tree, &["rev-parse", "HEAD"]).unwrap();
+        // Pushed: her branch's upstream holds this commit.
+        git(
+            &f.repo,
+            &["update-ref", "refs/remotes/origin/aabbccdd/fix", &head],
+        )
+        .unwrap();
+        for (key, value) in [
+            ("branch.aabbccdd/fix.remote", "."),
+            (
+                "branch.aabbccdd/fix.merge",
+                "refs/remotes/origin/aabbccdd/fix",
+            ),
+        ] {
+            git(&f.repo, &["config", key, value]).unwrap();
+        }
+        let kept = retire(&f.tree, &f.root, Proof::Unworked)
+            .unwrap_err()
+            .to_string();
+        assert!(kept.contains("commits of its own"), "{kept}");
+        assert!(f.tree.exists());
+        assert_eq!(git(&f.tree, &["rev-parse", "HEAD"]).unwrap(), head);
+        retire(&f.tree, &f.root, Proof::Pushed).unwrap();
+        assert!(!f.tree.exists());
+    }
+
     #[test]
     fn retains_squash_branch_without_upstream_and_keeps_original_history() {
         let f = Fixture::new();
@@ -752,7 +851,7 @@ mod tests {
         )
         .unwrap();
         assert_ne!(original, git(&f.repo, &["rev-parse", "HEAD"]).unwrap());
-        let outcome = retire(&f.tree, &f.root).unwrap();
+        let outcome = retire(&f.tree, &f.root, Proof::Pushed).unwrap();
         let retained = outcome.retained_branch.unwrap();
         assert!(
             retained.contains("branch aabbccdd/fix retained"),
@@ -786,7 +885,7 @@ mod tests {
             Some(airc_work::CheckoutUse::Finished),
         );
         assert_eq!(disposition, crate::work_commands::Disposition::SkipDetached);
-        assert!(retire(&f.tree, &f.root)
+        assert!(retire(&f.tree, &f.root, Proof::Pushed)
             .unwrap_err()
             .to_string()
             .contains("detached HEAD"));
@@ -867,7 +966,7 @@ mod tests {
         with_submodule(&f);
         // merged, as a retired card's branch is, so the branch itself retires too
         git(&f.repo, &["merge", "--ff-only", "aabbccdd/fix"]).unwrap();
-        retire(&f.tree, &f.root).unwrap();
+        retire(&f.tree, &f.root, Proof::Pushed).unwrap();
         assert!(!f.tree.exists());
         assert!(git(
             &f.repo,
@@ -930,7 +1029,7 @@ mod tests {
                 _ => {}
             }
             git(&f.repo, &["merge", "--ff-only", "aabbccdd/fix"]).unwrap();
-            let result = retire(&f.tree, &f.root);
+            let result = retire(&f.tree, &f.root, Proof::Pushed);
             if case == "clean" {
                 result.unwrap();
                 assert!(!f.tree.exists());
@@ -975,7 +1074,9 @@ mod tests {
         .unwrap();
         git(&child, &["checkout", "--quiet", "--detach", &recorded]).unwrap();
         assert!(git(&f.tree, &["status", "--porcelain"]).unwrap().is_empty());
-        let error = retire(&f.tree, &f.root).unwrap_err().to_string();
+        let error = retire(&f.tree, &f.root, Proof::Pushed)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("found nowhere else"), "{error}");
         assert!(child.join(".git").exists());
         assert!(git(
@@ -1011,7 +1112,9 @@ mod tests {
         git(&child, &["checkout", "--quiet", "--detach", &recorded]).unwrap();
         let repo = git(&child, &["rev-parse", "--absolute-git-dir"]).unwrap();
         git(&f.tree, &["submodule", "deinit", "child"]).unwrap();
-        let error = retire(&f.tree, &f.root).unwrap_err().to_string();
+        let error = retire(&f.tree, &f.root, Proof::Pushed)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("unexamined"), "{error}");
         assert!(
             Path::new(&repo).join("HEAD").is_file(),
@@ -1058,7 +1161,7 @@ mod tests {
         )
         .unwrap();
         git(&f.repo, &["merge", "--ff-only", "aabbccdd/fix"]).unwrap();
-        retire(&f.tree, &f.root).unwrap();
+        retire(&f.tree, &f.root, Proof::Pushed).unwrap();
         assert!(!f.tree.exists());
     }
 
@@ -1089,7 +1192,9 @@ mod tests {
         git(&child, &["checkout", "--quiet", "--detach", &recorded]).unwrap();
         git(&child, &["reflog", "expire", "--expire=now", "--all"]).unwrap();
         git(&f.repo, &["merge", "--ff-only", "aabbccdd/fix"]).unwrap();
-        let error = retire(&f.tree, &f.root).unwrap_err().to_string();
+        let error = retire(&f.tree, &f.root, Proof::Pushed)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("found nowhere else"), "{error}");
         assert!(child.join(".git").exists());
     }
@@ -1134,7 +1239,9 @@ mod tests {
             git(&child, &["checkout", "--quiet", "--detach", &recorded]).unwrap();
             git(&child, &["reflog", "expire", "--expire=now", "--all"]).unwrap();
             git(&f.repo, &["merge", "--ff-only", "aabbccdd/fix"]).unwrap();
-            let error = retire(&f.tree, &f.root).unwrap_err().to_string();
+            let error = retire(&f.tree, &f.root, Proof::Pushed)
+                .unwrap_err()
+                .to_string();
             assert!(
                 error.contains("tags its origin does not hold"),
                 "{case}: {error}"
@@ -1168,7 +1275,9 @@ mod tests {
         .unwrap();
         git(&child, &["checkout", "--quiet", "--detach", &recorded]).unwrap();
         assert!(git(&f.tree, &["status", "--porcelain"]).unwrap().is_empty());
-        let error = retire(&f.tree, &f.root).unwrap_err().to_string();
+        let error = retire(&f.tree, &f.root, Proof::Pushed)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("found nowhere else"), "{error}");
         assert!(child.join(".git").exists());
     }
@@ -1185,7 +1294,9 @@ mod tests {
         std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
         std::fs::write(&exclude, "artifact\n").unwrap();
         std::fs::write(child.join("artifact"), "valuable").unwrap();
-        let error = retire(&f.tree, &f.root).unwrap_err().to_string();
+        let error = retire(&f.tree, &f.root, Proof::Pushed)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("ignored files"), "{error}");
         assert!(child.join("artifact").is_file());
     }
@@ -1213,7 +1324,9 @@ mod tests {
             .unwrap();
         std::fs::write(f.tree.join(".airc/identity.key"), "key").unwrap();
         std::fs::write(f.tree.join("artifact"), "valuable").unwrap();
-        let error = retire(&f.tree, &f.root).unwrap_err().to_string();
+        let error = retire(&f.tree, &f.root, Proof::Pushed)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("ignored files"), "{error}");
         std::fs::remove_file(f.tree.join("artifact")).unwrap();
         // what this catches (Cormac, #1721): a scope's store is the only copy of what was
@@ -1239,7 +1352,9 @@ mod tests {
             .unwrap();
         drop(opened);
         drop(runtime);
-        let error = retire(&f.tree, &f.root).unwrap_err().to_string();
+        let error = retire(&f.tree, &f.root, Proof::Pushed)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("holds events"), "{error}");
         assert!(store.exists());
     }
@@ -1266,7 +1381,7 @@ mod tests {
         );
         drop(runtime);
         std::fs::write(f.tree.join(".airc/identity.key"), "key").unwrap();
-        retire(&f.tree, &f.root).unwrap();
+        retire(&f.tree, &f.root, Proof::Pushed).unwrap();
         assert!(!f.tree.exists());
     }
 
@@ -1285,7 +1400,7 @@ mod tests {
             ],
         )
         .unwrap();
-        assert!(retire(&f.tree, &f.root).is_err());
+        assert!(retire(&f.tree, &f.root, Proof::Pushed).is_err());
         assert!(f.tree.exists());
         assert!(other.exists());
     }
@@ -1308,7 +1423,7 @@ mod tests {
                 }
                 _ => unreachable!(),
             }
-            assert!(retire(&f.tree, &f.root).is_err(), "{case}");
+            assert!(retire(&f.tree, &f.root, Proof::Pushed).is_err(), "{case}");
             assert!(f.tree.exists());
             assert!(git(
                 &f.repo,
@@ -1317,7 +1432,7 @@ mod tests {
             .is_ok());
         }
         let f = Fixture::new();
-        assert!(retire(&f.repo, f.repo.parent().unwrap()).is_err());
+        assert!(retire(&f.repo, f.repo.parent().unwrap(), Proof::Pushed).is_err());
     }
 
     // what this catches (b8945f5c): a checkout kept on purpose failing the whole pass, or a broken one passing as kept.
@@ -1327,7 +1442,7 @@ mod tests {
         std::fs::write(f.repo.join(".git/info/exclude"), "*.log\n").unwrap();
         std::fs::write(f.tree.join("mine.log"), "hers").unwrap();
         assert!(matches!(
-            retire(&f.tree, &f.root),
+            retire(&f.tree, &f.root, Proof::Pushed),
             Err(NotRetired::Kept {
                 why: "ignored files",
                 ..
@@ -1335,7 +1450,7 @@ mod tests {
         ));
         std::fs::write(f.tree.join(".git"), "gitdir: /nowhere").unwrap();
         assert!(matches!(
-            retire(&f.tree, &f.root),
+            retire(&f.tree, &f.root, Proof::Pushed),
             Err(NotRetired::Failed(_))
         ));
         assert!(f.tree.join("mine.log").exists());
