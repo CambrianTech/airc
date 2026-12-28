@@ -45,19 +45,34 @@ pub(super) fn pushed_work(
     pull_request: Option<&PullRequestRef>,
     base: &str,
 ) -> Result<Option<Resumed>, String> {
-    let advertised = advertised(spec, pull_request.filter(|pr| pr.repo == *spec.repo))?;
-    match advertised.is_empty() {
-        true => Ok(None),
-        false => latest(spec.clone_path, advertised, base),
-    }
+    let asked = Asked::of(spec, pull_request.filter(|pr| pr.repo == *spec.repo));
+    let seen = asked.refs()?;
+    latest(&asked, seen, base)
 }
 
-/// The one of `advertised` that holds all the others `base` lacks.
-fn latest(repo: &Path, advertised: Vec<Pushed>, base: &str) -> Result<Option<Resumed>, String> {
+/// The one of the heads in `seen` that holds all the others `base` lacks.
+fn latest(asked: &Asked<'_>, seen: Vec<Ref>, base: &str) -> Result<Option<Resumed>, String> {
+    let repo = asked.spec.clone_path;
+    let advertised = asked.heads(&seen)?;
+    if advertised.is_empty() {
+        return Ok(None);
+    }
     let mut fetch = vec!["fetch", "--quiet", "--no-tags", "origin"];
     fetch.extend(advertised.iter().map(|pushed| pushed.from.as_str()));
     git_in(repo, &fetch)?;
-    unmoved(repo, &advertised)?;
+    // Everything asked is asked again, not only what was chosen: a head set aside as another's equal may have moved since,
+    // and one may have appeared. Having the object proves nothing: an old head this clone already had would pass.
+    let now = asked.refs()?;
+    if now != seen {
+        let moved = seen.iter().find(|was| !now.contains(was));
+        return Err(match moved {
+            Some(was) => format!(
+                "{} moved from {} while it was read; claim again",
+                was.name, was.at
+            ),
+            None => "a head appeared on origin while its work was read; claim again".to_owned(),
+        });
+    }
     // In a shallow clone "not contained" can mean only that the history is missing.
     complete_card_history(repo)?;
     let mut ahead = Vec::new();
@@ -108,78 +123,100 @@ fn latest(repo: &Path, advertised: Vec<Pushed>, base: &str) -> Result<Option<Res
     }
 }
 
-/// Origin still holds every head it advertised, asked again after the fetch. Having the object proves nothing: an old
-/// head this clone already had would pass, be resumed, and be recorded as what origin holds.
-fn unmoved(repo: &Path, advertised: &[Pushed]) -> Result<(), String> {
-    let mut ask = vec!["ls-remote", "origin"];
-    ask.extend(advertised.iter().map(|pushed| pushed.from.as_str()));
-    let listed = git_in(repo, &ask)?;
-    let now: Vec<(&str, &str)> = listed
-        .lines()
-        .filter_map(|line| line.split_once('\t'))
-        .collect();
-    for pushed in advertised {
-        if !now.contains(&(pushed.head.as_str(), pushed.from.as_str())) {
-            return Err(format!(
-                "{} moved from {} while it was read; claim again",
-                pushed.from, pushed.head
-            ));
-        }
-    }
-    Ok(())
+/// One ref as origin says it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Ref {
+    name: String,
+    at: String,
 }
 
-/// Every head origin has for the card now, its own branches first.
-fn advertised(
-    spec: &WorktreeSpec<'_>,
-    pull_request: Option<&PullRequestRef>,
-) -> Result<Vec<Pushed>, String> {
-    // By id, not by name: retitling a card changes the rest of its branch.
-    let own = format!("refs/heads/{}/", short_id(spec.card_id));
-    let own_pattern = format!("{own}*");
-    let linked = pull_request.map(|pr| {
-        (
-            format!("refs/pull/{}/head", pr.number),
-            format!("refs/heads/{}", pr.head),
-        )
-    });
-    let mut ask = vec!["ls-remote", "origin", own_pattern.as_str()];
-    if let Some((pull, branch)) = &linked {
-        ask.extend([pull.as_str(), branch.as_str()]);
-    }
-    let listed = git_in(spec.clone_path, &ask)?;
-    let refs: Vec<(&str, &str)> = listed
-        .lines()
-        .filter_map(|line| line.split_once('\t'))
-        .collect();
-    let mut found: Vec<Pushed> = refs
-        .iter()
-        .filter(|(_, name)| name.starts_with(&own))
-        .map(|(head, name)| Pushed {
-            from: (*name).to_owned(),
-            branch: name.trim_start_matches("refs/heads/").to_owned(),
-            head: (*head).to_owned(),
-        })
-        .collect();
-    if let Some((pull, branch)) = linked {
-        let at = |wanted: &str| refs.iter().find(|(_, name)| *name == wanted);
-        let (head, _) = at(&pull).ok_or_else(|| format!("origin advertises no {pull}"))?;
-        // A fork's PR, or a deleted branch, leaves no branch here to continue. A branch of that name with another
-        // head is someone else's, so the card's own branch takes the PR's head.
-        let from_branch = at(&branch).is_some_and(|(branch_head, _)| branch_head == head);
-        // Only the same commit is the same work. One name at two heads is both, for containment to settle or refuse.
-        if !found.iter().any(|pushed| pushed.head == *head) {
-            found.push(Pushed {
-                branch: match from_branch {
-                    true => branch.trim_start_matches("refs/heads/").to_owned(),
-                    false => spec.branch.to_owned(),
-                },
-                from: if from_branch { branch } else { pull },
-                head: (*head).to_owned(),
-            });
+/// What origin is asked of one card: every branch of its own, and its linked PR's head and branch.
+struct Asked<'a> {
+    spec: &'a WorktreeSpec<'a>,
+    /// The start of its branches' names. By id, not by title: retitling a card changes the rest.
+    own: String,
+    /// Its PR's head, and the branch the PR says it is from.
+    linked: Option<(String, String)>,
+}
+
+impl<'a> Asked<'a> {
+    fn of(spec: &'a WorktreeSpec<'a>, pull_request: Option<&PullRequestRef>) -> Self {
+        Self {
+            spec,
+            own: format!("refs/heads/{}/", short_id(spec.card_id)),
+            linked: pull_request.map(|pr| {
+                (
+                    format!("refs/pull/{}/head", pr.number),
+                    format!("refs/heads/{}", pr.head),
+                )
+            }),
         }
     }
-    Ok(found)
+
+    /// What origin holds of it now, in one answer.
+    fn refs(&self) -> Result<Vec<Ref>, String> {
+        let own = format!("{}*", self.own);
+        let mut ask = vec!["ls-remote", "origin", own.as_str()];
+        if let Some((pull, branch)) = &self.linked {
+            ask.extend([pull.as_str(), branch.as_str()]);
+        }
+        let is_asked = |name: &str| {
+            name.starts_with(&self.own)
+                || self
+                    .linked
+                    .as_ref()
+                    .is_some_and(|(pull, branch)| name == pull || name == branch)
+        };
+        Ok(git_in(self.spec.clone_path, &ask)?
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .filter(|(_, name)| is_asked(name))
+            .map(|(at, name)| Ref {
+                name: name.to_owned(),
+                at: at.to_owned(),
+            })
+            .collect())
+    }
+
+    /// Every head in `refs` that is the card's work, its own branches first.
+    fn heads(&self, refs: &[Ref]) -> Result<Vec<Pushed>, String> {
+        let mut found: Vec<Pushed> = refs
+            .iter()
+            .filter(|found| found.name.starts_with(&self.own))
+            .map(|found| Pushed {
+                from: found.name.clone(),
+                branch: found.name.trim_start_matches("refs/heads/").to_owned(),
+                head: found.at.clone(),
+            })
+            .collect();
+        if let Some((pull, branch)) = &self.linked {
+            let at = |wanted: &str| {
+                refs.iter()
+                    .find(|found| found.name == wanted)
+                    .map(|found| found.at.as_str())
+            };
+            let head = at(pull).ok_or_else(|| format!("origin advertises no {pull}"))?;
+            // A fork's PR, or a deleted branch, leaves no branch here to continue. A branch of that name with another
+            // head is someone else's, so the card's own branch takes the PR's head.
+            let from_branch = at(branch) == Some(head);
+            // Only the same commit is the same work. One name at two heads is both, for containment to settle or refuse.
+            if !found.iter().any(|pushed| pushed.head == head) {
+                found.push(Pushed {
+                    branch: match from_branch {
+                        true => branch.trim_start_matches("refs/heads/").to_owned(),
+                        false => self.spec.branch.to_owned(),
+                    },
+                    from: if from_branch {
+                        branch.clone()
+                    } else {
+                        pull.clone()
+                    },
+                    head: head.to_owned(),
+                });
+            }
+        }
+        Ok(found)
+    }
 }
 
 /// Whether everything `head` reaches is reached by `whole`.

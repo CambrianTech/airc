@@ -334,32 +334,46 @@ fn a_pr_head_that_differs_from_its_branch_is_never_dropped() {
     );
 }
 
-// what this catches (Codex on #1773): a head that moved after it was listed resumed at the old commit because this clone
-// already had it, and origin's branch then recorded as being there.
+// what this catches (Codex on #1773): work that moved while it was read resumed at its old commit because this clone
+// already had it. Moved forward or forced; the PR alone, when it began equal to the card's branch and so was set aside; and
+// a branch of the card's that appeared.
 #[test]
-fn a_head_that_moves_while_it_is_read_is_refused_even_when_its_old_commit_is_here() {
-    for forced in [false, true] {
+fn work_that_moves_while_it_is_read_is_refused_whatever_moved() {
+    let branch = "refs/heads/b27687f9/fix";
+    for (from_old, to) in [
+        (true, "+refs/heads/b27687f9/fix"),
+        (false, "+refs/heads/b27687f9/fix"),
+        (true, "+refs/pull/7/head"),
+        (false, "+refs/pull/7/head"),
+        (true, "refs/heads/b27687f9/another"),
+    ] {
         let nodes = nodes();
-        let old = nodes.push("main", "old", "refs/heads/b27687f9/fix");
+        let old = nodes.push("main", "old", branch);
         git(
-            &nodes.there,
-            &["fetch", "-q", "origin", "refs/heads/b27687f9/fix"],
+            &nodes.here,
+            &["push", "-q", "origin", &format!("{old}:refs/pull/7/head")],
         );
+        git(&nodes.there, &["fetch", "-q", "origin", branch]);
+        let pr = nodes.pr("b27687f9/fix");
         let spec = WorktreeSpec {
             card_id: card(),
             repo: &nodes.repo,
             clone_path: &nodes.there,
             branch: "b27687f9/fix",
-            start: Start::PushedWork { pull_request: None },
+            start: Start::PushedWork {
+                pull_request: Some(&pr),
+            },
         };
-        let listed = super::advertised(&spec, None).expect("test: listed");
-        let from = if forced { "main" } else { old.as_str() };
-        nodes.push(from, "moved", "+refs/heads/b27687f9/fix");
-        let base = git(&nodes.there, &["rev-parse", "origin/main"]);
-        let refused = super::latest(&nodes.there, listed, &base).expect_err("test: it moved");
-        assert!(
-            refused.contains("claim again") && refused.contains(&old),
-            "{refused}"
+        let asked = super::Asked::of(&spec, Some(&pr));
+        let seen = asked.refs().expect("test: listed");
+        assert_eq!(
+            asked.heads(&seen).expect("test: heads").len(),
+            1,
+            "one commit is one work"
         );
+        nodes.push(if from_old { old.as_str() } else { "main" }, "moved", to);
+        let base = git(&nodes.there, &["rev-parse", "origin/main"]);
+        let refused = super::latest(&asked, seen, &base).expect_err("test: it moved");
+        assert!(refused.contains("claim again"), "{to}: {refused}");
     }
 }

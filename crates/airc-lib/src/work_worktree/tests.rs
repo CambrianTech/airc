@@ -26,10 +26,9 @@ fn the_lifecycle_lock_is_exclusive_per_full_card_id() {
             "same prefix, different card: free"
         );
         drop(held);
-        assert!(
-            try_lifecycle_lock(a).unwrap().is_some(),
-            "released: free again"
-        );
+        // Waited for, as a claim does, never asked for at once: a git that another test starts in this moment holds a copy
+        // of every open file until it has started, this lock's among them.
+        drop(lifecycle_lock(a).expect("released: the next to wait has it"));
         let locks = tmp.path().join(LEASE_ZONE_RELATIVE).join(".locks");
         assert!(
             locks.join(format!("{a}.lock")).exists(),
