@@ -191,11 +191,13 @@ async fn backlog_is_counted_once_and_settles_when_searched() {
         .await
         .unwrap()
         .unwrap();
-    // The hidden event (5000) is routed out by its header: the newest counted is 4999.
+    // The hidden event (5000) is routed out by its header: the newest counted is 4999. It is
+    // still one of the newest `cap` rows the count reads, so one fewer is counted: the cap
+    // bounds the rows read, and no older row is read to make the number up.
     let routed = routed.counted.unwrap();
     assert_eq!(
         (routed.count, routed.more, routed.newest_ms),
-        (cap, true, Some(4999)),
+        (cap - 1, true, Some(4999)),
         "header-routed out of the count"
     );
     drop(initial); // output failed: the summary stays due
