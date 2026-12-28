@@ -91,7 +91,7 @@ fn a_card_clone_owns_its_git_and_borrows_only_from_a_precious_mirror() {
             repo: &repo,
             clone_path: &mirror,
             branch,
-            start_point: Some("refs/heads/canary"),
+            start: crate::work_worktree::Start::At("refs/heads/canary"),
         };
         let path = ensure_card_clone(&spec)
             .expect("card clone is created")
@@ -240,7 +240,7 @@ fn a_held_linked_worktree_migrates_only_when_nothing_can_be_lost() {
                 repo: &repo,
                 clone_path: &source,
                 branch,
-                start_point: Some("origin/canary"),
+                start: crate::work_worktree::Start::At("origin/canary"),
             };
             let path = ensure_worktree(&spec).unwrap().path().to_path_buf();
             assert!(is_linked_worktree(&path));
@@ -265,7 +265,7 @@ fn a_held_linked_worktree_migrates_only_when_nothing_can_be_lost() {
                 repo: &repo,
                 clone_path: &mirror,
                 branch,
-                start_point: None,
+                start: crate::work_worktree::Start::Base,
             })
             .unwrap()
         };
@@ -418,7 +418,7 @@ fn a_card_clone_borrows_its_submodule_objects_from_the_submodules_mirror() {
                 repo: &repo,
                 clone_path: &mirror,
                 branch: "327e9b3e/sub",
-                start_point: Some("refs/heads/canary"),
+                start: crate::work_worktree::Start::At("refs/heads/canary"),
             })
             .expect("card clone")
             .path()
@@ -620,7 +620,7 @@ fn an_unanchored_card_clone_is_reallocated_only_when_nothing_in_it_is_unpublishe
                 repo: &repo,
                 clone_path: &mirror,
                 branch: "7f824214/work",
-                start_point: None,
+                start: crate::work_worktree::Start::Base,
             })
         };
         // A card clone made before allocation evidence existed: the same tree, its two refs gone.

@@ -126,7 +126,7 @@ mod tests {
                 repo: &repo,
                 clone_path: &source,
                 branch: "card/recovery",
-                start_point: Some("refs/heads/main"),
+                start: super::super::Start::At("refs/heads/main"),
             };
             let WorktreeOutcome::Migrated { retired, .. } = ensure_card_clone(&spec).unwrap()
             else {
@@ -168,7 +168,7 @@ mod tests {
                 repo: &repo,
                 clone_path: root.path(),
                 branch: "card/fix",
-                start_point: None,
+                start: super::super::Start::Base,
             });
             assert!(result.unwrap_err().contains("incomplete"));
             assert_eq!(

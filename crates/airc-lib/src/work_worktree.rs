@@ -47,12 +47,14 @@ mod allocation;
 mod clone_staging;
 mod default_ref;
 mod history;
+mod resume;
 mod unanchored;
 
 pub use allocation::{
     allocation_evidence, decode_allocation_evidence, AllocationEvidence, ALLOCATION_REF,
 };
 pub use history::complete_card_history;
+pub use resume::Start;
 
 /// Read only the recorded creation base. Legacy worktrees have no anchor: callers
 /// must ask for an explicit base rather than infer one from HEAD or a remote.
@@ -151,6 +153,11 @@ pub fn try_lifecycle_lock(card_id: WorkCardId) -> Result<Option<WorktreeLifecycl
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorktreeOutcome {
     Created(PathBuf),
+    /// Made at the work already pushed for the card, `from` the ref on origin that held it.
+    Resumed {
+        path: PathBuf,
+        from: String,
+    },
     Reused(PathBuf),
     /// A held linked worktree (the pre-d166e4f2 shape) was replaced by a card clone on the
     /// same branch and HEAD; the old tree was moved aside, whole, to `retired`.
@@ -171,6 +178,7 @@ impl WorktreeOutcome {
         match self {
             WorktreeOutcome::Created(p)
             | WorktreeOutcome::Reused(p)
+            | WorktreeOutcome::Resumed { path: p, .. }
             | WorktreeOutcome::Migrated { path: p, .. }
             | WorktreeOutcome::Reallocated { path: p, .. } => p,
         }
@@ -188,23 +196,29 @@ pub struct WorktreeSpec<'a> {
     pub clone_path: &'a Path,
     /// Branch to create for the work.
     pub branch: &'a str,
-    /// Branch/commit the new branch starts from (e.g. `origin/canary`).
-    /// `None` resolves the configured repository integration branch's remote ref.
-    /// Otherwise use the remote's recorded symbolic default (`origin/HEAD`).
-    pub start_point: Option<&'a str>,
+    /// What the new checkout starts from.
+    pub start: Start<'a>,
 }
 
-/// The commit a new card checkout starts from, resolved ONCE in the source clone: the
-/// integration base the evidence records, the ref it came from, and the immutable sha.
+/// Where a new card checkout starts, resolved ONCE in the source clone.
+struct Allocation {
+    integration_base: Option<String>,
+    start_ref: String,
+    /// The immutable creation anchor: what the card's work is measured from.
+    base: String,
+    /// The pushed work it resumes; without any, the checkout starts at `base` on the branch asked for.
+    resumed: Option<resume::Resumed>,
+}
+
 /// Shared by [`ensure_worktree`] and [`ensure_card_clone`], so both allocate from the same
 /// base by the same rule.
-fn resolve_allocation(spec: &WorktreeSpec<'_>) -> Result<(Option<String>, String, String), String> {
+fn resolve_allocation(spec: &WorktreeSpec<'_>) -> Result<Allocation, String> {
     // Resolve once before creation and give Git the immutable object, so a branch
     // moving concurrently cannot make the recorded base differ from the new tree.
     let mut integration_base = crate::work_repository::configured_base_branch(spec.repo);
-    let start_ref = match spec.start_point {
-        Some(explicit) => explicit.to_owned(),
-        None => match integration_base.as_deref() {
+    let start_ref = match spec.start {
+        Start::At(explicit) => explicit.to_owned(),
+        Start::Base | Start::PushedWork { .. } => match integration_base.as_deref() {
             Some(base) => format!("refs/remotes/origin/{base}"),
             None => {
                 let remote_default = default_ref::origin_default(spec.clone_path)?;
@@ -219,7 +233,7 @@ fn resolve_allocation(spec: &WorktreeSpec<'_>) -> Result<(Option<String>, String
             }
         },
     };
-    if spec.start_point.is_none() {
+    if !matches!(spec.start, Start::At(_)) {
         use airc_work::local_git::{CommandGitRunner, GitCommandRunner};
         let branch = integration_base
             .as_deref()
@@ -232,7 +246,26 @@ fn resolve_allocation(spec: &WorktreeSpec<'_>) -> Result<(Option<String>, String
             .map_err(|e| format!("refresh integration base before allocation: {e}"))?;
     }
     let base = resolve_commit(spec.clone_path, &start_ref)?;
-    Ok((integration_base, start_ref, base))
+    let resumed = match spec.start {
+        Start::PushedWork { pull_request } => resume::pushed_work(spec, pull_request, &base)?,
+        Start::Base | Start::At(_) => None,
+    };
+    Ok(match resumed {
+        // Measured from where the work left the base, never from the head it resumes at: a
+        // submission is the diff from this anchor.
+        Some(resumed) => Allocation {
+            integration_base,
+            start_ref: resumed.from.clone(),
+            base: resumed.anchor.clone(),
+            resumed: Some(resumed),
+        },
+        None => Allocation {
+            integration_base,
+            start_ref,
+            base,
+            resumed: None,
+        },
+    })
 }
 
 /// Create the card's worktree, or report that it already exists.
@@ -251,12 +284,25 @@ pub fn ensure_worktree(spec: &WorktreeSpec<'_>) -> Result<WorktreeOutcome, Strin
     std::fs::create_dir_all(root)
         .map_err(|e| format!("create lease zone {}: {e}", root.display()))?;
 
-    let (integration_base, start_ref, base) = resolve_allocation(spec)?;
+    let Allocation {
+        integration_base,
+        start_ref,
+        base,
+        resumed,
+    } = resolve_allocation(spec)?;
+    let (flag, branch, head) = match &resumed {
+        Some(resumed) => (
+            resumed.branch_flag(spec.clone_path)?,
+            resumed.branch.as_str(),
+            &resumed.head,
+        ),
+        None => ("-b", spec.branch, &base),
+    };
     let mut cmd = airc_core::process::background("git");
     cmd.current_dir(spec.clone_path)
-        .args(["worktree", "add", "-b", spec.branch])
+        .args(["worktree", "add", flag, branch])
         .arg(path.as_os_str())
-        .arg(&base);
+        .arg(head);
     let out = cmd
         .output()
         .map_err(|e| format!("spawn git worktree add: {e}"))?;
@@ -271,14 +317,28 @@ pub fn ensure_worktree(spec: &WorktreeSpec<'_>) -> Result<WorktreeOutcome, Strin
     // Record before submodule initialization, whose failure leaves the tree reusable.
     let evidence = AllocationEvidence {
         repo: spec.repo.clone(),
-        requested_branch: spec.branch.to_owned(),
+        requested_branch: branch.to_owned(),
         integration_base,
         start_ref,
-        creation_sha: base.clone(),
+        creation_sha: base,
     };
     allocation::record(&path, &evidence)?;
+    if let Some(resumed) = &resumed {
+        resumed.track(&path)?;
+    }
     init_submodules(&path)?;
-    Ok(WorktreeOutcome::Created(path))
+    Ok(made(path, resumed))
+}
+
+/// The outcome of a checkout newly made at `path`.
+fn made(path: PathBuf, resumed: Option<resume::Resumed>) -> WorktreeOutcome {
+    match resumed {
+        Some(resumed) => WorktreeOutcome::Resumed {
+            path,
+            from: resumed.from,
+        },
+        None => WorktreeOutcome::Created(path),
+    }
 }
 
 /// Where this node's mirror of `repo` lives: `~/.airc/mirrors/<owner>/<repo>.git`. A pure
@@ -520,7 +580,16 @@ pub fn ensure_card_clone(spec: &WorktreeSpec<'_>) -> Result<WorktreeOutcome, Str
         .ok_or_else(|| format!("checkout path {} has no parent", path.display()))?;
     std::fs::create_dir_all(root)
         .map_err(|e| format!("create lease zone {}: {e}", root.display()))?;
-    let (integration_base, start_ref, base) = resolve_allocation(spec)?;
+    let Allocation {
+        integration_base,
+        start_ref,
+        base,
+        resumed,
+    } = resolve_allocation(spec)?;
+    let (branch, head) = match &resumed {
+        Some(resumed) => (resumed.branch.as_str(), &resumed.head),
+        None => (spec.branch, &base),
+    };
     let origin = git_in(spec.clone_path, &["remote", "get-url", "origin"])?;
     let mirror_str = spec.clone_path.to_string_lossy().to_string();
     let staging = clone_staging::Staging::new(root, spec.card_id)?;
@@ -547,10 +616,13 @@ pub fn ensure_card_clone(spec: &WorktreeSpec<'_>) -> Result<WorktreeOutcome, Str
         clone_bound,
     )?;
     git_in(staged, &["remote", "set-url", "origin", &origin])?;
-    git_in(staged, &["checkout", "--quiet", "-b", spec.branch, &base])?;
+    git_in(staged, &["checkout", "--quiet", "-b", branch, head])?;
+    if let Some(resumed) = &resumed {
+        resumed.track(staged)?;
+    }
     let evidence = AllocationEvidence {
         repo: spec.repo.clone(),
-        requested_branch: spec.branch.to_owned(),
+        requested_branch: branch.to_owned(),
         integration_base,
         start_ref,
         creation_sha: base,
@@ -564,7 +636,7 @@ pub fn ensure_card_clone(spec: &WorktreeSpec<'_>) -> Result<WorktreeOutcome, Str
     staging.publish(&path)?;
     match retired_unanchored {
         Some(retired) => Ok(WorktreeOutcome::Reallocated { path, retired }),
-        None => Ok(WorktreeOutcome::Created(path)),
+        None => Ok(made(path, resumed)),
     }
 }
 
