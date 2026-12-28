@@ -718,7 +718,14 @@ if($PrepareArtifact){
                 lifecycle.record_operator_stop().unwrap();
             }
             drop(lifecycle);
-            std::fs::copy(original, &current).unwrap();
+            // A fresh file moved into place, never bytes written over `current`: the previous
+            // case executed it, and its restored owner may still be exiting from it. macOS
+            // kills a process started from an executable that was rewritten in place while
+            // mapped (the updater then exits with no code: the failure this test showed on
+            // macOS runners, always in a case that follows one with a running owner).
+            let arriving = current.with_extension("arriving");
+            std::fs::copy(original, &arriving).unwrap();
+            std::fs::rename(&arriving, &current).unwrap();
             let ready = temp.path().join(format!(
                 "rollback-owner-{running}-{stop_during_prepare}-{}",
                 args.len()
@@ -766,7 +773,7 @@ if($PrepareArtifact){
             let receipt = format!(
                 "running={running} stop_during_prepare={stop_during_prepare} args={args:?}\nupdater_pid={updater_pid} previous_fixture_pid={:?} exit={:?}\ncurrent={}\nprevious_fixture_exit={previous_exit:?}\n",
                 previous_owner.as_ref().map(|owner| owner.child.id()),
-                result.status.code(), current.display()
+                result.status, current.display()
             );
             std::fs::write(temp.path().join("last-update.txt"), &receipt).unwrap();
             for (name, bytes) in [
