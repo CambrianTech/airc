@@ -187,8 +187,9 @@ pub enum WorkAction {
     /// WIP outranks hygiene.
     Cleanup {
         /// Explicit dry-run flag. Default behaviour even without it,
-        /// but useful in scripts so the intent is loud.
-        #[arg(long)]
+        /// but useful in scripts so the intent is loud. Refused beside
+        /// `--force`: a pass that says dry run never removes.
+        #[arg(long, conflicts_with = "force")]
         dry_run: bool,
         /// Actually `git worktree remove` everything classified as
         /// Removable. Dirty / unknown / locked worktrees are still
@@ -716,6 +717,36 @@ impl WorkArgs {
                 )
                 .await
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    fn parses(args: &[&str]) -> bool {
+        let line = ["airc", "work", "cleanup"].iter().chain(args).copied();
+        crate::cli::Cli::try_parse_from(line).is_ok()
+    }
+
+    // what this catches: Codex's review of airc#1775. `--dry-run --force` parsed and cleanup
+    // branched on `force` alone, so a pass that said dry run removed checkouts; with
+    // `--include-unheld` that reached Open cards. Also: `--include-unheld` without `--force`.
+    #[test]
+    fn a_cleanup_that_says_dry_run_cannot_also_force() {
+        assert!(!parses(&["--dry-run", "--force"]));
+        assert!(!parses(&["--dry-run", "--force", "--include-unheld"]));
+        assert!(!parses(&["--include-unheld"]));
+        for accepted in [
+            &[][..],
+            &["--dry-run"],
+            &["--force"],
+            &["--force", "--include-unheld"],
+            // No `--force`, so nothing is removed: the preview of what the flag would take.
+            &["--dry-run", "--include-unheld"],
+        ] {
+            assert!(parses(accepted), "{accepted:?}");
         }
     }
 }
