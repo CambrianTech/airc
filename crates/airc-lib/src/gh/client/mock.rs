@@ -5,8 +5,9 @@ use async_trait::async_trait;
 
 use super::{
     BranchCheckRollupArgs, GhCheck, GhClient, GhError, IssueCreateArgs, IssueCreated, IssueView,
-    IssueViewArgs, MergeReceipt, PrCommentArgs, PrCommented, PrCreateArgs, PrCreated, PrDiffArgs,
-    PrEditBaseArgs, PrForBranchArgs, PrMergeArgs, PrSummary, PrView, PrViewArgs,
+    IssueViewArgs, MergeReceipt, MergedPr, PrCommentArgs, PrCommented, PrCreateArgs, PrCreated,
+    PrDiffArgs, PrEditBaseArgs, PrForBranchArgs, PrMergeArgs, PrSummary, PrView, PrViewArgs,
+    PrsMergedArgs,
 };
 
 /// One verb's queued responses and the arguments it was called with, in order. All state is
@@ -62,6 +63,7 @@ pub struct MockGhClient {
     pr_comment: Canned<PrCommentArgs, PrCommented>,
     issue_create: Canned<IssueCreateArgs, IssueCreated>,
     pr_for_branch: Canned<PrForBranchArgs, Option<PrSummary>>,
+    prs_merged: Canned<PrsMergedArgs, Vec<MergedPr>>,
 }
 
 impl MockGhClient {
@@ -102,6 +104,9 @@ impl MockGhClient {
     }
     pub fn queue_pr_for_branch(&self, result: Result<Option<PrSummary>, GhError>) {
         self.pr_for_branch.queue(result);
+    }
+    pub fn queue_prs_merged(&self, result: Result<Vec<MergedPr>, GhError>) {
+        self.prs_merged.queue(result);
     }
 
     // --- call records ---
@@ -155,6 +160,9 @@ impl MockGhClient {
     pub fn received_pr_for_branch_calls(&self) -> Vec<PrForBranchArgs> {
         self.pr_for_branch.received()
     }
+    pub fn received_prs_merged_calls(&self) -> Vec<PrsMergedArgs> {
+        self.prs_merged.received()
+    }
 }
 
 /// Build the "no response queued" error so test failures name
@@ -201,6 +209,9 @@ impl GhClient for MockGhClient {
     }
     async fn pr_for_branch(&self, args: PrForBranchArgs) -> Result<Option<PrSummary>, GhError> {
         self.pr_for_branch.answer("pr_for_branch", args)
+    }
+    async fn prs_merged(&self, args: PrsMergedArgs) -> Result<Vec<MergedPr>, GhError> {
+        self.prs_merged.answer("prs_merged", args)
     }
 }
 

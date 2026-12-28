@@ -319,3 +319,65 @@ fn parse_check_runs_requires_complete_consistent_pages() {
     )
     .is_err());
 }
+
+// what this catches: one request per pull request (a board's pass spent the account's whole budget),
+// a repository name that could write its own GraphQL, and an answer read as "merged" or "not merged"
+// where GitHub said neither (a null alias, a missing repository, an error body).
+#[test]
+fn merged_pull_requests_are_one_document_and_only_reported_merges_come_back() {
+    let args = PrsMergedArgs {
+        repo: "octo/repo".to_string(),
+        numbers: vec![7, 8],
+    };
+    assert_eq!(
+        merged_prs_query(&args).expect("a document"),
+        "query { repository(owner: \"octo\", name: \"repo\") { \
+         p7: pullRequest(number: 7) { number merged mergedAt headRefOid } \
+         p8: pullRequest(number: 8) { number merged mergedAt headRefOid } } }"
+    );
+    for refused in [
+        "octo",
+        "/repo",
+        "octo/",
+        "oc\"to/repo",
+        "octo/re po",
+        "octo/repo) { x",
+    ] {
+        let args = PrsMergedArgs {
+            repo: refused.to_string(),
+            numbers: vec![1],
+        };
+        assert!(
+            merged_prs_query(&args).is_err(),
+            "{refused} must be refused"
+        );
+    }
+    let none = PrsMergedArgs {
+        repo: "octo/repo".to_string(),
+        numbers: Vec::new(),
+    };
+    assert!(
+        merged_prs_query(&none).is_err(),
+        "nothing to ask is not a document"
+    );
+
+    let answer = br#"{"data":{"repository":{
+        "p7":{"number":7,"merged":true,"mergedAt":"2026-12-28T20:26:00Z","headRefOid":"bbbb"},
+        "p8":{"number":8,"merged":false,"mergedAt":null,"headRefOid":"cccc"},
+        "p9":null}},
+        "errors":[{"message":"Could not resolve to a PullRequest with the number of 9."}]}"#;
+    assert_eq!(
+        parse_merged_prs(answer).expect("an answer"),
+        [MergedPr {
+            number: 7,
+            head_sha: "bbbb".to_string(),
+            merged_at_ms: parse_iso_timestamp_ms("2026-12-28T20:26:00Z").expect("a time"),
+        }]
+    );
+    for unknown in [
+        &br#"{"data":{"repository":null},"errors":[{"message":"Could not resolve to a Repository"}]}"#[..],
+        &br#"{"message":"Bad credentials"}"#[..],
+    ] {
+        assert!(parse_merged_prs(unknown).is_err(), "no repository in the answer is a failure");
+    }
+}

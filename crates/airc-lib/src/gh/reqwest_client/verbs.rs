@@ -206,4 +206,18 @@ impl GhClient for ReqwestGhClient {
             base: pull.base.r#ref,
         }))
     }
+
+    async fn prs_merged(&self, args: PrsMergedArgs) -> Result<Vec<MergedPr>, GhError> {
+        // POST /graphql: one document, one alias per pull request, one slot of the budget.
+        let query = merged_prs_query(&args)?;
+        let url = format!("{}/graphql", self.api_base);
+        let response = self
+            .send_authed(
+                reqwest::Method::POST,
+                &url,
+                Some(&GraphQlRequest { query: &query }),
+            )
+            .await?;
+        decode::<MergedAnswer>(response).await?.merged()
+    }
 }

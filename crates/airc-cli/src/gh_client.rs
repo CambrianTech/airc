@@ -33,6 +33,7 @@ pub use airc_lib::gh::client::{
     PrCommentArgs, PrCommented, PrCreateArgs, PrCreated, PrDiffArgs, PrEditBaseArgs,
     PrForBranchArgs, PrMergeArgs, PrSummary, PrView, PrViewArgs,
 };
+use airc_lib::gh::client::{merged_prs_query, parse_merged_prs, MergedPr, PrsMergedArgs};
 // parse_check_runs is only used inside merger's #[cfg(test)] block — accessed
 // via the airc_lib path there to avoid a "unused re-export" lint in non-test
 // builds. The shell impl above uses the same path directly.
@@ -280,6 +281,14 @@ impl GhClient for ShellGhClient {
             head_sha: pull.head_ref_oid,
             base: pull.base_ref_name,
         }))
+    }
+
+    async fn prs_merged(&self, args: PrsMergedArgs) -> Result<Vec<MergedPr>, GhError> {
+        // `gh api graphql` exits non-zero when any alias is refused (a number that names no pull
+        // request), so the whole answer is then a failure here: unknown for all, the safe side.
+        let query = format!("query={}", merged_prs_query(&args)?);
+        let stdout = self.run(None, &["api", "graphql", "-f", &query]).await?;
+        parse_merged_prs(&stdout)
     }
 }
 

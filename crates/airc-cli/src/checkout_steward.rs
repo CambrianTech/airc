@@ -84,6 +84,16 @@ pub(crate) async fn run(
 }
 
 async fn reconcile(airc: &Airc) {
+    // First the cards whose pull request was merged outside airc: settling one makes its checkout
+    // a finished card's, which the walk below then retires.
+    match crate::gh_backend::production_gh_client(airc_lib::gh::governor::GhClass::Beacon) {
+        Ok(gh) => {
+            if let Err(error) = merged_elsewhere::settle(airc, gh.as_ref()).await {
+                eprintln!("airc daemon: checkout steward could not settle cards merged outside airc: {error}");
+            }
+        }
+        Err(error) => eprintln!("airc daemon: checkout steward has no GitHub client, so cards merged outside airc stay in Review: {error}"),
+    }
     if let Err(error) =
         crate::work_commands::cleanup(airc, crate::work_commands::Cleanup::Reconcile).await
     {
@@ -96,6 +106,8 @@ async fn retire(airc: &Airc, card: airc_lib::WorkCardId) {
         eprintln!("airc daemon: checkout steward retained {card}'s checkout: {error}");
     }
 }
+
+mod merged_elsewhere;
 
 #[cfg(test)]
 mod tests {
