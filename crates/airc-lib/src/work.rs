@@ -174,6 +174,9 @@ pub struct MarkPullRequestMerged {
     pub card_id: WorkCardId,
     pub pull_request: airc_work::model::PullRequestRef,
     pub merged_at_ms: u64,
+    /// The submission a merge seen from outside was matched to; `None` when the caller merged the
+    /// pull request itself. Carried into the event, where the board's fold guards on it.
+    pub seen: Option<airc_work::event::SeenSubmission>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -796,6 +799,7 @@ impl Airc {
             pull_request: request.pull_request,
             merged_by: self.peer_id(),
             merged_at_ms: request.merged_at_ms,
+            seen: request.seen,
         });
         self.publish_work_event_in(room, &event).await?;
         Ok(())

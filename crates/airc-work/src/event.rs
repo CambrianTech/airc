@@ -554,6 +554,21 @@ pub struct PullRequestMerged {
     pub pull_request: PullRequestRef,
     pub merged_by: PeerId,
     pub merged_at_ms: u64,
+    /// Present when the publisher did not merge the pull request itself but saw it merged (on
+    /// GitHub's page, by a raw `gh pr merge`): the submission the merged commit was matched to.
+    /// The fold then applies the merge only while the card, as of this event, is still in Review
+    /// on this pull request with that latest submission, so a card resubmitted or relinked while
+    /// the publisher was asking is never settled on what it used to be (card 00d2fb63). Absent:
+    /// the publisher merged the pull request, and the event is applied as it always was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<SeenSubmission>,
+}
+
+/// The submission a merge seen from outside was matched to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeenSubmission {
+    pub submission_id: crate::SubmissionId,
+    pub head: GitObjectId,
 }
 
 /// A pull request merged on the board's approval of its card: the link it was approved under, the submission and

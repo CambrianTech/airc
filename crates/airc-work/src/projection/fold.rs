@@ -30,9 +30,10 @@ pub enum Unapplied {
     ReviewRequestRefused,
     /// A review the board refused; the refusal is recorded on the board.
     ReviewRefused,
-    /// A relink of a card already merged or closed, or an approved merge of a closed card.
+    /// A relink of a card already merged or closed, an approved merge of a closed card, or a merge seen from outside
+    /// of a card already merged or closed.
     Settled,
-    /// An approved merge of a link, submission or commit the card has moved past.
+    /// An approved merge, or a merge seen from outside, of a link, submission or commit the card has moved past.
     Superseded,
     /// An approved merge citing a review the board does not hold yet.
     MissingEvidence,

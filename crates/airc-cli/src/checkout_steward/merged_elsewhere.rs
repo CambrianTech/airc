@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 
 use airc_lib::gh::client::{GhClient, MergedPr, PrsMergedArgs};
 use airc_lib::Airc;
+use airc_work::event::SeenSubmission;
 use airc_work::model::{CardState, PullRequestRef, WorkCard};
 
 /// A card the board should show Merged.
@@ -22,15 +23,23 @@ struct Settled {
     card: airc_lib::WorkCardId,
     pull_request: PullRequestRef,
     merged_at_ms: u64,
+    /// The submission the merged commit was matched to. It travels in the merged event, and the
+    /// board's fold refuses the merge if the card has moved past it by then: the cards here were
+    /// read before GitHub was asked, and a card can be resubmitted or relinked meanwhile.
+    seen: SeenSubmission,
 }
 
-/// The pull request a Review card waits on, and the commit its latest submission ends at.
-fn waiting(card: &WorkCard) -> Option<(&PullRequestRef, &str)> {
+/// The pull request a Review card waits on, and its latest submission with the commit it ends at.
+fn waiting(card: &WorkCard) -> Option<(&PullRequestRef, SeenSubmission)> {
     if card.state != CardState::Review {
         return None;
     }
-    let head = card.latest_submission()?.head.commit()?;
-    Some((card.pull_request.as_ref()?, head.as_str()))
+    let latest = card.latest_submission()?;
+    let seen = SeenSubmission {
+        submission_id: latest.submission_id,
+        head: latest.head.commit()?.clone(),
+    };
+    Some((card.pull_request.as_ref()?, seen))
 }
 
 /// The pull request numbers to ask about, by repository.
@@ -55,53 +64,65 @@ fn settled(cards: &[WorkCard], repo: &str, merged: &[MergedPr]) -> Vec<Settled> 
     cards
         .iter()
         .filter_map(|card| {
-            let (pull_request, head) = waiting(card)?;
+            let (pull_request, seen) = waiting(card)?;
             let fact = merged.iter().find(|fact| {
                 pull_request.repo.as_str() == repo
                     && fact.number == pull_request.number
-                    && fact.head_sha == head
+                    && fact.head_sha == seen.head.as_str()
             })?;
             Some(Settled {
                 card: card.card_id,
                 pull_request: pull_request.clone(),
                 merged_at_ms: fact.merged_at_ms,
+                seen,
             })
         })
         .collect()
 }
 
-/// Settle every followed room's Review cards whose pull request is already merged. A repository
-/// GitHub could not be asked about is said and left as it is: its cards are asked again at the next start.
+/// Settle every followed room's Review cards whose pull request is already merged: one request
+/// per repository for the whole node, however many rooms hold its cards. A repository GitHub
+/// could not be asked about is said and left as it is: its cards are asked again at the next start.
 pub(super) async fn settle(
     airc: &Airc,
     gh: &dyn GhClient,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let mut rooms = Vec::new();
     for subscription in airc.subscriptions().await? {
         let room = subscription.as_room();
         let cards = airc.work_board_in(&room).await?.snapshot().cards;
-        for (repo, numbers) in asked(&cards) {
-            let merged = match gh
-                .prs_merged(PrsMergedArgs {
-                    repo: repo.clone(),
-                    numbers,
-                })
-                .await
-            {
-                Ok(merged) => merged,
-                Err(error) => {
-                    eprintln!("airc daemon: checkout steward could not ask which pull requests of {repo} are merged: {error}");
-                    continue;
-                }
-            };
-            for Settled {
-                card,
-                pull_request,
-                merged_at_ms,
-            } in settled(&cards, &repo, &merged)
-            {
-                let number = pull_request.number;
-                match crate::work_commands::mark_merged_and_reclaim(airc, &room, card, pull_request, merged_at_ms).await {
-                    Ok(()) => eprintln!("airc daemon: checkout steward settled card {card}: {repo}#{number} was merged outside airc"),
+        rooms.push((room, cards));
+    }
+    let every_card: Vec<WorkCard> = rooms
+        .iter()
+        .flat_map(|(_, cards)| cards.iter().cloned())
+        .collect();
+    for (repo, numbers) in asked(&every_card) {
+        let args = PrsMergedArgs {
+            repo: repo.clone(),
+            numbers,
+        };
+        let merged = match gh.prs_merged(args).await {
+            Ok(merged) => merged,
+            Err(error) => {
+                eprintln!("airc daemon: checkout steward could not ask which pull requests of {repo} are merged: {error}");
+                continue;
+            }
+        };
+        for (room, cards) in &rooms {
+            for settled in settled(cards, &repo, &merged) {
+                let (card, number) = (settled.card, settled.pull_request.number);
+                let marked = crate::work_commands::mark_merged_and_reclaim(
+                    airc,
+                    room,
+                    card,
+                    settled.pull_request,
+                    settled.merged_at_ms,
+                    Some(settled.seen),
+                )
+                .await;
+                match marked {
+                    Ok(()) => eprintln!("airc daemon: checkout steward recorded {repo}#{number} merged outside airc for card {card}"),
                     Err(error) => eprintln!("airc daemon: checkout steward could not settle card {card} ({repo}#{number}): {error}"),
                 }
             }

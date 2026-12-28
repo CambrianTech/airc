@@ -686,6 +686,7 @@ fn lane_card_and_pr_merge_projection_is_deterministic() {
             pull_request: pr.clone(),
             merged_by: owner,
             merged_at_ms: 4,
+            seen: None,
         }),
     ])
     .unwrap();
@@ -2017,6 +2018,7 @@ fn relink_racing_terminal_state_is_dropped_without_poisoning_projection() {
             pull_request: old.clone(),
             merged_by: owner,
             merged_at_ms: 3,
+            seen: None,
         }))
         .unwrap();
     projection

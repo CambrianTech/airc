@@ -653,6 +653,7 @@ pub(crate) async fn mark_merged_and_reclaim(
     card_id: airc_lib::WorkCardId,
     pull_request: airc_work::model::PullRequestRef,
     merged_at_ms: u64,
+    seen: Option<airc_work::event::SeenSubmission>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use airc_lib::MarkPullRequestMerged;
     airc.mark_pull_request_merged_in(
@@ -661,6 +662,7 @@ pub(crate) async fn mark_merged_and_reclaim(
             card_id,
             pull_request,
             merged_at_ms,
+            seen,
         },
     )
     .await?;

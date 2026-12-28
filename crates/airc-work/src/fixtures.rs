@@ -133,6 +133,21 @@ pub fn merged_at(number: u64, by: u128, at_ms: u64) -> WorkEvent {
         pull_request: pull_request(number),
         merged_by: PeerId::from_u128(by),
         merged_at_ms: at_ms,
+        seen: None,
+    })
+}
+
+/// PR `number` seen merged from outside at `at_ms`, matched to submission `submission` at head `head`.
+pub fn seen_merged(number: u64, submission: u128, head: char, at_ms: u64) -> WorkEvent {
+    WorkEvent::PullRequestMerged(PullRequestMerged {
+        card_id: WorkCardId::from_u128(CARD),
+        pull_request: pull_request(number),
+        merged_by: PeerId::from_u128(REVIEWER),
+        merged_at_ms: at_ms,
+        seen: Some(crate::event::SeenSubmission {
+            submission_id: SubmissionId::from_u128(submission),
+            head: commit(head),
+        }),
     })
 }
 

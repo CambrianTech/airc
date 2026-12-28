@@ -731,6 +731,22 @@ impl WorkBoardProjection {
         // The same merge recorded again, by this peer or another, is not news (card 35da3775).
         let unchanged =
             card.state == CardState::Merged && card.pull_request.as_ref() == Some(&e.pull_request);
+        // A merge seen from outside settles only the card it was seen for: still in Review, on
+        // this pull request, its latest submission the one matched (card 00d2fb63).
+        if let (Some(seen), false) = (&e.seen, unchanged) {
+            if matches!(card.state, CardState::Merged | CardState::Closed) {
+                return Ok(Fold::Unapplied(Unapplied::Settled));
+            }
+            let as_seen = card.state == CardState::Review
+                && card.pull_request.as_ref() == Some(&e.pull_request)
+                && card.latest_submission().is_some_and(|latest| {
+                    latest.submission_id == seen.submission_id
+                        && latest.head.commit() == Some(&seen.head)
+                });
+            if !as_seen {
+                return Ok(Fold::Unapplied(Unapplied::Superseded));
+            }
+        }
         card.pull_request = Some(e.pull_request.clone());
         card.state = CardState::Merged;
         card.updated_at_ms = e.merged_at_ms;
