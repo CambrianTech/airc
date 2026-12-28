@@ -16,6 +16,42 @@ fn git(path: &Path, args: &[&str]) -> Result<String, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Why a checkout is still there. The two are never one word: a pass that keeps what it should keep did its
+/// work, and one that could not judge or remove a checkout did not (Codex, b8945f5c).
+#[derive(Debug)]
+pub(crate) enum NotRetired {
+    /// Kept on purpose. `why` is counted, `detail` is said beside the checkout.
+    Kept { why: &'static str, detail: String },
+    /// Git or the filesystem failed: whether it could have gone is unknown.
+    Failed(String),
+}
+
+impl NotRetired {
+    pub(crate) fn kept(why: &'static str, detail: impl Into<String>) -> Self {
+        Self::Kept {
+            why,
+            detail: detail.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for NotRetired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Kept { detail, .. } | Self::Failed(detail) => f.write_str(detail),
+        }
+    }
+}
+
+impl std::error::Error for NotRetired {}
+
+/// Every error `git` and the filesystem hand back is a failure. Keeping is always said with [`NotRetired::kept`].
+impl From<String> for NotRetired {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Retirement {
     /// The checkout was removed, but Git refused branch deletion. Preserve the
@@ -47,11 +83,14 @@ pub(crate) fn attached_branch(path: &Path) -> Result<Option<String>, String> {
 /// Caller must establish terminal card ownership. This function checks the
 /// filesystem again immediately before removing anything. A recovery ref keeps
 /// the exact history available even after a squash merge removes the remote ref.
-pub(crate) fn retire(path: &Path, managed_root: &Path) -> Result<Retirement, String> {
+pub(crate) fn retire(path: &Path, managed_root: &Path) -> Result<Retirement, NotRetired> {
     let root = managed_root.canonicalize().map_err(|e| e.to_string())?;
     let path = path.canonicalize().map_err(|e| e.to_string())?;
     if path == root || !path.starts_with(&root) {
-        return Err("refusing non-managed or primary checkout".into());
+        return Err(NotRetired::kept(
+            "not managed",
+            "refusing non-managed or primary checkout",
+        ));
     }
     let mirrors = root.parent().map(|airc| airc.join("mirrors"));
     match Checkout::of(&path, mirrors.as_deref())? {
@@ -72,35 +111,42 @@ enum Checkout {
 
 impl Checkout {
     /// `mirrors` is airc's mirror directory beside the managed root (`~/.airc/mirrors`).
-    fn of(path: &Path, mirrors: Option<&Path>) -> Result<Self, String> {
+    fn of(path: &Path, mirrors: Option<&Path>) -> Result<Self, NotRetired> {
         let dot_git = path.join(".git");
         if dot_git.is_file() {
             return Ok(Self::Worktree);
         }
         let alternates = dot_git.join("objects").join("info").join("alternates");
         let objects = std::fs::read_to_string(&alternates).map_err(|_| {
-            "refusing a checkout that is neither a worktree nor a card clone".to_string()
+            NotRetired::kept(
+                "not managed",
+                "refusing a checkout that is neither a worktree nor a card clone",
+            )
         })?;
         let mut sources = objects
             .lines()
             .map(str::trim)
             .filter(|line| !line.is_empty());
         let (Some(source), None) = (sources.next(), sources.next()) else {
-            return Err(
-                "refusing a card clone whose objects come from other than one mirror".into(),
-            );
+            return Err(NotRetired::kept(
+                "not managed",
+                "refusing a card clone whose objects come from other than one mirror",
+            ));
         };
         let mirror = Path::new(source)
             .parent()
-            .ok_or("card clone's alternates name no repository")?
+            .ok_or_else(|| "card clone's alternates name no repository".to_string())?
             .canonicalize()
             .map_err(|e| format!("card clone's mirror: {e}"))?;
         let mirrors = mirrors
-            .ok_or("the managed root has no parent, so no mirror directory")?
+            .ok_or_else(|| "the managed root has no parent, so no mirror directory".to_string())?
             .canonicalize()
             .map_err(|e| format!("airc mirrors: {e}"))?;
         if !mirror.starts_with(&mirrors) {
-            return Err("refusing a card clone whose objects are not airc's mirror".into());
+            return Err(NotRetired::kept(
+                "not managed",
+                "refusing a card clone whose objects are not airc's mirror",
+            ));
         }
         Ok(Self::CardClone { mirror })
     }
@@ -108,14 +154,28 @@ impl Checkout {
 
 /// The proofs every shape keeps before anything is removed: a card branch, nothing uncommitted
 /// or unpushed, no ignored files. Returns the branch and the HEAD they were proven at.
-fn proven_terminal(path: &Path) -> Result<(String, String), String> {
-    let branch = attached_branch(path)?.ok_or("detached HEAD; checkout retained")?;
+fn proven_terminal(path: &Path) -> Result<(String, String), NotRetired> {
+    let branch = attached_branch(path)?
+        .ok_or_else(|| NotRetired::kept("detached", "detached HEAD; checkout retained"))?;
     if matches!(branch.as_str(), "main" | "master" | "canary") {
-        return Err(format!("refusing integration branch {branch}"));
+        return Err(NotRetired::kept(
+            "integration branch",
+            format!("refusing integration branch {branch}"),
+        ));
     }
-    if crate::work_commands::probe_dirty_status_at(path) != crate::work_commands::DirtyStatus::Clean
-    {
-        return Err("worktree has uncommitted, unpushed, or unclassified work".into());
+    match crate::work_commands::probe_dirty_status_at(path) {
+        crate::work_commands::DirtyStatus::Clean => {}
+        crate::work_commands::DirtyStatus::Dirty => {
+            return Err(NotRetired::kept(
+                "local work",
+                "worktree has uncommitted or unpushed work",
+            ))
+        }
+        crate::work_commands::DirtyStatus::Unknown => {
+            return Err(NotRetired::Failed(
+                "git could not say whether the worktree is clean".into(),
+            ))
+        }
     }
     // Ignored files can contain valuable local artifacts too. Keep them rather
     // than relying on removal's willingness to discard ignored files. The card's
@@ -127,7 +187,10 @@ fn proven_terminal(path: &Path) -> Result<(String, String), String> {
         &["ls-files", "--others", "--ignored", "--exclude-standard"],
     )?;
     if ignored.lines().any(|file| !is_own_scope(file)) {
-        return Err("worktree contains ignored files; retain until reviewed".into());
+        return Err(NotRetired::kept(
+            "ignored files",
+            "worktree contains ignored files; retain until reviewed",
+        ));
     }
     scope_authored_nothing(path)?;
     let head = git(path, &["rev-parse", "HEAD"])?;
@@ -145,7 +208,7 @@ fn is_own_scope(file: &str) -> bool {
 /// card proves nothing about that (Cormac's review of #1721). So a scope whose store holds an event,
 /// or cannot be read without writing it, keeps its checkout; a scope that authored nothing takes its
 /// unused key with it.
-fn scope_authored_nothing(path: &Path) -> Result<(), String> {
+fn scope_authored_nothing(path: &Path) -> Result<(), NotRetired> {
     let store = path.join(".airc").join(SCOPE_STORE);
     if !store.exists() {
         return Ok(());
@@ -157,9 +220,10 @@ fn scope_authored_nothing(path: &Path) -> Result<(), String> {
         .block_on(airc_store::scope_contents::holds_events(&store))
         .map_err(|e| format!("the checkout's airc scope could not be read; retained: {e}"))?;
     if held {
-        return Err(
-            "the checkout's airc scope holds events; retained until they are pulled".into(),
-        );
+        return Err(NotRetired::kept(
+            "own events",
+            "the checkout's airc scope holds events; retained until they are pulled",
+        ));
     }
     Ok(())
 }
@@ -169,7 +233,7 @@ const SCOPE_STORE: &str = "events.sqlite";
 
 /// A card clone: its recovery ref is written into the mirror its objects come from, then the
 /// clone (a directory that is only this card's) is removed. Proven again just before removal.
-fn retire_card_clone(path: &Path, mirror: &Path) -> Result<Retirement, String> {
+fn retire_card_clone(path: &Path, mirror: &Path) -> Result<Retirement, NotRetired> {
     let (branch, head) = proven_terminal(path)?;
     let recovery = format!("refs/airc/retired/{branch}/{head}");
     git(
@@ -184,7 +248,10 @@ fn retire_card_clone(path: &Path, mirror: &Path) -> Result<Retirement, String> {
     )?;
     release_submodules(path)?;
     if proven_terminal(path)? != (branch.clone(), head) {
-        return Err("branch or HEAD changed during retirement; checkout retained".into());
+        return Err(NotRetired::kept(
+            "in use",
+            "branch or HEAD changed during retirement; checkout retained",
+        ));
     }
     std::fs::remove_dir_all(path).map_err(|e| format!("card clone removal: {e}"))?;
     println!(
@@ -196,7 +263,7 @@ fn retire_card_clone(path: &Path, mirror: &Path) -> Result<Retirement, String> {
     })
 }
 
-fn retire_worktree(path: &Path) -> Result<Retirement, String> {
+fn retire_worktree(path: &Path) -> Result<Retirement, NotRetired> {
     let path = path.to_path_buf();
     let (branch, head) = proven_terminal(&path)?;
     let common = git(
@@ -211,8 +278,9 @@ fn retire_worktree(path: &Path) -> Result<Retirement, String> {
         .count()
         != 1
     {
-        return Err(format!(
-            "branch {branch} is shared or its worktree registration is ambiguous"
+        return Err(NotRetired::kept(
+            "shared branch",
+            format!("branch {branch} is shared or its worktree registration is ambiguous"),
         ));
     }
     let recovery = format!("refs/airc/retired/{branch}/{head}");
@@ -220,7 +288,10 @@ fn retire_worktree(path: &Path) -> Result<Retirement, String> {
     if attached_branch(&path)?.as_deref() != Some(branch.as_str())
         || git(&path, &["rev-parse", "HEAD"])? != head
     {
-        return Err("branch or HEAD changed during retirement; checkout retained".into());
+        return Err(NotRetired::kept(
+            "in use",
+            "branch or HEAD changed during retirement; checkout retained",
+        ));
     }
     release_submodules(&path)?;
     // No --force or recursive deletion. Git protects locked checkouts and dirty
@@ -231,7 +302,8 @@ fn retire_worktree(path: &Path) -> Result<Retirement, String> {
         &[
             "worktree",
             "remove",
-            path.to_str().ok_or("non-UTF8 worktree path")?,
+            path.to_str()
+                .ok_or_else(|| "non-UTF8 worktree path".to_string())?,
         ],
     )?;
     let retained_branch = retire_branch(repo, &branch, &head).err().map(|error| {
@@ -259,7 +331,7 @@ fn retire_worktree(path: &Path) -> Result<Retirement, String> {
 /// nor the recorded commit, and no ignored files in its checkout. Every git call
 /// is checked; a failure keeps the worktree. `deinit` runs WITHOUT --force, so
 /// git itself refuses a checkout that changed since.
-fn release_submodules(path: &Path) -> Result<(), String> {
+fn release_submodules(path: &Path) -> Result<(), NotRetired> {
     let git_dir = git(path, &["rev-parse", "--path-format=absolute", "--git-dir"])?;
     let modules = Path::new(&git_dir).join("modules");
     if !modules.is_dir() {
@@ -288,18 +360,19 @@ fn release_submodules(path: &Path) -> Result<(), String> {
         let (state, rest) = match line.chars().next() {
             Some(mark @ (' ' | '-' | '+' | 'U')) => (mark, &line[1..]),
             Some(c) if c.is_ascii_hexdigit() => (' ', line),
-            _ => return Err(format!("unreadable submodule status line: {line}")),
+            _ => return Err(format!("unreadable submodule status line: {line}").into()),
         };
         let mut fields = rest.split_whitespace();
         let (Some(recorded), Some(sub)) = (fields.next(), fields.next()) else {
-            return Err(format!("unreadable submodule status line: {line}"));
+            return Err(format!("unreadable submodule status line: {line}").into());
         };
         match state {
             ' ' => {}
             '-' => continue, // not initialized here: its repository, if any, stays unexamined
             _ => {
-                return Err(format!(
-                    "submodule {sub} is not at its recorded commit ({state})"
+                return Err(NotRetired::kept(
+                    "submodule work",
+                    format!("submodule {sub} is not at its recorded commit ({state})"),
                 ))
             }
         }
@@ -314,9 +387,12 @@ fn release_submodules(path: &Path) -> Result<(), String> {
     }
     for repo in repositories_under(&modules)? {
         if !examined.contains(&repo) {
-            return Err(format!(
-                "unexamined submodule repository retained: {}",
-                repo.display()
+            return Err(NotRetired::kept(
+                "submodule work",
+                format!(
+                    "unexamined submodule repository retained: {}",
+                    repo.display()
+                ),
             ));
         }
     }
@@ -324,7 +400,8 @@ fn release_submodules(path: &Path) -> Result<(), String> {
         path,
         &["-c", "submodule.active=.", "submodule", "deinit", "--all"],
     )?;
-    std::fs::remove_dir_all(&modules).map_err(|e| format!("submodule repositories retained: {e}"))
+    std::fs::remove_dir_all(&modules)
+        .map_err(|e| format!("submodule repositories retained: {e}").into())
 }
 
 /// Validate submodule content and prevent retiring storage used by another checkout.
@@ -332,7 +409,8 @@ fn verify_submodule_contents(
     checkout: &Path,
     recorded: &str,
     expected_checkout: &Path,
-) -> Result<(), String> {
+) -> Result<(), NotRetired> {
+    let kept = |detail: String| Err(NotRetired::kept("submodule work", detail));
     let sub = checkout.display();
     let registrations = git(checkout, &["worktree", "list", "--porcelain", "-z"])?;
     let paths: Vec<_> = registrations
@@ -341,7 +419,7 @@ fn verify_submodule_contents(
         .collect();
     let repository = git(checkout, &["rev-parse", "--absolute-git-dir"])?;
     if paths.len() != 1 {
-        return Err(format!("submodule {sub} has other worktree registrations"));
+        return kept(format!("submodule {sub} has other worktree registrations"));
     }
     // Submodules report their gitdir as the main registration on some Git
     // versions; neither spelling permits additional linked worktrees.
@@ -357,7 +435,7 @@ fn verify_submodule_contents(
                 .canonicalize()
                 .map_err(|e| e.to_string())?
     {
-        return Err(format!("submodule {sub} has other worktree registrations"));
+        return kept(format!("submodule {sub} has other worktree registrations"));
     }
     if !git(
         checkout,
@@ -365,7 +443,7 @@ fn verify_submodule_contents(
     )?
     .is_empty()
     {
-        return Err(format!("submodule {sub} has uncommitted work"));
+        return kept(format!("submodule {sub} has uncommitted work"));
     }
     let unique = git(
         checkout,
@@ -385,17 +463,17 @@ fn verify_submodule_contents(
         ],
     )?;
     if !unique.is_empty() {
-        return Err(format!("submodule {sub} holds commits found nowhere else"));
+        return kept(format!("submodule {sub} holds commits found nowhere else"));
     }
     let unverified = unverified_tags(checkout, recorded)?;
     if !unverified.is_empty() {
-        return Err(format!(
+        return kept(format!(
             "submodule {sub} has tags its origin does not hold, reaching commits found nowhere else: {}",
             unverified.join(", ")
         ));
     }
     if !git(checkout, &["stash", "list"])?.is_empty() {
-        return Err(format!("submodule {sub} holds a stash"));
+        return kept(format!("submodule {sub} holds a stash"));
     }
     if !git(
         checkout,
@@ -403,7 +481,7 @@ fn verify_submodule_contents(
     )?
     .is_empty()
     {
-        return Err(format!(
+        return kept(format!(
             "submodule {sub} contains ignored files; retain until reviewed"
         ));
     }
@@ -632,7 +710,7 @@ mod tests {
             &["commit", "--allow-empty", "-q", "-m", "not pushed"],
         )
         .unwrap();
-        let refused = retire(&clone, &f.root).unwrap_err();
+        let refused = retire(&clone, &f.root).unwrap_err().to_string();
         assert!(refused.contains("unpushed"), "{refused}");
         assert!(clone.exists());
     }
@@ -710,6 +788,7 @@ mod tests {
         assert_eq!(disposition, crate::work_commands::Disposition::SkipDetached);
         assert!(retire(&f.tree, &f.root)
             .unwrap_err()
+            .to_string()
             .contains("detached HEAD"));
         assert_eq!(git(&f.tree, &["rev-parse", "HEAD"]).unwrap(), head);
         assert!(git(&f.repo, &["for-each-ref", "refs/airc/retired"])
@@ -896,7 +975,7 @@ mod tests {
         .unwrap();
         git(&child, &["checkout", "--quiet", "--detach", &recorded]).unwrap();
         assert!(git(&f.tree, &["status", "--porcelain"]).unwrap().is_empty());
-        let error = retire(&f.tree, &f.root).unwrap_err();
+        let error = retire(&f.tree, &f.root).unwrap_err().to_string();
         assert!(error.contains("found nowhere else"), "{error}");
         assert!(child.join(".git").exists());
         assert!(git(
@@ -932,7 +1011,7 @@ mod tests {
         git(&child, &["checkout", "--quiet", "--detach", &recorded]).unwrap();
         let repo = git(&child, &["rev-parse", "--absolute-git-dir"]).unwrap();
         git(&f.tree, &["submodule", "deinit", "child"]).unwrap();
-        let error = retire(&f.tree, &f.root).unwrap_err();
+        let error = retire(&f.tree, &f.root).unwrap_err().to_string();
         assert!(error.contains("unexamined"), "{error}");
         assert!(
             Path::new(&repo).join("HEAD").is_file(),
@@ -1010,7 +1089,7 @@ mod tests {
         git(&child, &["checkout", "--quiet", "--detach", &recorded]).unwrap();
         git(&child, &["reflog", "expire", "--expire=now", "--all"]).unwrap();
         git(&f.repo, &["merge", "--ff-only", "aabbccdd/fix"]).unwrap();
-        let error = retire(&f.tree, &f.root).unwrap_err();
+        let error = retire(&f.tree, &f.root).unwrap_err().to_string();
         assert!(error.contains("found nowhere else"), "{error}");
         assert!(child.join(".git").exists());
     }
@@ -1055,7 +1134,7 @@ mod tests {
             git(&child, &["checkout", "--quiet", "--detach", &recorded]).unwrap();
             git(&child, &["reflog", "expire", "--expire=now", "--all"]).unwrap();
             git(&f.repo, &["merge", "--ff-only", "aabbccdd/fix"]).unwrap();
-            let error = retire(&f.tree, &f.root).unwrap_err();
+            let error = retire(&f.tree, &f.root).unwrap_err().to_string();
             assert!(
                 error.contains("tags its origin does not hold"),
                 "{case}: {error}"
@@ -1089,7 +1168,7 @@ mod tests {
         .unwrap();
         git(&child, &["checkout", "--quiet", "--detach", &recorded]).unwrap();
         assert!(git(&f.tree, &["status", "--porcelain"]).unwrap().is_empty());
-        let error = retire(&f.tree, &f.root).unwrap_err();
+        let error = retire(&f.tree, &f.root).unwrap_err().to_string();
         assert!(error.contains("found nowhere else"), "{error}");
         assert!(child.join(".git").exists());
     }
@@ -1106,7 +1185,7 @@ mod tests {
         std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
         std::fs::write(&exclude, "artifact\n").unwrap();
         std::fs::write(child.join("artifact"), "valuable").unwrap();
-        let error = retire(&f.tree, &f.root).unwrap_err();
+        let error = retire(&f.tree, &f.root).unwrap_err().to_string();
         assert!(error.contains("ignored files"), "{error}");
         assert!(child.join("artifact").is_file());
     }
@@ -1134,7 +1213,7 @@ mod tests {
             .unwrap();
         std::fs::write(f.tree.join(".airc/identity.key"), "key").unwrap();
         std::fs::write(f.tree.join("artifact"), "valuable").unwrap();
-        let error = retire(&f.tree, &f.root).unwrap_err();
+        let error = retire(&f.tree, &f.root).unwrap_err().to_string();
         assert!(error.contains("ignored files"), "{error}");
         std::fs::remove_file(f.tree.join("artifact")).unwrap();
         // what this catches (Cormac, #1721): a scope's store is the only copy of what was
@@ -1160,7 +1239,7 @@ mod tests {
             .unwrap();
         drop(opened);
         drop(runtime);
-        let error = retire(&f.tree, &f.root).unwrap_err();
+        let error = retire(&f.tree, &f.root).unwrap_err().to_string();
         assert!(error.contains("holds events"), "{error}");
         assert!(store.exists());
     }
@@ -1239,5 +1318,26 @@ mod tests {
         }
         let f = Fixture::new();
         assert!(retire(&f.repo, f.repo.parent().unwrap()).is_err());
+    }
+
+    // what this catches (b8945f5c): a checkout kept on purpose failing the whole pass, or a broken one passing as kept.
+    #[test]
+    fn a_checkout_kept_on_purpose_is_not_a_failure_and_a_broken_one_is() {
+        let f = Fixture::new();
+        std::fs::write(f.repo.join(".git/info/exclude"), "*.log\n").unwrap();
+        std::fs::write(f.tree.join("mine.log"), "hers").unwrap();
+        assert!(matches!(
+            retire(&f.tree, &f.root),
+            Err(NotRetired::Kept {
+                why: "ignored files",
+                ..
+            })
+        ));
+        std::fs::write(f.tree.join(".git"), "gitdir: /nowhere").unwrap();
+        assert!(matches!(
+            retire(&f.tree, &f.root),
+            Err(NotRetired::Failed(_))
+        ));
+        assert!(f.tree.join("mine.log").exists());
     }
 }
