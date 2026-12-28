@@ -1,12 +1,13 @@
 //! `airc work in <card> -- <command>`: run a tool in a card's checkout, holding it in use.
 //!
-//! The tool is started with the card's use guard open (airc_lib::work_worktree `hold_use`), so
-//! the checkout is held for as long as the tool, or anything the tool starts, is alive, and a
-//! retirement in that time keeps the checkout. Nothing is recorded and nothing is released by
-//! hand: the hold ends when the last process holding the guard's file has gone.
+//! The tool is started holding the checkout's use guard (airc_lib::work_worktree `hold_use`),
+//! and a retirement in that time keeps the checkout. Nothing is recorded and nothing is released
+//! by hand.
 //!
-//! What differs by OS, and only that, is in `os`: how an open file is made to pass to a child,
-//! and whether this process becomes the tool or waits for it.
+//! What differs by OS, and only that, is in `os`: who holds the guard and for how long. On Unix
+//! the tool is started with the guard's file open, so the hold lasts as long as the tool or
+//! anything it starts. On Windows this process holds it and waits for the tool, so the hold
+//! lasts as long as the tool itself; a process the tool leaves behind is not covered there.
 
 use std::path::Path;
 use std::process::Command;
@@ -48,9 +49,10 @@ pub(crate) async fn run_in(
     };
     let card_id = card(home, room, &card_id).await?;
     let held = tokio::task::spawn_blocking(move || {
-        // The lifecycle lock orders this with retirement: the checkout found here stays until
-        // the share is taken, and the share outlives the lock.
         let lifecycle = lifecycle_lock(card_id)?;
+        // The share first, the directory second: once the share is given no retirement can
+        // remove the directory, whichever card it acts for.
+        let held = hold_use(card_id, &lifecycle).map_err(|refused| refused.to_string())?;
         let path = worktree_path_for(card_id).ok_or_else(|| {
             "HOME/USERPROFILE not set; cannot resolve ~/.airc/worktrees/".to_string()
         })?;
@@ -60,17 +62,13 @@ pub(crate) async fn run_in(
                 path.display()
             ));
         }
-        let held = hold_use(card_id, &lifecycle)?;
         Ok((held, path))
     })
     .await??;
     let (held, path) = held;
-    os::inheritable(held.file())
-        .map_err(|e| format!("the use guard of {card_id} could not be passed to the tool: {e}"))?;
     let mut tool = Command::new(program);
     tool.args(arguments).current_dir(&path);
-    let code = os::run(tool).map_err(|e| format!("airc work in: {program}: {e}"))?;
-    // Reached only where this process waited for the tool (see `os`): its share ends with it.
-    drop(held);
+    let code = os::run(tool, held).map_err(|e| format!("airc work in: {program}: {e}"))?;
+    // Reached only where this process waited for the tool (see `os`).
     std::process::exit(code)
 }

@@ -61,26 +61,34 @@ take alone. Slice 1 is built (card 16a32e04); the rest is designed.
 
 Built:
 
-- One guard per card, beside the lifecycle lock (`worktrees/.locks/<card id>.use`):
-  a kernel file lock, owner `airc_lib::work_worktree` (`use_guard`). Users hold it
-  shared and never exclude each other; retirement takes it alone without waiting
-  (`take_unused`), and keeps the checkout as "in use" when it cannot.
-- The hold belongs to the open file, not to a process or a record. `airc work in
-  <card> -- <command>` starts a tool in the checkout with the guard's file open, so
-  the checkout is held for as long as the tool, or anything the tool starts, is
-  alive. Nothing is released by hand and nothing goes stale after a crash: the
-  kernel ends the hold when the last process holding the file has gone.
-- Order: the lifecycle lock, then the guard. A user takes its share under the
-  lifecycle lock, where no retirement can be in flight. Retirement never waits on
-  the guard, so a tool that changes its card's state from inside the checkout
-  cannot deadlock with it.
+- One guard per checkout directory, beside the lifecycle locks
+  (`worktrees/.locks/<short id>.use`): a kernel file lock, owner
+  `airc_lib::work_worktree` (`use_guard`). The lifecycle lock is keyed by the full
+  card id; the directory is the short id, which two cards can share, and what a tool
+  stands in is the directory. Users hold the guard shared and never exclude each
+  other; retirement takes it alone (`take_unused`) and keeps the checkout as "in
+  use" when it cannot.
+- Neither side waits on the guard. A user that finds it held alone is refused
+  ("being retired"); unexpected contention surfaces and never stalls a lifecycle
+  step. A user takes its share before it looks for the directory: a share, once
+  given, is what keeps the directory there.
+- `airc work in <card> -- <command>` starts a tool in the checkout holding the
+  guard. On Unix the lock belongs to the open file and the tool is started with it
+  open, so the checkout is held for as long as the tool, or anything the tool
+  starts, is alive; nothing is released by hand and nothing goes stale after a
+  crash. On Windows a lock belongs to the process that took it and an inherited
+  handle does not carry it (measured: the lock was free the moment its owner exited
+  while a child holding the handle still ran), so `airc work in` holds it and waits
+  for the tool: the hold covers the tool, not a process the tool leaves behind.
+- Order: a lifecycle lock, then the guard.
 - Absence of use is never inferred from the operating system (a working directory,
   open handles): editors and background jobs hide from that. Only the guard is
   evidence, and until the holders below exist it is evidence only for tools started
   through `airc work in`. So the table above is still the whole rule for what may
   be retired: this slice adds a reason to keep, never a reason to remove.
-- Proven: a background process that outlives both `airc work in` and the shell it
-  ran keeps the checkout through a close; once it has gone, cleanup retires it.
+- Proven on Unix: a background process that outlives both `airc work in` and the
+  shell it ran keeps the checkout through a close; once it has gone, cleanup
+  retires it.
 
 Designed, not built:
 
@@ -98,5 +106,11 @@ Designed, not built:
   barrier across a claim released from another node keeps the checkout; a crash
   between quarantine and cleanup, and a reclaim before cleanup, both restore the
   tree.
+- Windows: a hold over the tool's whole process tree (a job object the holder
+  waits on), proven there. Until then no retirement that depends on the guard
+  alone runs unattended on Windows.
+- A checkout does not record the full id of the card it was made for (its
+  allocation evidence names the repo, branch and base), so `airc work in` cannot
+  yet refuse a card that merely shares the directory's short id.
 - The older lease drain (`airc-work` `drain_policy`, `WorkspaceLease`) is folded
   into this or deleted with it. There is one drain.

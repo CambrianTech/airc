@@ -56,7 +56,7 @@ pub use allocation::{
 };
 pub use history::complete_card_history;
 pub use resume::Start;
-pub use use_guard::{hold_use, take_unused, InUse, Unused};
+pub use use_guard::{hold_use, take_unused, InUse, Unused, UseRefused};
 
 /// Read only the recorded creation base. Legacy worktrees have no anchor: callers
 /// must ask for an explicit base rather than infer one from HEAD or a remote.
@@ -113,7 +113,8 @@ pub struct WorktreeLifecycleLock {
     _file: std::fs::File,
 }
 
-/// `~/.airc/worktrees/.locks`, made if absent: one lifecycle lock and one use guard per card.
+/// `~/.airc/worktrees/.locks`, made if absent: a lifecycle lock per card and a use guard per
+/// checkout directory.
 fn locks_dir() -> Result<PathBuf, String> {
     let dir = worktree_root()
         .ok_or_else(|| "HOME/USERPROFILE not set; cannot resolve ~/.airc/worktrees/".to_string())?

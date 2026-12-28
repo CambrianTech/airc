@@ -68,7 +68,8 @@ fn worktree_path_is_a_pure_function_of_the_card_id() {
 // what this catches (card 16a32e04): nothing excluded a tool still running in a checkout, so
 // retiring an unheld or finished card's tree could delete the directory under it. The use guard
 // is that exclusion: any number hold it together, the checkout cannot be taken alone while one
-// does, and it can once the last has gone. Keyed by the full card id like the lifecycle lock.
+// does, and it can once the last has gone. Keyed by the checkout's directory (the short id), so
+// two cards that share a directory meet each other's tools (Codex's review of #1777).
 #[test]
 fn a_checkout_in_use_is_never_taken_alone_and_its_users_do_not_exclude_each_other() {
     let tmp = tempfile::tempdir().unwrap();
@@ -76,15 +77,20 @@ fn a_checkout_in_use_is_never_taken_alone_and_its_users_do_not_exclude_each_othe
         let a = WorkCardId::from_u128(0xabcd_ef01_0000_0000_0000_0000_0000_0001);
         let b = WorkCardId::from_u128(0xabcd_ef01_0000_0000_0000_0000_0000_0002);
         let (ordered_a, ordered_b) = (lifecycle_lock(a).unwrap(), lifecycle_lock(b).unwrap());
+        assert_eq!(
+            short_id(a),
+            short_id(b),
+            "fixture: one directory for both cards"
+        );
         let first = hold_use(a, &ordered_a).expect("a user takes its share");
-        let second = hold_use(a, &ordered_a).expect("a second user is not excluded by the first");
+        let second = hold_use(b, &ordered_b).expect("a second user is not excluded by the first");
         assert!(
             take_unused(a, &ordered_a).unwrap().is_none(),
             "in use: a retirement keeps the checkout"
         );
         assert!(
-            take_unused(b, &ordered_b).unwrap().is_some(),
-            "same prefix, different card: nobody is in it"
+            take_unused(b, &ordered_b).unwrap().is_none(),
+            "the other card's retirement meets the same directory's users"
         );
         drop(first);
         assert!(
@@ -92,13 +98,24 @@ fn a_checkout_in_use_is_never_taken_alone_and_its_users_do_not_exclude_each_othe
             "one user left is still use"
         );
         drop(second);
+        let other = WorkCardId::from_u128(0x1234_5678_0000_0000_0000_0000_0000_0003);
+        let ordered_other = lifecycle_lock(other).unwrap();
+        let alone = take_unused(other, &ordered_other)
+            .unwrap()
+            .expect("another directory, nobody in it");
+        assert_eq!(
+            hold_use(other, &ordered_other).map(|_| ()),
+            Err(UseRefused::BeingRetired(other)),
+            "held alone: a user is refused at once, never made to wait"
+        );
+        drop(alone);
         // Waited for on the file itself, never asked for at once: a git another test starts in this
         // moment holds a copy of every open file until it has started, this guard's among them.
         let guard = tmp
             .path()
             .join(LEASE_ZONE_RELATIVE)
             .join(".locks")
-            .join(format!("{a}.use"));
+            .join(format!("{}.use", short_id(a)));
         let file =
             std::fs::File::open(&guard).expect("the guard is a file beside the lifecycle lock");
         fs2::FileExt::lock_exclusive(&file).expect("the last user gone, it can be held alone");

@@ -1,31 +1,23 @@
-//! Windows: a handle passes to a child once marked inheritable, and there is no exec, so this
-//! process waits for the tool and exits with its code; both hold the guard meanwhile.
+//! Windows: this process holds the guard and waits for the tool, then exits with its code.
+//!
+//! A file lock here belongs to the process that took it. An inherited handle does not carry it:
+//! Codex measured on Windows (two standalone probes, 2026-12-28) that the lock was free the
+//! moment its owner exited while a child holding the inherited handle still ran. So nothing is
+//! passed to the tool, and a process the tool leaves running after it exits holds nothing. Until
+//! a hold over the tool's whole process tree exists here (a job object this process waits on),
+//! no retirement that depends on the guard alone may run unattended on Windows
+//! (docs/managed-worktree-retirement.md, "Use guard").
 
-use std::fs::File;
 use std::io;
-use std::os::windows::io::AsRawHandle;
 use std::process::Command;
 
-use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+use airc_lib::work_worktree::InUse;
 
-pub(super) fn inheritable(file: &File) -> io::Result<()> {
-    // SAFETY: the handle is this process's own open file and stays open across the call; only
-    // its inherit flag changes.
-    match unsafe {
-        SetHandleInformation(
-            file.as_raw_handle(),
-            HANDLE_FLAG_INHERIT,
-            HANDLE_FLAG_INHERIT,
-        )
-    } {
-        0 => Err(io::Error::last_os_error()),
-        _ => Ok(()),
-    }
-}
-
-/// Start the tool and wait for it. A tool ended without a code (terminated) reports 1.
-pub(super) fn run(mut tool: Command) -> io::Result<i32> {
+/// Start the tool and wait for it, holding `held` until it has ended. A tool ended without a
+/// code (terminated) reports 1.
+pub(super) fn run(mut tool: Command, held: InUse) -> io::Result<i32> {
     let status = tool.status()?;
+    drop(held);
     Ok(match status.code() {
         Some(code) => code,
         None => 1,

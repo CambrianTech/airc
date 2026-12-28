@@ -356,7 +356,7 @@ fn a_tool_that_outlives_the_command_that_started_it_keeps_the_checkout() {
         workspace
             .path()
             .join(".airc/worktrees/.locks")
-            .join(format!("{card_id}.use")),
+            .join(format!("{}.use", &card_id[..8])),
     )
     .expect("the guard is a file beside the lifecycle lock");
     fs2::FileExt::lock_exclusive(&guard).expect("the tool has gone");
