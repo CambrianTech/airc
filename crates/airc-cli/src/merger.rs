@@ -215,6 +215,7 @@ async fn perform_reconcile(
         card.card_id,
         pr.clone(),
         merged_at_ms,
+        None, // the merger's own gate judged this card; it did not see the merge from outside
     )
     .await
 }

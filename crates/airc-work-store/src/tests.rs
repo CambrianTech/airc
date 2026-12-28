@@ -1084,3 +1084,65 @@ fn apply_transcripts_resume_applies_relink_after_snapshot_boundary() {
     assert_eq!(caught_up.pull_request, Some(pr(1137, "feat/round-2")));
     assert_eq!(caught_up.state, CardState::Review);
 }
+
+// what this catches: a merge seen from outside reaching a reader that does not know its kind as
+// anything but a dropped extension event. Such a reader must neither fail its board read (the
+// 2026-12-06 failure: a new kind stopped every board read on a node with an older library) nor
+// take it for an unconditional merge, which would settle a card the publisher's own build refuses
+// to settle (Codex's review of airc#1776). The body below is the wire an older build is given.
+#[test]
+fn a_merge_seen_from_outside_is_dropped_by_a_reader_that_does_not_know_it() {
+    use airc_work::fixtures::{log, seen_merged, CARD, SUBMISSION};
+    let room = RoomId::from_u128(77);
+    let card = WorkCardId::from_u128(CARD);
+    let history = || -> Vec<TranscriptEvent> {
+        log()
+            .iter()
+            .enumerate()
+            .map(|(i, event)| work_transcript(1 + i as u128, room, 1 + i as u64, event))
+            .collect()
+    };
+    let seen = work_transcript(50, room, 50, &seen_merged(7, SUBMISSION, 'b', 90));
+    assert_eq!(
+        seen.headers
+            .get(airc_protocol::HEADER_FORGE_BODY_HINT)
+            .map(String::as_str),
+        Some(airc_work::BODY_HINT_FORGE_WORK_REVIEW),
+        "it travels under the extension hint, never as a plain work event"
+    );
+    assert_eq!(
+        seen.body,
+        Some(Body::Json(serde_json::json!({
+            "kind": "pull_request_seen_merged",
+            "card_id": "00000000-0000-0000-0000-000000000001",
+            "pull_request": {
+                "repo": "CambrianTech/airc", "number": 7, "head": "feat/fold", "base": "canary"
+            },
+            "submission_id": "00000000-0000-0000-0000-000000000004",
+            "head": "b".repeat(40),
+            "merged_by": "00000000-0000-0000-0000-000000000009",
+            "merged_at_ms": 90
+        }))),
+        "the wire an older reader is tested against"
+    );
+
+    // This build folds it: the card is as it was seen, so it is merged.
+    let mut upgraded = history();
+    upgraded.push(seen.clone());
+    let board = project_transcripts(upgraded).unwrap();
+    assert_eq!(board.card(card).unwrap().state, CardState::Merged);
+
+    // A reader that does not know the kind: same headers, a kind outside its enum.
+    let mut unknown = seen;
+    unknown.body = Some(Body::Json(
+        serde_json::json!({"kind": "a_kind_this_reader_does_not_know"}),
+    ));
+    let mut older = history();
+    older.push(unknown);
+    let board = project_transcripts(older).expect("the board read survives the event");
+    assert_eq!(
+        board.card(card).unwrap().state,
+        CardState::Review,
+        "dropped: the card stays as it was, on the side that keeps its checkout"
+    );
+}

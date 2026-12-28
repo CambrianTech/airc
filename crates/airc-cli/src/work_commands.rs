@@ -656,17 +656,37 @@ pub(crate) async fn mark_merged_and_reclaim(
     card_id: airc_lib::WorkCardId,
     pull_request: airc_work::model::PullRequestRef,
     merged_at_ms: u64,
+    seen: Option<airc_lib::SeenSubmission>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use airc_lib::MarkPullRequestMerged;
-    airc.mark_pull_request_merged_in(
-        room,
-        MarkPullRequestMerged {
-            card_id,
-            pull_request,
-            merged_at_ms,
-        },
-    )
-    .await?;
+    use airc_lib::{MarkPullRequestMerged, MarkPullRequestSeenMerged};
+    match seen {
+        // The caller merged the pull request, or its own gate judged this card.
+        None => {
+            airc.mark_pull_request_merged_in(
+                room,
+                MarkPullRequestMerged {
+                    card_id,
+                    pull_request,
+                    merged_at_ms,
+                },
+            )
+            .await?
+        }
+        // The caller saw the merge from outside: the board applies it only to the card as seen,
+        // and the cleanup below re-reads the card, so a refused merge retires nothing.
+        Some(seen) => {
+            airc.mark_pull_request_seen_merged_in(
+                room,
+                MarkPullRequestSeenMerged {
+                    card_id,
+                    pull_request,
+                    merged_at_ms,
+                    seen,
+                },
+            )
+            .await?
+        }
+    }
     tracing::info!(
         target: "airc::work::merge::reclaim",
         %card_id,

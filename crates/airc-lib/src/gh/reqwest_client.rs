@@ -15,6 +15,7 @@ use super::client::{
     PrCommented, PrCreateArgs, PrCreated, PrDiffArgs, PrEditBaseArgs, PrForBranchArgs, PrMergeArgs,
     PrSummary, PrView, PrViewArgs,
 };
+use super::client::{merged_prs_query, MergedAnswer, MergedPr, PrsMergedArgs};
 use super::governor::GhClass;
 use super::meter::GhMeter;
 use tokio::process::Command;
@@ -488,6 +489,12 @@ const DIFF_MEDIA_TYPE: &str = "application/vnd.github.diff";
 #[derive(Debug, serde::Deserialize)]
 struct HtmlUrl {
     html_url: String,
+}
+
+/// A GraphQL document as `/graphql` takes it.
+#[derive(Debug, serde::Serialize)]
+struct GraphQlRequest<'a> {
+    query: &'a str,
 }
 
 /// The slice of one open pull request `pulls?head=` lists.

@@ -3,9 +3,10 @@ use crate::event::{
     ClaimReleased, GitBranchMoved, GitCommitObserved, GitDirtyStateChanged, HygieneReportRecorded,
     LaneCreated, LaneStateChanged, ManagerHatClaimed, ManagerHatReleased,
     PullRequestCheckSuiteChanged, PullRequestLinked, PullRequestMergeStateChanged,
-    PullRequestMerged, PullRequestRelinked, PullRequestReviewSubmitted, WorkCardClaimed, WorkEvent,
-    WorkspaceAllocated, WorkspaceDrainCompleted, WorkspaceDrainRequested, WorkspaceHeartbeat,
-    WorkspacePressureReported, WorkspaceReleased, WorkspaceRequested,
+    PullRequestMerged, PullRequestRelinked, PullRequestReviewSubmitted, PullRequestSeenMerged,
+    WorkCardClaimed, WorkEvent, WorkspaceAllocated, WorkspaceDrainCompleted,
+    WorkspaceDrainRequested, WorkspaceHeartbeat, WorkspacePressureReported, WorkspaceReleased,
+    WorkspaceRequested,
 };
 use crate::ids::{WorkCardId, WorkspaceId};
 use crate::model::{CardState, WorkCard, WorkspaceLease, WorkspaceStatus};
@@ -137,6 +138,7 @@ impl WorkBoardProjection {
             WorkEvent::PullRequestRelinked(e) => self.apply_pull_request_relinked(e),
             WorkEvent::PullRequestMerged(e) => self.apply_pull_request_merged(e),
             WorkEvent::ApprovedPullRequestMerged(e) => self.apply_approved_pull_request_merged(e),
+            WorkEvent::PullRequestSeenMerged(e) => self.apply_pull_request_seen_merged(e),
             WorkEvent::HygieneReportRecorded(e) => self.apply_hygiene_report_recorded(e),
             WorkEvent::ManagerHatClaimed(e) => self.apply_manager_hat_claimed(e),
             WorkEvent::ManagerHatReleased(e) => self.apply_manager_hat_released(e),
@@ -739,6 +741,35 @@ impl WorkBoardProjection {
         } else {
             Fold::Changed
         })
+    }
+
+    /// A merge seen from outside settles only the card it was seen for: still in Review, on this pull request, its
+    /// latest submission the one the merged commit was matched to (card 00d2fb63).
+    fn apply_pull_request_seen_merged(
+        &mut self,
+        e: &PullRequestSeenMerged,
+    ) -> Result<Fold, ProjectionError> {
+        let card = self.card_mut(e.card_id)?;
+        let on_this_pull_request = card.pull_request.as_ref() == Some(&e.pull_request);
+        let latest_is_the_one_seen = card.latest_submission().is_some_and(|latest| {
+            latest.submission_id == e.submission_id && latest.head.commit() == Some(&e.head)
+        });
+        match card.state {
+            // The same merge recorded again, by this peer or another, is not news.
+            CardState::Merged if on_this_pull_request => Ok(Fold::Unchanged),
+            CardState::Merged | CardState::Closed => Ok(Fold::Unapplied(Unapplied::Settled)),
+            CardState::Review if on_this_pull_request && latest_is_the_one_seen => {
+                card.state = CardState::Merged;
+                card.updated_at_ms = e.merged_at_ms;
+                Ok(Fold::Changed)
+            }
+            // Resubmitted, relinked or taken back to work since the merge was seen: that sighting is not this card's.
+            CardState::Review
+            | CardState::Open
+            | CardState::Claimed
+            | CardState::InProgress
+            | CardState::Blocked => Ok(Fold::Unapplied(Unapplied::Superseded)),
+        }
     }
 
     fn apply_hygiene_report_recorded(

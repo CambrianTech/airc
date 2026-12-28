@@ -177,3 +177,63 @@ fn only_the_review_that_approves_the_work_now_admits_its_merge() {
         Fold::Changed
     );
 }
+
+// what this catches: a merge seen from outside (GitHub's page, a raw `gh pr merge`) settling a card
+// that moved while the publisher was asking GitHub: resubmitted at a new commit, linked to another
+// pull request, or closed. The publisher read the board before it asked, so only the fold, at the
+// event's own place in the log, can tell (Codex's review of airc#1776, card 00d2fb63).
+#[test]
+fn a_merge_seen_from_outside_settles_only_the_card_it_was_seen_for() {
+    let board = || WorkBoardProjection::replay(log()).expect("fixture: the log replays");
+
+    let mut as_seen = board();
+    assert_eq!(card_state(&as_seen), CardState::Review);
+    assert_eq!(
+        folded(&mut as_seen, &seen_merged(7, SUBMISSION, 'b', 90)),
+        Fold::Changed
+    );
+    assert_eq!(card_state(&as_seen), CardState::Merged);
+    assert_eq!(
+        folded(&mut as_seen, &seen_merged(7, SUBMISSION, 'b', 91)),
+        Fold::Unchanged,
+        "the same merge seen again is not news"
+    );
+
+    let mut resubmitted = board();
+    folded(&mut resubmitted, &submitted_as(5, 'c', 50));
+    assert_eq!(
+        folded(&mut resubmitted, &seen_merged(7, SUBMISSION, 'b', 90)),
+        Fold::Unapplied(Unapplied::Superseded),
+        "a newer submission arrived while GitHub was being asked"
+    );
+    assert_eq!(card_state(&resubmitted), CardState::Review);
+
+    let mut relinked = board();
+    folded(&mut relinked, &linked_at(8, 50));
+    assert_eq!(
+        folded(&mut relinked, &seen_merged(7, SUBMISSION, 'b', 90)),
+        Fold::Unapplied(Unapplied::Superseded),
+        "the card follows another pull request now"
+    );
+
+    let mut another_commit = board();
+    assert_eq!(
+        folded(&mut another_commit, &seen_merged(7, SUBMISSION, 'c', 90)),
+        Fold::Unapplied(Unapplied::Superseded),
+        "the commit matched is not the one the submission ends at"
+    );
+
+    let mut closed = board();
+    folded(&mut closed, &state_changed(CardState::Closed, 50));
+    assert_eq!(
+        folded(&mut closed, &seen_merged(7, SUBMISSION, 'b', 90)),
+        Fold::Unapplied(Unapplied::Settled)
+    );
+    assert_eq!(card_state(&closed), CardState::Closed);
+
+    // A merge the publisher made itself is applied as it always was.
+    let mut own = board();
+    folded(&mut own, &submitted_as(5, 'c', 50));
+    assert_eq!(folded(&mut own, &merged(7, OWNER)), Fold::Changed);
+    assert_eq!(card_state(&own), CardState::Merged);
+}

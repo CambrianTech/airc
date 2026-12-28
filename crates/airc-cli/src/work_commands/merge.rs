@@ -113,7 +113,9 @@ pub async fn run_merge(
                 );
                 return Ok(());
             }
-            mark_merged_and_reclaim(&airc, &room, card_uuid, pr.clone(), merged_at_ms).await?;
+            // `None`: this command's own gate judged the card just above.
+            mark_merged_and_reclaim(&airc, &room, card_uuid, pr.clone(), merged_at_ms, None)
+                .await?;
             println!(
                 "reconciled: card={card_uuid} pr=#{n} repo={r} (PR was already merged on GitHub)",
                 n = pr.number,
