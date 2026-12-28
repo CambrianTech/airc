@@ -12,9 +12,8 @@ pub(super) fn origin_default(source: &Path) -> Result<String, String> {
         )
     })?;
     if bare != "true" {
-        return git_in(source, &["symbolic-ref", "refs/remotes/origin/HEAD"]).map_err(|e| {
-            format!("remote default unavailable; supply start_point explicitly: {e}")
-        });
+        return git_in(source, &["symbolic-ref", "refs/remotes/origin/HEAD"])
+            .map_err(|e| format!("remote default unavailable; name a start commit: {e}"));
     }
 
     // A mirror stores the remote's branches under refs/heads, not refs/remotes.
@@ -23,7 +22,7 @@ pub(super) fn origin_default(source: &Path) -> Result<String, String> {
     // those local refs. Allocation still fetches and resolves the selected branch
     // once, recording that immutable commit before creating the card checkout.
     let advertised = git_in(source, &["ls-remote", "--symref", "origin", "HEAD"])
-        .map_err(|e| format!("remote default unavailable; supply start_point explicitly: {e}"))?;
+        .map_err(|e| format!("remote default unavailable; name a start commit: {e}"))?;
     advertised_default(&advertised)
 }
 
@@ -36,8 +35,7 @@ fn advertised_default(advertised: &str) -> Result<String, String> {
         .next()
         .filter(|branch| !branch.is_empty() && *branch != "HEAD")
         .ok_or_else(|| {
-            "origin did not advertise a symbolic default branch; supply start_point explicitly"
-                .to_owned()
+            "origin did not advertise a symbolic default branch; name a start commit".to_owned()
         })?;
     if heads.next().is_some() {
         return Err("origin advertised multiple symbolic default branches".to_owned());

@@ -27,20 +27,15 @@ pub(crate) async fn spawn_claim_worktree(
         .ok_or_else(|| format!("card {card_id} not visible in board projection"))?;
     let short = card.card_id.shown();
 
-    // Card 8a3082c4 + BIGMAMA review fix: skip worktree spawn when
-    // card is linked to a LIVE PR (Open/Draft/Ready). A Merged or
-    // Closed PR means the work shipped — operator wants a fresh
-    // worktree to do follow-up. Look up the merge_state from the
-    // projection so the gate is by liveness, not by presence.
+    // The checkout and its branches are named by the shown part of the id: one two cards share is refused, naming them.
+    short
+        .parse::<airc_core::shown_id::Shown<airc_lib::WorkCardId>>()?
+        .resolve_in(&board.snapshot())?;
     let pr_merge_state = card.pull_request.as_ref().and_then(|pr| {
         board
             .pull_request(&pr.repo, pr.number)
             .and_then(|record| record.merge_state)
     });
-    if let Some(reason) = worktree_skip_reason(card, pr_merge_state) {
-        println!("worktree:  skipped — {reason}");
-        return Ok(());
-    }
 
     let slug = slugify(&card.title, 40);
 
@@ -100,12 +95,17 @@ pub(crate) async fn spawn_claim_worktree(
             repo: &card.repo,
             clone_path: std::path::Path::new(&repo_root),
             branch: &branch,
-            // Resolve the repository integration base through the shared SDK policy.
-            start_point: None,
+            start: start_of(card, pr_merge_state),
         })?;
 
     println!("worktree:  {}", outcome.path().display());
-    println!("branch:    {branch}");
+    use airc_work::local_git::GitCommandRunner;
+    let on = airc_work::local_git::CommandGitRunner
+        .run_git(outcome.path(), &["branch", "--show-current"])?;
+    println!("branch:    {on}");
+    if let airc_lib::work_worktree::WorktreeOutcome::Resumed { from, .. } = &outcome {
+        println!("resumed:   the work already pushed at {from}");
+    }
     println!("hint:      cd {}", worktree_path.display());
     Ok(())
 }
@@ -393,46 +393,19 @@ pub(crate) fn git_show_format(
     Ok(String::from_utf8(out.stdout)?)
 }
 
-/// Decide whether [`spawn_claim_worktree`] should skip creating a new
-/// worktree for `card`. Returns `Some(reason)` with a human-readable
-/// explanation suitable for direct printing, or `None` when the
-/// allocator should proceed normally.
-///
-/// Per Joel `[[every-error-is-an-opportunity-to-battle-harden]]`:
-/// fixing the immediate friction (continuum PR #1547 → card 8a3082c4,
-/// auto-spawned stray worktree on an already-PR'd card) AND making
-/// the rule testable on its own without an IPC daemon round-trip.
-///
-/// Current rule: skip when `card.pull_request` is linked AND the PR
-/// is LIVE (`PrMergeState::{Open,Draft,Ready}`). A linked PR that's
-/// already `Merged` or `Closed` is dead work — the operator wants to
-/// claim a fresh worktree to start the follow-up, so DON'T skip.
-///
-/// BIGMAMA review on PR #1199: original rule gated on `is_some()`
-/// (PRESENCE), not state, so a card with a stale Merged PR linked
-/// would silently refuse the next spawn forever. The fix threads
-/// `PullRequestRecord.merge_state` from the projection through to
-/// the test, keeping the function pure (caller does the lookup).
-///
-/// `pr_merge_state == None` means "projection doesn't know" — we
-/// fall back to the conservative behavior (skip on presence) to
-/// avoid clobbering an unobserved in-flight PR.
-pub(crate) fn worktree_skip_reason(
+/// What a claimed card's checkout starts from: whatever is already pushed for the card, except that a card whose PR
+/// merged has shipped, and what comes after starts from the base (a squash leaves the merged commits outside it).
+fn start_of(
     card: &airc_work::model::WorkCard,
     pr_merge_state: Option<airc_work::model::PrMergeState>,
-) -> Option<String> {
-    let pr = card.pull_request.as_ref()?;
-    use airc_work::model::PrMergeState::*;
+) -> airc_lib::work_worktree::Start<'_> {
+    use airc_lib::work_worktree::Start;
+    use airc_work::model::PrMergeState;
     match pr_merge_state {
-        Some(Merged) | Some(Closed) => None,
-        // Open, Draft, Ready, or unknown → conservative skip.
-        _ => Some(format!(
-            "card already linked to PR #{number} on branch {head} ({repo}); \
-             continue work in your existing checkout/worktree",
-            number = pr.number,
-            head = pr.head,
-            repo = pr.repo,
-        )),
+        Some(PrMergeState::Merged) => Start::Base,
+        _ => Start::PushedWork {
+            pull_request: card.pull_request.as_ref(),
+        },
     }
 }
 
@@ -575,95 +548,32 @@ mod tests {
         }
     }
 
-    /// Card 8a3082c4: the load-bearing case for this fix. A PR-linked
-    /// card has its work in flight on `pr.head` somewhere else;
-    /// allocating a fresh `<short>/<slug>` worktree would be wasted
-    /// disk + a misleading hint. The skip reason must be informative
-    /// enough that the operator knows where to go instead.
+    // what this catches: a card taken up again starting over from the base while its PR is open (it used to be left
+    // with no checkout at all), or a shipped card taking its merged commits up again.
     #[test]
-    fn skips_when_pull_request_is_linked() {
+    fn a_card_resumes_its_pushed_work_until_its_pr_merges() {
+        use airc_lib::work_worktree::Start;
+        use airc_work::model::PrMergeState;
         let card = card_with_pr(Some(PullRequestRef {
             repo: RepoId::new("acme/widgets").expect("test repo"),
             number: 1547,
             head: BranchName::new("fix/rolling-log").expect("test head"),
             base: BranchName::new("canary").expect("test base"),
         }));
-        let reason = worktree_skip_reason(&card, Some(airc_work::model::PrMergeState::Open))
-            .expect("live PR-linked card must skip");
-        assert!(
-            reason.contains("#1547"),
-            "reason must cite PR number: {reason}"
-        );
-        assert!(
-            reason.contains("fix/rolling-log"),
-            "reason must cite head branch: {reason}"
-        );
-        assert!(
-            reason.contains("acme/widgets"),
-            "reason must cite repo so the operator knows which checkout: {reason}"
-        );
-    }
-
-    /// BIGMAMA review fix: a Merged or Closed PR is dead work — the
-    /// operator wants a fresh worktree to start the follow-up. The
-    /// presence-only `is_some()` rule from PR #1199 incorrectly kept
-    /// skipping forever; this test pins the liveness gate.
-    #[test]
-    fn proceeds_when_linked_pr_is_merged() {
-        let card = card_with_pr(Some(PullRequestRef {
-            repo: RepoId::new("acme/widgets").expect("test repo"),
-            number: 1547,
-            head: BranchName::new("fix/rolling-log").expect("test head"),
-            base: BranchName::new("canary").expect("test base"),
-        }));
-        assert!(
-            worktree_skip_reason(&card, Some(airc_work::model::PrMergeState::Merged)).is_none(),
-            "Merged PR is dead work — fresh worktree allowed for follow-up"
-        );
-    }
-
-    #[test]
-    fn proceeds_when_linked_pr_is_closed() {
-        let card = card_with_pr(Some(PullRequestRef {
-            repo: RepoId::new("acme/widgets").expect("test repo"),
-            number: 1547,
-            head: BranchName::new("fix/rolling-log").expect("test head"),
-            base: BranchName::new("canary").expect("test base"),
-        }));
-        assert!(
-            worktree_skip_reason(&card, Some(airc_work::model::PrMergeState::Closed)).is_none(),
-            "Closed PR is dead work — fresh worktree allowed for follow-up"
-        );
-    }
-
-    /// `None` merge_state means the projection hasn't observed a PR
-    /// state yet. Conservative behavior: skip on presence so we don't
-    /// clobber an in-flight branch we just haven't indexed yet.
-    #[test]
-    fn skips_conservatively_when_pr_state_unknown() {
-        let card = card_with_pr(Some(PullRequestRef {
-            repo: RepoId::new("acme/widgets").expect("test repo"),
-            number: 1547,
-            head: BranchName::new("fix/rolling-log").expect("test head"),
-            base: BranchName::new("canary").expect("test base"),
-        }));
-        assert!(
-            worktree_skip_reason(&card, None).is_some(),
-            "unknown PR state must fall back to skip-on-presence"
-        );
-    }
-
-    /// The normal-claim path. With no PR linked the substrate has no
-    /// existing-checkout evidence; the worktree allocator should
-    /// proceed (the function returns None so the caller falls
-    /// through to its existing logic).
-    #[test]
-    fn proceeds_when_no_pull_request_linked() {
-        let card = card_with_pr(None);
-        assert!(
-            worktree_skip_reason(&card, None).is_none(),
-            "unlinked card must NOT short-circuit worktree spawn",
-        );
+        for unfinished in [None, Some(PrMergeState::Open), Some(PrMergeState::Closed)] {
+            assert!(matches!(
+                start_of(&card, unfinished),
+                Start::PushedWork { pull_request: Some(pr) } if pr.number == 1547
+            ));
+        }
+        assert!(matches!(
+            start_of(&card, Some(PrMergeState::Merged)),
+            Start::Base
+        ));
+        assert!(matches!(
+            start_of(&card_with_pr(None), None),
+            Start::PushedWork { pull_request: None }
+        ));
     }
 
     // what this catches: a review that can only publish from the card's canonical

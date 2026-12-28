@@ -67,7 +67,7 @@ fn mirror_allocation_uses_origins_default_not_the_source_checkout_head() {
                 repo: &repo,
                 clone_path: &mirror,
                 branch: "card/first",
-                start_point: None,
+                start: crate::work_worktree::Start::Base,
             };
             let first = ensure_card_clone(&spec).unwrap();
             assert_eq!(resolve_commit(first.path(), "HEAD").unwrap(), main);
@@ -127,7 +127,7 @@ fn mirror_allocation_uses_origins_default_not_the_source_checkout_head() {
             let explicit = ensure_card_clone(&WorktreeSpec {
                 card_id: WorkCardId::from_uuid(uuid::Uuid::new_v4()),
                 branch: "card/explicit",
-                start_point: Some(&main),
+                start: crate::work_worktree::Start::At(&main),
                 ..spec
             })
             .unwrap();

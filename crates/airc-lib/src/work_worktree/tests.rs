@@ -26,10 +26,9 @@ fn the_lifecycle_lock_is_exclusive_per_full_card_id() {
             "same prefix, different card: free"
         );
         drop(held);
-        assert!(
-            try_lifecycle_lock(a).unwrap().is_some(),
-            "released: free again"
-        );
+        // Waited for, as a claim does, never asked for at once: a git that another test starts in this moment holds a copy
+        // of every open file until it has started, this lock's among them.
+        drop(lifecycle_lock(a).expect("released: the next to wait has it"));
         let locks = tmp.path().join(LEASE_ZONE_RELATIVE).join(".locks");
         assert!(
             locks.join(format!("{a}.lock")).exists(),
@@ -90,7 +89,7 @@ fn an_existing_worktree_is_reused_not_clobbered() {
             repo: &RepoId::new("Example/repo").unwrap(),
             clone_path: tmp.path(),
             branch: "irrelevant",
-            start_point: None,
+            start: Start::Base,
         };
         let outcome = ensure_worktree(&spec).expect("reuse path never shells git");
         assert_eq!(outcome, WorktreeOutcome::Reused(path.clone()));
@@ -142,7 +141,7 @@ fn creation_base_is_pinned_per_worktree_and_never_inferred_on_reuse() {
             repo: &RepoId::new("Example/repo").unwrap(),
             clone_path: &repo,
             branch: "first",
-            start_point: Some("main"),
+            start: Start::At("main"),
         };
         let first = ensure_worktree(&spec).unwrap().path().to_owned();
         assert_eq!(creation_base(&first).unwrap(), original);
@@ -244,7 +243,7 @@ fn default_allocation_uses_repository_policy_not_clone_head() {
                 repo: &RepoId::new("CambrianTech/continuum").unwrap(),
                 clone_path: &repo,
                 branch: "work",
-                start_point: None,
+                start: Start::Base,
             };
             let path = ensure_worktree(&spec).unwrap().path().to_owned();
             assert_eq!(resolve_commit(&path, "HEAD").unwrap(), integration);
@@ -299,7 +298,7 @@ fn default_allocation_uses_repository_policy_not_clone_head() {
             };
             assert!(ensure_worktree(&unknown)
                 .unwrap_err()
-                .contains("supply start_point"));
+                .contains("name a start commit"));
             assert!(!worktree_path_for(unknown.card_id).unwrap().exists());
             // Generic repositories use their recorded remote default, even
             // when it has an unfamiliar name and the clone is on main.
@@ -455,7 +454,7 @@ fn a_created_worktree_has_its_submodules_populated() {
                 repo: &RepoId::new("Example/repo").unwrap(),
                 clone_path: &main,
                 branch: "lease-branch",
-                start_point: Some("main"),
+                start: Start::At("main"),
             };
             let outcome = ensure_worktree(&spec).expect("worktree created");
             let path = match outcome {
