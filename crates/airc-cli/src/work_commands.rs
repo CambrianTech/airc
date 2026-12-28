@@ -27,8 +27,10 @@ use crate::work_cli::{CliAvailabilityState, CliCardState, CliPriority};
 
 mod merge;
 mod submission;
+mod swept;
 pub(crate) use merge::*;
 pub(crate) use submission::*;
+use swept::Swept;
 
 pub async fn run_create(
     home: &Path,
@@ -719,38 +721,40 @@ async fn retire_under_lifecycle(
     path: &Path,
     root: &Path,
     held: Option<&airc_lib::work_worktree::WorktreeLifecycleLock>,
-) -> Result<crate::worktree_retirement::Retirement, Box<dyn std::error::Error>> {
+) -> Result<crate::worktree_retirement::Retirement, crate::worktree_retirement::NotRetired> {
+    use crate::worktree_retirement::NotRetired;
     let _acquired = match held {
         Some(_) => None,
         None => match airc_lib::work_worktree::try_lifecycle_lock(card_id)? {
             Some(lock) => Some(lock),
             None => {
-                return Err(format!(
-                    "a claim or state change on {card_id} is in progress; retained"
-                )
-                .into())
+                return Err(NotRetired::kept(
+                    "in use",
+                    format!("a claim or state change on {card_id} is in progress; retained"),
+                ))
             }
         },
     };
     let terminal = airc
         .work_boards_in_subscribed_rooms()
-        .await?
+        .await
+        .map_err(|error| format!("the board could not be read: {error}"))?
         .iter()
         .flat_map(|board| board.snapshot().cards)
         .find(|card| card.card_id == card_id)
         .is_some_and(|card| matches!(card.state, CardState::Merged | CardState::Closed));
     if !terminal {
-        return Err(
-            format!("{card_id} is no longer Merged or Closed on the board; retained").into(),
-        );
+        return Err(NotRetired::kept(
+            "active card",
+            format!("{card_id} is no longer Merged or Closed on the board; retained"),
+        ));
     }
     // Blocking git and directory removal run on the blocking pool, never the daemon's runtime
     // (Cormac on #1694); the lifecycle lock above is held until it returns.
     let (path, root) = (path.to_path_buf(), root.to_path_buf());
-    Ok(
-        tokio::task::spawn_blocking(move || crate::worktree_retirement::retire(&path, &root))
-            .await??,
-    )
+    tokio::task::spawn_blocking(move || crate::worktree_retirement::retire(&path, &root))
+        .await
+        .map_err(|error| format!("retirement did not finish: {error}"))?
 }
 
 /// Spawn a sibling review card for `parent_id` if one doesn't already
@@ -1076,6 +1080,7 @@ pub(crate) async fn cleanup(
 
     if removable.is_empty() {
         println!("Nothing to remove.");
+        println!("{}", Swept::judged(&classifications));
         return Ok(());
     }
 
@@ -1091,9 +1096,7 @@ pub(crate) async fn cleanup(
     // --force: actually remove. Per-worktree error doesn't kill the
     // batch — surface the diagnostic, keep going. The operator
     // re-runs after fixing the specific issue.
-    let mut removed = 0usize;
-    let mut retained_branches = 0usize;
-    let mut failed = 0usize;
+    let mut swept = Swept::judged(&classifications);
     let total = removable.len();
     for (index, c) in removable.into_iter().enumerate() {
         eprintln!(
@@ -1104,33 +1107,34 @@ pub(crate) async fn cleanup(
         );
         let Some(card_id) = c.card_id else {
             eprintln!("✗ {} — no card id; retained", c.path.display());
-            failed += 1;
+            swept.failed += 1;
             continue;
         };
         match retire_under_lifecycle(airc, card_id, &c.path, &lease_root, None).await {
             Ok(outcome) => {
-                removed += 1;
+                swept.removed += 1;
                 if let Some(retained) = outcome.retained_branch {
                     eprintln!("checkout removed {}: {retained}", c.path.display());
-                    retained_branches += 1;
+                    swept.branches_kept += 1;
                 } else {
                     println!("removed {}", c.path.display());
                 }
             }
-            Err(error) => {
+            Err(crate::worktree_retirement::NotRetired::Kept { why, detail }) => {
+                println!("kept {} — {detail}", c.path.display());
+                *swept.kept.entry(why).or_default() += 1;
+            }
+            Err(crate::worktree_retirement::NotRetired::Failed(error)) => {
                 eprintln!("✗ {} — {error}", c.path.display());
-                failed += 1;
+                swept.failed += 1;
             }
         }
     }
-    println!("{removed} checkout(s) removed; {retained_branches} branch(es) retained; {failed} checkout retirement(s) failed.");
-    if failed != 0 || retained_branches != 0 {
-        return Err(format!(
-            "{failed} checkout retirement(s) failed; {retained_branches} branch(es) retained after checkout removal; inspect diagnostics, do not retry removed checkouts"
-        )
-        .into());
+    println!("{swept}");
+    match swept.failed {
+        0 => Ok(()),
+        _ => Err(swept.to_string().into()),
     }
-    Ok(())
 }
 
 /// One scan result for `run_cleanup`'s table + the force loop.
