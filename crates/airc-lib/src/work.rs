@@ -174,9 +174,24 @@ pub struct MarkPullRequestMerged {
     pub card_id: WorkCardId,
     pub pull_request: airc_work::model::PullRequestRef,
     pub merged_at_ms: u64,
-    /// The submission a merge seen from outside was matched to; `None` when the caller merged the
-    /// pull request itself. Carried into the event, where the board's fold guards on it.
-    pub seen: Option<airc_work::event::SeenSubmission>,
+}
+
+/// Attest that a pull request was seen merged from outside airc, with the submission its merged
+/// commit was matched to. The board applies it only while the card is still in Review on that
+/// pull request with that latest submission (`airc_work::event::PullRequestSeenMerged`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkPullRequestSeenMerged {
+    pub card_id: WorkCardId,
+    pub pull_request: airc_work::model::PullRequestRef,
+    pub merged_at_ms: u64,
+    pub seen: SeenSubmission,
+}
+
+/// The submission a merge seen from outside was matched to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeenSubmission {
+    pub submission_id: airc_work::SubmissionId,
+    pub head: airc_work::GitObjectId,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -799,7 +814,26 @@ impl Airc {
             pull_request: request.pull_request,
             merged_by: self.peer_id(),
             merged_at_ms: request.merged_at_ms,
-            seen: request.seen,
+        });
+        self.publish_work_event_in(room, &event).await?;
+        Ok(())
+    }
+
+    /// Attest a merge seen from outside airc in the card's room. The board decides whether it
+    /// still applies when it folds the event; the caller reads the card afterwards to know.
+    pub async fn mark_pull_request_seen_merged_in(
+        &self,
+        room: &Room,
+        request: MarkPullRequestSeenMerged,
+    ) -> Result<(), AircError> {
+        self.ensure_work_card_in_room(room, request.card_id).await?;
+        let event = WorkEvent::PullRequestSeenMerged(airc_work::event::PullRequestSeenMerged {
+            card_id: request.card_id,
+            pull_request: request.pull_request,
+            submission_id: request.seen.submission_id,
+            head: request.seen.head,
+            merged_by: self.peer_id(),
+            merged_at_ms: request.merged_at_ms,
         });
         self.publish_work_event_in(room, &event).await?;
         Ok(())

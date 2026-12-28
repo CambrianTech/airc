@@ -19,6 +19,8 @@ airc-work = { path = "../airc-work" }
 thiserror = "1"
 
 [dev-dependencies]
+# Boards built from events (airc-work/src/fixtures.rs), for the cross-reader test.
+airc-work = { path = "../airc-work", features = ["test-fixtures"] }
 airc-blobs = { path = "../airc-blobs" }
 airc-protocol = { path = "../airc-protocol" }
 tokio = { version = "1", features = ["rt", "macros"] }

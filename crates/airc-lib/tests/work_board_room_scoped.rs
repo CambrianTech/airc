@@ -82,7 +82,6 @@ async fn review_and_merge_keep_the_selected_room_without_changing_default() {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_millis() as u64,
-        seen: None,
     };
     assert!(alice
         .mark_pull_request_merged(request.clone())

@@ -13,8 +13,7 @@
 use std::collections::BTreeMap;
 
 use airc_lib::gh::client::{GhClient, MergedPr, PrsMergedArgs};
-use airc_lib::Airc;
-use airc_work::event::SeenSubmission;
+use airc_lib::{Airc, SeenSubmission};
 use airc_work::model::{CardState, PullRequestRef, WorkCard};
 
 /// A card the board should show Merged.
@@ -23,9 +22,9 @@ struct Settled {
     card: airc_lib::WorkCardId,
     pull_request: PullRequestRef,
     merged_at_ms: u64,
-    /// The submission the merged commit was matched to. It travels in the merged event, and the
-    /// board's fold refuses the merge if the card has moved past it by then: the cards here were
-    /// read before GitHub was asked, and a card can be resubmitted or relinked meanwhile.
+    /// The submission the merged commit was matched to. It travels in the event, and the board's
+    /// fold refuses the merge if the card has moved past it by then: the cards here were read
+    /// before GitHub was asked, and a card can be resubmitted, relinked or closed meanwhile.
     seen: SeenSubmission,
 }
 

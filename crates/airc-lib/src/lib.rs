@@ -227,11 +227,11 @@ pub use webrtc_media::{
 pub use work::{
     AllocateWorkspace, ChangeWorkCardState, ChangeWorkLaneState, ClaimManagerHat, ClaimWorkCard,
     ClaimableWorkItem, ClaimableWorkQuery, CreateWorkCard, CreateWorkLane, HeartbeatWorkClaim,
-    HeartbeatWorkspace, LinkCardPullRequest, MarkPullRequestMerged, ObserveLocalGitWorkspace,
-    ObservePullRequests, ObservedLocalGitWorkspace, ObservedPullRequests, ReleaseManagerHat,
-    ReleaseWorkClaim, ReleaseWorkspace, RelinkCardPullRequest, ReportAgentAvailability,
-    RequestWorkspace, ReviewWorkSubmission, SubmitWork, UpdateWorkCard, WorkQueueStatus,
-    WorkQueueStatusQuery, WORK_BOARD_PROJECTION_PAGE_SIZE,
+    HeartbeatWorkspace, LinkCardPullRequest, MarkPullRequestMerged, MarkPullRequestSeenMerged,
+    ObserveLocalGitWorkspace, ObservePullRequests, ObservedLocalGitWorkspace, ObservedPullRequests,
+    ReleaseManagerHat, ReleaseWorkClaim, ReleaseWorkspace, RelinkCardPullRequest,
+    ReportAgentAvailability, RequestWorkspace, ReviewWorkSubmission, SeenSubmission, SubmitWork,
+    UpdateWorkCard, WorkQueueStatus, WorkQueueStatusQuery, WORK_BOARD_PROJECTION_PAGE_SIZE,
 };
 pub use work_manager::{
     SeededWorkCard, WorkBacklogSeedCandidate, WorkBacklogSeedOutcome, WorkBacklogSeedResult,
