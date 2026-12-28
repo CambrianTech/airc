@@ -751,25 +751,25 @@ impl WorkBoardProjection {
     ) -> Result<Fold, ProjectionError> {
         let card = self.card_mut(e.card_id)?;
         let on_this_pull_request = card.pull_request.as_ref() == Some(&e.pull_request);
+        let latest_is_the_one_seen = card.latest_submission().is_some_and(|latest| {
+            latest.submission_id == e.submission_id && latest.head.commit() == Some(&e.head)
+        });
         match card.state {
             // The same merge recorded again, by this peer or another, is not news.
-            CardState::Merged if on_this_pull_request => return Ok(Fold::Unchanged),
-            CardState::Merged | CardState::Closed => {
-                return Ok(Fold::Unapplied(Unapplied::Settled))
+            CardState::Merged if on_this_pull_request => Ok(Fold::Unchanged),
+            CardState::Merged | CardState::Closed => Ok(Fold::Unapplied(Unapplied::Settled)),
+            CardState::Review if on_this_pull_request && latest_is_the_one_seen => {
+                card.state = CardState::Merged;
+                card.updated_at_ms = e.merged_at_ms;
+                Ok(Fold::Changed)
             }
-            _ => {}
+            // Resubmitted, relinked or taken back to work since the merge was seen: that sighting is not this card's.
+            CardState::Review
+            | CardState::Open
+            | CardState::Claimed
+            | CardState::InProgress
+            | CardState::Blocked => Ok(Fold::Unapplied(Unapplied::Superseded)),
         }
-        let as_seen = card.state == CardState::Review
-            && on_this_pull_request
-            && card.latest_submission().is_some_and(|latest| {
-                latest.submission_id == e.submission_id && latest.head.commit() == Some(&e.head)
-            });
-        if !as_seen {
-            return Ok(Fold::Unapplied(Unapplied::Superseded));
-        }
-        card.state = CardState::Merged;
-        card.updated_at_ms = e.merged_at_ms;
-        Ok(Fold::Changed)
     }
 
     fn apply_hygiene_report_recorded(
