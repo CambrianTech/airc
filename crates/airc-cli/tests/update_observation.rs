@@ -651,7 +651,11 @@ case "$1" in
     fi
     cp "$UPDATE_TEST_ORIGINAL" "$2" ;;
   --prebuilt)
-    cp "$2" "$UPDATE_TEST_CURRENT"
+    # Publish as install.sh does: a sibling, then a rename. Writing over the file a process
+    # is executing makes macOS kill that process (the updater here), with no exit code and
+    # no output: this case failed that way on canary 2026-12-27 and twice on #1775.
+    cp "$2" "$UPDATE_TEST_CURRENT.new"
+    mv -f "$UPDATE_TEST_CURRENT.new" "$UPDATE_TEST_CURRENT"
     echo 'fixture installer failed after publication' >&2
     exit 23 ;;
   *) exit 91 ;;
