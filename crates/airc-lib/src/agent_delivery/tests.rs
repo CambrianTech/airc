@@ -244,6 +244,72 @@ async fn backlog_is_counted_once_and_settles_when_searched() {
     assert_eq!(next.live_events().len(), 1);
     assert_eq!(next.live_events()[0].lamport, 5002);
 }
+// what this catches: Codex's review of airc#1774. A count reads only the newest
+// `HISTORY_COUNT_CAP` events of its range. When every one of those is routed out and an older
+// event matches, the store answers "none counted, more below". Dropped as nothing, the turn
+// settled its history with that older event never mentioned. It is kept, and shown once.
+#[tokio::test]
+async fn a_count_of_none_among_the_newest_rows_still_says_older_history_exists() {
+    let (_dir, airc, room) = fixture().await;
+    append(&airc, room, 1).await; // the older event the filter matches
+    let cap = airc_core::HISTORY_COUNT_CAP;
+    for n in 2..=cap + 1 {
+        airc.append_event(TranscriptEvent {
+            headers: Headers::from([("airc.test.hidden".to_string(), "1".to_string())]),
+            ..TranscriptEvent {
+                event_id: EventId::from_u128(n as u128),
+                room_id: room,
+                peer_id: airc.peer_id(),
+                client_id: airc.client_id(),
+                kind: TranscriptKind::Message,
+                occurred_at_ms: n,
+                lamport: n,
+                target: MentionTarget::All,
+                headers: Headers::new(),
+                body: Some(Body::text("hidden by its header")),
+                attachment: None,
+                receipt: None,
+                metadata: serde_json::Value::Null,
+            }
+        })
+        .await
+        .unwrap();
+    }
+    let me = airc.addressee().await.unwrap();
+    let not_hidden = || {
+        airc_core::HeaderFilter::Not(Box::new(airc_core::HeaderFilter::Has {
+            key: "airc.test.hidden".into(),
+        }))
+    };
+    let mut turn = airc
+        .prepare_agent_delivery("consumer", 64, 8)
+        .await
+        .unwrap();
+    let found = turn
+        .history_summary(not_hidden(), None, |_| true, &me, WINDOW)
+        .await
+        .unwrap()
+        .unwrap();
+    let count = found.counted.unwrap();
+    assert_eq!(
+        (count.count, count.more, count.newest_ms),
+        (0, true, None),
+        "none among the newest rows, and the range was not read whole"
+    );
+    assert!(!count.says_nothing());
+    turn.acknowledge(0, true).await.unwrap();
+    // Shown once: the next turn does not count again.
+    let mut next = airc
+        .prepare_agent_delivery("consumer", 64, 8)
+        .await
+        .unwrap();
+    assert!(next
+        .history_summary(not_hidden(), None, |_| true, &me, WINDOW)
+        .await
+        .unwrap()
+        .is_none_or(|summary| summary.counted.is_none()));
+}
+
 fn request(airc: &Airc, room: RoomId, n: u64) -> TranscriptEvent {
     TranscriptEvent {
         event_id: EventId::from_u128(n as u128),

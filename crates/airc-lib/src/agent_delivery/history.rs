@@ -73,7 +73,7 @@ impl AgentDeliveryTurn {
                     own_sends,
                 )
                 .await?;
-            (count.count > 0).then_some(count)
+            (!count.says_nothing()).then_some(count)
         };
         let shown = |e: &TranscriptEvent| keep(e) && !own_sends.is_some_and(|r| r.is_self_event(e));
         let page = self.addressed_history(shown, me, window).await?;

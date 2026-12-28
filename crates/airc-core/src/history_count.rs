@@ -72,6 +72,13 @@ impl HistoryCount {
         }
     }
 
+    /// Whether this count tells a reader nothing: no match, in a range read whole. A zero
+    /// from a range read only in part is not nothing: a match may lie below what was read,
+    /// and a reader told nothing would settle past it unseen (Codex's review of airc#1774).
+    pub fn says_nothing(&self) -> bool {
+        self.count == 0 && !self.more
+    }
+
     /// Count one event at `occurred_at_ms` into this range.
     pub fn with_event(self, occurred_at_ms: u64) -> HistoryCount {
         self.merge(HistoryCount {
@@ -123,6 +130,10 @@ mod tests {
         // A range read only in part says "more" whatever it counted; one read whole says what it is.
         assert!(HistoryCount::of_newest([7]).of_walk(false).more);
         assert!(!HistoryCount::of_newest([7]).of_walk(true).more);
+        // No match among the rows read is nothing only when the range was read whole.
+        let none = HistoryCount::of_newest([]);
+        assert!(none.of_walk(true).says_nothing());
+        assert!(!none.of_walk(false).says_nothing());
         let under = HistoryCount::of_newest([7, 3]);
         assert_eq!(
             (under.count, under.more, under.oldest_ms),
