@@ -295,7 +295,16 @@ fn resolve_update_target(
             )?;
             target
         }
-        None => git_text(source, ["rev-parse", "--verify", channel_ref])?,
+        None => {
+            let selected = crate::update_target::select(source, channel_ref)?;
+            if selected.behind_tip > 0 {
+                println!(
+                    "{channel_ref} is {} commit(s) ahead of its newest published build; installing {}.",
+                    selected.behind_tip, selected.commit
+                );
+            }
+            selected.commit
+        }
     };
     Ok(target)
 }
@@ -1048,6 +1057,16 @@ mod tests {
         let (_, before, again) =
             super::prepare_owned_worktree(&source, &worktree, &target).unwrap();
         assert_eq!(before, again);
+        // An unpinned update takes the newest PUBLISHED commit: the tip only once its release exists.
+        let origin = source.to_string_lossy().into_owned();
+        git(&["remote", "add", "origin", &origin]);
+        assert!(super::resolve_update_target(&source, "origin/canary", None).is_err());
+        git(&["tag", &format!("canary-{published}"), &published]);
+        assert_eq!(
+            super::resolve_update_target(&source, "origin/canary", None).unwrap(),
+            published
+        );
+        git(&["tag", &format!("canary-{tip}"), &tip]);
         assert_eq!(
             super::resolve_update_target(&source, "origin/canary", None).unwrap(),
             tip

@@ -104,6 +104,7 @@ mod update_rollback;
 #[cfg(windows)]
 mod update_session;
 mod update_shutdown;
+mod update_target;
 mod work_cli;
 mod work_commands;
 mod work_commands_gh;
