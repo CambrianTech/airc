@@ -103,6 +103,18 @@ impl WorkBoardProjection {
         .ok_or(Reason::UnknownSubmission)
     }
 
+    /// The parent's newest submission, when `review_card` is bound to an older one. A verdict
+    /// filed on such a card attaches to work its author has replaced, and the merge gate reads
+    /// only the newest submission's verdicts, so the reviewer's pass would never be seen
+    /// (continuum card 55b808b7, 2026-12-29: a pass filed on the card of the submission before
+    /// last). `None` for a card bound to the newest, an unbound card, or no review card.
+    pub fn superseded_by(&self, review_card: WorkCardId) -> Option<crate::SubmissionId> {
+        let bound = self.review_request(review_card)?.submission_id;
+        let parent = self.card(self.card(review_card)?.reviews?)?;
+        let newest = parent.latest_submission()?.submission_id;
+        (newest != bound).then_some(newest)
+    }
+
     pub fn submission_review(
         &self,
         id: crate::WorkReviewId,

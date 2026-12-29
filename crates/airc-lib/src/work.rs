@@ -2029,6 +2029,19 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(corrected_review, review_card);
+        // what this catches (continuum card 55b808b7): a verdict filed on the review card of a
+        // submission its author has replaced, taken as if it judged the newest.
+        let both = airc.work_board_in(&room).await.unwrap();
+        assert_eq!(
+            both.superseded_by(review_card),
+            Some(corrected.submission_id)
+        );
+        assert_eq!(both.superseded_by(corrected_review), None);
+        assert_eq!(
+            both.superseded_by(parent),
+            None,
+            "a card that reviews nothing"
+        );
         let other_room = airc.join("unrelated").await.unwrap();
         assert!(airc
             .ensure_submission_review_in(&other_room, parent, submission.submission_id, handoff)
