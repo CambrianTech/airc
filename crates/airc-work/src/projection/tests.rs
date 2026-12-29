@@ -2237,15 +2237,17 @@ mod checkout {
     use crate::model::CheckoutUse;
     use crate::{SubmissionId, WorkReviewOutcome};
 
+    /// The batch reading and the single-card reading, which must agree.
     fn use_of(board: &WorkBoardProjection, card: WorkCardId) -> CheckoutUse {
         let found = board
             .checkout_cards()
             .into_iter()
             .find(|read| read.card.card_id == card);
-        match found {
-            Some(read) => read.checkout_use,
-            None => panic!("the board holds no card {card}"),
-        }
+        let Some(read) = found else {
+            panic!("the board holds no card {card}")
+        };
+        assert_eq!(board.checkout_use_of(card), Some(read.checkout_use));
+        read.checkout_use
     }
 
     // what this catches: a checkout kept because its card is merely not finished (nobody holds
@@ -2345,5 +2347,7 @@ mod checkout {
 
         // A review of a card this board does not hold is never read as over.
         assert_eq!(use_of(&board, stray), CheckoutUse::Unheld);
+        // A card this board does not hold has no reading at all.
+        assert_eq!(board.checkout_use_of(WorkCardId::from_u128(51)), None);
     }
 }

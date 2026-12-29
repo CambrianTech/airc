@@ -746,14 +746,25 @@ async fn retire_under_lifecycle(
             }
         },
     };
-    let proof = airc
+    let boards = airc
         .work_boards_in_subscribed_rooms()
         .await
-        .map_err(|error| format!("the board could not be read: {error}"))?
+        .map_err(|error| format!("the board could not be read: {error}"))?;
+    let mut held_on = boards
         .iter()
-        .flat_map(|board| board.checkout_cards())
-        .find(|card| card.card_id == card_id)
-        .and_then(|card| Proof::of(card.checkout_use, asked));
+        .filter_map(|board| board.checkout_use_of(card_id));
+    let proof = match (held_on.next(), held_on.next()) {
+        (Some(checkout_use), None) => Proof::of(checkout_use, asked),
+        // Two boards hold the id: neither is taken as the card's, the same as the scan's
+        // short-id collision (Codex on airc#1778).
+        (Some(_), Some(_)) => {
+            return Err(NotRetired::kept(
+                "ambiguous card",
+                format!("{card_id} is on more than one subscribed board; retained"),
+            ))
+        }
+        (None, _) => None,
+    };
     let Some(proof) = proof else {
         return Err(NotRetired::kept(
             "active card",
