@@ -53,6 +53,8 @@ pub enum WorkEvent {
     PullRequestMerged(PullRequestMerged),
     /// A merge recorded on the board's approval of its card; folded only while that approval stands.
     ApprovedPullRequestMerged(ApprovedPullRequestMerged),
+    /// A merge seen from outside; folded only while the card is still what the publisher matched it to.
+    PullRequestSeenMerged(PullRequestSeenMerged),
     HygieneReportRecorded(HygieneReportRecorded),
     ManagerHatClaimed(ManagerHatClaimed),
     ManagerHatReleased(ManagerHatReleased),
@@ -106,6 +108,7 @@ impl WorkEvent {
             WorkEvent::PullRequestRelinked(e) => e.relinked_at_ms,
             WorkEvent::PullRequestMerged(e) => e.merged_at_ms,
             WorkEvent::ApprovedPullRequestMerged(e) => e.merged_at_ms,
+            WorkEvent::PullRequestSeenMerged(e) => e.merged_at_ms,
             WorkEvent::HygieneReportRecorded(e) => e.report.recorded_at_ms,
             WorkEvent::ManagerHatClaimed(e) => e.claimed_at_ms,
             WorkEvent::ManagerHatReleased(e) => e.released_at_ms,
@@ -552,6 +555,22 @@ pub struct PullRequestRelinked {
 pub struct PullRequestMerged {
     pub card_id: WorkCardId,
     pub pull_request: PullRequestRef,
+    pub merged_by: PeerId,
+    pub merged_at_ms: u64,
+}
+
+/// A pull request the publisher did not merge but saw merged (on GitHub's page, by a raw `gh pr merge`), with the
+/// submission the merged commit was matched to. The fold applies it only while the card, as of this event, is still
+/// in Review on this pull request with that latest submission: the publisher read the board before it asked GitHub,
+/// and a card resubmitted, relinked or closed meanwhile is never settled on what it used to be (card 00d2fb63).
+/// It travels under the review extension hint, which a reader that does not know this kind drops without touching
+/// its board, so no reader can take it for an unconditional [`PullRequestMerged`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequestSeenMerged {
+    pub card_id: WorkCardId,
+    pub pull_request: PullRequestRef,
+    pub submission_id: crate::SubmissionId,
+    pub head: GitObjectId,
     pub merged_by: PeerId,
     pub merged_at_ms: u64,
 }

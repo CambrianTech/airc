@@ -190,6 +190,11 @@ pub trait GhClient: Send + Sync {
     /// The open pull request whose head is `head`, if any (`gh pr list --head`; REST
     /// `pulls?head=owner:branch`).
     async fn pr_for_branch(&self, args: PrForBranchArgs) -> Result<Option<PrSummary>, GhError>;
+
+    /// Which of the named pull requests of one repository are merged, in ONE request
+    /// (`gh api graphql`; REST clients post the same document to `/graphql`). A pull request the
+    /// answer does not report merged is absent: open, closed unmerged, or unknown.
+    async fn prs_merged(&self, args: PrsMergedArgs) -> Result<Vec<MergedPr>, GhError>;
 }
 
 #[derive(Debug, Clone)]
@@ -733,6 +738,9 @@ pub fn parse_pr_url(stdout: &str) -> Result<PrCreated, GhError> {
         number,
     })
 }
+
+mod merged;
+pub use merged::{merged_prs_query, parse_merged_prs, MergedAnswer, MergedPr, PrsMergedArgs};
 
 #[cfg(test)]
 mod tests;

@@ -539,3 +539,43 @@ async fn a_redirect_off_the_api_origin_is_refused_and_never_sent() {
     }
     assert_eq!(join_server(server).await.len(), 1);
 }
+
+// what this catches: the merged question sent anywhere but POST /graphql, as more than one
+// request, or decoded from the wrong fields.
+#[tokio::test]
+async fn merged_pull_requests_are_one_post_to_graphql() {
+    let (base, server) = scripted_server(vec![(
+        200,
+        r#"{"data":{"repository":{"p7":{"number":7,"merged":true,"mergedAt":"2026-12-28T20:26:00Z","headRefOid":"bbbb"},"p8":{"number":8,"merged":false,"mergedAt":null,"headRefOid":"cccc"}}}}"#,
+    )])
+    .await;
+    let client = ReqwestGhClient::for_test(base, "test-token-sekrit".to_string()).expect("client");
+    let merged = client
+        .prs_merged(PrsMergedArgs {
+            repo: "octo/repo".to_string(),
+            numbers: vec![7, 8],
+        })
+        .await
+        .expect("the answer");
+    assert_eq!(merged.iter().map(|pr| pr.number).collect::<Vec<_>>(), [7]);
+    assert_eq!(merged[0].head_sha, "bbbb");
+
+    let requests = join_server(server).await;
+    assert_eq!(
+        requests.len(),
+        1,
+        "one request for every pull request asked about"
+    );
+    assert!(
+        requests[0].starts_with("POST /graphql HTTP/1.1"),
+        "request was:\n{}",
+        requests[0]
+    );
+    for expected in ["p7: pullRequest(number: 7)", "p8: pullRequest(number: 8)"] {
+        assert!(
+            requests[0].contains(expected),
+            "missing {expected}:\n{}",
+            requests[0]
+        );
+    }
+}

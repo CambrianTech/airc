@@ -40,7 +40,10 @@ pub(crate) fn work_event_body_hint(event: &WorkEvent) -> &'static str {
     match event {
         WorkEvent::WorkSubmissionReviewed(_)
         | WorkEvent::SubmissionReviewRequested(_)
-        | WorkEvent::ReviewRejected(_) => BODY_HINT_FORGE_WORK_REVIEW,
+        | WorkEvent::ReviewRejected(_)
+        // A reader that does not know this kind must not fail its board read on it, and must never take it for a
+        // plain merge: under the extension hint such a reader drops it and keeps the card as it was.
+        | WorkEvent::PullRequestSeenMerged(_) => BODY_HINT_FORGE_WORK_REVIEW,
         WorkEvent::CardCreated(_)
         | WorkEvent::CardUpdated(_)
         | WorkEvent::CardClaimed(_)
@@ -190,6 +193,7 @@ pub(crate) fn event_kind(event: &WorkEvent) -> &'static str {
         WorkEvent::PullRequestRelinked(_) => "pull_request_relinked",
         WorkEvent::PullRequestMerged(_) => "pull_request_merged",
         WorkEvent::ApprovedPullRequestMerged(_) => "approved_pull_request_merged",
+        WorkEvent::PullRequestSeenMerged(_) => "pull_request_seen_merged",
         WorkEvent::HygieneReportRecorded(_) => "hygiene_report_recorded",
         WorkEvent::ManagerHatClaimed(_) => "manager_hat_claimed",
         WorkEvent::ManagerHatReleased(_) => "manager_hat_released",

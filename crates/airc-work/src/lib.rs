@@ -43,9 +43,9 @@ pub use event::{
     GitCommitObserved, GitDirtyStateChanged, HygieneReportRecorded, LaneCreated, LaneStateChanged,
     ManagerHatClaimed, ManagerHatReleased, PullRequestCheckSuiteChanged, PullRequestLinked,
     PullRequestMergeStateChanged, PullRequestMerged, PullRequestRelinked,
-    PullRequestReviewSubmitted, RejectedSubmission, RejectedWorkReview, SubmissionHead,
-    SubmissionRejectionReason, SubmissionReviewRequested, WorkCardClaimed, WorkEvent,
-    WorkReviewOutcome, WorkReviewRejectionReason, WorkSubmission, WorkSubmissionReview,
+    PullRequestReviewSubmitted, PullRequestSeenMerged, RejectedSubmission, RejectedWorkReview,
+    SubmissionHead, SubmissionRejectionReason, SubmissionReviewRequested, WorkCardClaimed,
+    WorkEvent, WorkReviewOutcome, WorkReviewRejectionReason, WorkSubmission, WorkSubmissionReview,
     WorkspaceAllocated, WorkspaceDrainCompleted, WorkspaceDrainRequested, WorkspaceHeartbeat,
     WorkspacePressureReported, WorkspaceReleased, WorkspaceRequested,
 };
