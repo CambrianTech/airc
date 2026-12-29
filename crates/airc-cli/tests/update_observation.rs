@@ -142,6 +142,19 @@ fn git(source: &Path, args: &[&str]) {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+/// Mark the fixture checkout's HEAD as a published build: the channel release tag an unpinned update selects by.
+fn publish_head(source: &Path) {
+    let head = hidden(&mut Command::new("git"))
+        .arg("-C")
+        .arg(source)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    assert!(head.status.success());
+    let tag = format!("canary-{}", String::from_utf8(head.stdout).unwrap().trim());
+    git(source, &["tag", &tag, "HEAD"]);
+}
+
 struct Fixture {
     child: Child,
 }
@@ -380,6 +393,7 @@ fn public_update_verifies_current_owner_and_preserves_stopped_state() {
         String::from_utf8_lossy(&out.stderr)
     );
     git(&source, &["checkout", "-B", "canary", sha]);
+    publish_head(&source);
     isolated_windows_owner(&source);
     git(
         &source,
@@ -698,6 +712,7 @@ if($PrepareArtifact){
             "isolated failing installer",
         ],
     );
+    publish_head(&source);
     let current = temp
         .path()
         .join(format!("current{}", std::env::consts::EXE_SUFFIX));
