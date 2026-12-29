@@ -49,12 +49,14 @@ mod default_ref;
 mod history;
 mod resume;
 mod unanchored;
+mod use_guard;
 
 pub use allocation::{
     allocation_evidence, decode_allocation_evidence, AllocationEvidence, ALLOCATION_REF,
 };
 pub use history::complete_card_history;
 pub use resume::Start;
+pub use use_guard::{hold_use, take_unused, InUse, Unused, UseRefused};
 
 /// Read only the recorded creation base. Legacy worktrees have no anchor: callers
 /// must ask for an explicit base rather than infer one from HEAD or a remote.
@@ -100,8 +102,8 @@ pub fn worktree_path_for(card_id: WorkCardId) -> Option<PathBuf> {
 /// The lifecycle lock for one card's worktree: publishing a claim or a state change and
 /// creating/reusing the worktree, versus retirement's board re-read and removal, are
 /// mutually exclusive on this machine (card bac19e3c). It serializes LIFECYCLE steps only:
-/// a process already working inside the worktree holds nothing, so this is not custody of
-/// the files, and retirement must still prove the tree quiescent on its own.
+/// a process already working inside the worktree does not hold it. Use of the files is the
+/// use guard (`use_guard`), taken under this lock.
 ///
 /// Keyed by the FULL card id, never the shown prefix two cards can share. The file lives in
 /// `~/.airc/worktrees/.locks/`, outside every worktree, so removing a worktree never deletes
@@ -111,12 +113,18 @@ pub struct WorktreeLifecycleLock {
     _file: std::fs::File,
 }
 
-fn lifecycle_lock_file(card_id: WorkCardId) -> Result<std::fs::File, String> {
+/// `~/.airc/worktrees/.locks`, made if absent: a lifecycle lock per card and a use guard per
+/// checkout directory.
+fn locks_dir() -> Result<PathBuf, String> {
     let dir = worktree_root()
         .ok_or_else(|| "HOME/USERPROFILE not set; cannot resolve ~/.airc/worktrees/".to_string())?
         .join(".locks");
     std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-    let path = dir.join(format!("{card_id}.lock"));
+    Ok(dir)
+}
+
+fn lifecycle_lock_file(card_id: WorkCardId) -> Result<std::fs::File, String> {
+    let path = locks_dir()?.join(format!("{card_id}.lock"));
     std::fs::OpenOptions::new()
         .read(true)
         .write(true)

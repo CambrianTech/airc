@@ -168,6 +168,21 @@ pub enum WorkAction {
         /// Work card id: the full UUID, or the short form the board shows.
         card_id: String,
     },
+    /// Run a tool in a card's checkout, holding the checkout in use: for as long as the tool
+    /// or anything it starts is alive, cleanup and the steward keep the checkout.
+    ///
+    /// `airc work in 16a32e04 -- cargo test`
+    In {
+        /// Subscribed room containing the card (read only for a short id); does not change
+        /// the current room.
+        #[arg(long)]
+        room: Option<String>,
+        /// Work card id: the full UUID, or the short form the board shows.
+        card_id: String,
+        /// The tool and its arguments, after `--`. It starts in the checkout's root.
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
     /// Mark a work card closed so it no longer appears as claimable.
     Close {
         /// Subscribed room containing the card; does not change the current room.
@@ -585,6 +600,11 @@ impl WorkArgs {
             WorkAction::Show { room, card_id } => {
                 crate::work_show::run_show(&home, room, card_id).await
             }
+            WorkAction::In {
+                room,
+                card_id,
+                command,
+            } => crate::work_in::run_in(&home, room, card_id, command).await,
             WorkAction::Close { room, card_id } => {
                 work_commands::run_close(&home, room, card_id).await
             }
