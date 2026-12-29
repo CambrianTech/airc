@@ -2227,3 +2227,127 @@ fn the_owners_own_events_renew_her_lease() {
         "a stranger's event is not her presence"
     );
 }
+
+mod checkout {
+    use super::*;
+    use crate::fixtures::{
+        claimed, created, folded, log, merged, reviewed, reviewed_by, CARD, OWNER, REVIEWER,
+        REVIEW_CARD, SUBMISSION,
+    };
+    use crate::model::CheckoutUse;
+    use crate::{SubmissionId, WorkReviewOutcome};
+
+    /// The batch reading and the single-card reading, which must agree.
+    fn use_of(board: &WorkBoardProjection, card: WorkCardId) -> CheckoutUse {
+        let found = board
+            .checkout_cards()
+            .into_iter()
+            .find(|read| read.card.card_id == card);
+        let Some(read) = found else {
+            panic!("the board holds no card {card}")
+        };
+        assert_eq!(board.checkout_use_of(card), Some(read.checkout_use));
+        read.checkout_use
+    }
+
+    // what this catches: a checkout kept because its card is merely not finished (nobody holds
+    // an Open card), or one retired under a claim: a lapsed lease does not show its holder left
+    // the directory (Codex's review of airc#1775), so every claimed state is held.
+    #[test]
+    fn a_work_cards_checkout_is_unheld_only_when_the_card_is_open() {
+        let mut board = WorkBoardProjection::new();
+        folded(&mut board, &created(CARD, None));
+        let Some(open) = board.card(WorkCardId::from_u128(CARD)).cloned() else {
+            panic!("the card was created")
+        };
+        let in_state = |state| {
+            let mut card = open.clone();
+            card.state = state;
+            card.checkout_use()
+        };
+        assert_eq!(in_state(CardState::Merged), CheckoutUse::Finished);
+        assert_eq!(in_state(CardState::Closed), CheckoutUse::Finished);
+        assert_eq!(in_state(CardState::Open), CheckoutUse::Unheld);
+        for state in [
+            CardState::Claimed,
+            CardState::InProgress,
+            CardState::Review,
+            CardState::Blocked,
+        ] {
+            assert_eq!(in_state(state), CheckoutUse::Held, "{state:?}");
+        }
+    }
+
+    // what this catches: a review card's checkout kept for ever because the card stays Claimed
+    // after its verdict (the M5, 2026-12-28: 173 checkouts, 76 GB), and the opposite errors: an
+    // unbound review card ended by a verdict it may give again, or a review ended because the
+    // board does not hold what it reviews.
+    #[test]
+    fn a_review_cards_checkout_is_finished_when_its_review_is_over() {
+        let mut board = WorkBoardProjection::new();
+        for event in log() {
+            folded(&mut board, &event);
+        }
+        let parent = WorkCardId::from_u128(CARD);
+        let unbound = WorkCardId::from_u128(REVIEW_CARD);
+        let submission = SubmissionId::from_u128(SUBMISSION);
+        let bound = crate::event::submission_review_card_id(parent, submission);
+        let WorkEvent::CardCreated(mut handoff) = created(0, Some(CARD)) else {
+            panic!("fixture: created() is a card creation")
+        };
+        handoff.card_id = bound;
+        let requested = WorkEvent::SubmissionReviewRequested(SubmissionReviewRequested {
+            card: handoff,
+            submission_id: submission,
+        });
+        assert_eq!(folded(&mut board, &requested), Fold::Changed);
+        let bound_claim = 30;
+        let WorkEvent::CardClaimed(mut claim) = claimed(0, bound_claim, REVIEWER, 26) else {
+            panic!("fixture: claimed() is a claim")
+        };
+        claim.card_id = bound;
+        assert_eq!(
+            folded(&mut board, &WorkEvent::CardClaimed(claim)),
+            Fold::Changed
+        );
+        let stray = WorkCardId::from_u128(50);
+        folded(&mut board, &created(50, Some(999)));
+
+        for card in [parent, unbound, bound] {
+            assert_eq!(
+                use_of(&board, card),
+                CheckoutUse::Held,
+                "before any verdict"
+            );
+        }
+
+        // A verdict on the unbound card: it may judge a later submission too.
+        assert_eq!(folded(&mut board, &reviewed(100)), Fold::Changed);
+        assert_eq!(use_of(&board, unbound), CheckoutUse::Held);
+
+        // The bound card's verdict is its whole work.
+        let WorkEvent::WorkSubmissionReviewed(mut verdict) =
+            reviewed_by(101, REVIEWER, 0, bound_claim, WorkReviewOutcome::Failed)
+        else {
+            panic!("fixture: reviewed_by() is a verdict")
+        };
+        verdict.review_card_id = bound;
+        assert_eq!(
+            folded(&mut board, &WorkEvent::WorkSubmissionReviewed(verdict)),
+            Fold::Changed
+        );
+        assert_eq!(use_of(&board, bound), CheckoutUse::Finished);
+        assert_eq!(use_of(&board, parent), CheckoutUse::Held);
+        assert_eq!(use_of(&board, unbound), CheckoutUse::Held);
+
+        // What it reviews is merged: every review of it is over.
+        assert_eq!(folded(&mut board, &merged(7, OWNER)), Fold::Changed);
+        assert_eq!(use_of(&board, parent), CheckoutUse::Finished);
+        assert_eq!(use_of(&board, unbound), CheckoutUse::Finished);
+
+        // A review of a card this board does not hold is never read as over.
+        assert_eq!(use_of(&board, stray), CheckoutUse::Unheld);
+        // A card this board does not hold has no reading at all.
+        assert_eq!(board.checkout_use_of(WorkCardId::from_u128(51)), None);
+    }
+}

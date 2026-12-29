@@ -67,8 +67,8 @@ pub use model::{
     WorkspaceLease, WorkspaceStatus,
 };
 pub use projection::{
-    AgentAvailabilityRecord, BoardSnapshot, BranchTrackingRecord, Fold, LaneRecord, ManagerHat,
-    ProjectionError, PullRequestRecord, RepoTrackingRecord, StaleClaim, Unapplied,
+    AgentAvailabilityRecord, BoardSnapshot, BranchTrackingRecord, CheckoutCard, Fold, LaneRecord,
+    ManagerHat, ProjectionError, PullRequestRecord, RepoTrackingRecord, StaleClaim, Unapplied,
     WorkBoardProjection, WorkspaceRecord, TAKEOVER_ON_RECORD_SINCE_MS,
 };
 pub use pull_requests::gh::{

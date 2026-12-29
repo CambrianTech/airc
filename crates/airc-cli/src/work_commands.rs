@@ -778,14 +778,25 @@ async fn retire_under_lifecycle(
             format!("a tool is running in the checkout of {card_id}; retained"),
         ));
     };
-    let proof = airc
+    let boards = airc
         .work_boards_in_subscribed_rooms()
         .await
-        .map_err(|error| format!("the board could not be read: {error}"))?
+        .map_err(|error| format!("the board could not be read: {error}"))?;
+    let mut held_on = boards
         .iter()
-        .flat_map(|board| board.snapshot().cards)
-        .find(|card| card.card_id == card_id)
-        .and_then(|card| Proof::of(card.checkout_use(), asked));
+        .filter_map(|board| board.checkout_use_of(card_id));
+    let proof = match (held_on.next(), held_on.next()) {
+        (Some(checkout_use), None) => Proof::of(checkout_use, asked),
+        // Two boards hold the id: neither is taken as the card's, the same as the scan's
+        // short-id collision (Codex on airc#1778).
+        (Some(_), Some(_)) => {
+            return Err(NotRetired::kept(
+                "ambiguous card",
+                format!("{card_id} is on more than one subscribed board; retained"),
+            ))
+        }
+        (None, _) => None,
+    };
     let Some(proof) = proof else {
         return Err(NotRetired::kept(
             "active card",
@@ -1000,7 +1011,7 @@ impl Cleanup {
 /// lifecycle owner still rechecks every removal under its lock.
 async fn scan_checkouts(
     root: std::path::PathBuf,
-    cards: Vec<airc_work::WorkCard>,
+    cards: Vec<airc_work::CheckoutCard>,
     mode: Cleanup,
     classify: impl Fn(&Path, Option<CheckoutUse>) -> (std::path::PathBuf, DirtyStatus, Disposition)
         + Send
@@ -1034,7 +1045,7 @@ async fn scan_checkouts(
                 WorktreeCard::NoCard | WorktreeCard::Ambiguous => None,
             };
             let card_state = card.as_ref().map(|c| c.state);
-            let checkout_use = card.as_ref().map(|c| c.checkout_use());
+            let checkout_use = card.as_ref().map(|c| c.checkout_use);
             if !mode.needs_probe(checkout_use) {
                 continue;
             }
@@ -1082,7 +1093,7 @@ pub(crate) async fn cleanup(
         .work_boards_in_subscribed_rooms()
         .await?
         .iter()
-        .flat_map(|board| board.snapshot().cards)
+        .flat_map(|board| board.checkout_cards())
         .collect();
 
     let lease_root = lease::lease_root()
@@ -1264,7 +1275,7 @@ pub(crate) enum Disposition {
 #[derive(Clone, Copy)]
 enum WorktreeCard<'a> {
     NoCard,
-    One(&'a airc_work::WorkCard),
+    One(&'a airc_work::CheckoutCard),
     /// Two distinct cards share the short id — reading every subscribed room
     /// (card 3ed41b1b) makes a collision possible, and the first match could be a
     /// Closed card while the worktree is an active card's (Codex review, airc#1574).
@@ -1275,7 +1286,7 @@ enum WorktreeCard<'a> {
 struct WorktreeCards<'a>(std::collections::HashMap<String, WorktreeCard<'a>>);
 
 impl<'a> WorktreeCards<'a> {
-    fn new(cards: &'a [airc_work::WorkCard]) -> Self {
+    fn new(cards: &'a [airc_work::CheckoutCard]) -> Self {
         let mut index = Self(std::collections::HashMap::with_capacity(cards.len()));
         for card in cards {
             index
@@ -3373,44 +3384,25 @@ mod tests {
         assert!(Cleanup::Reconcile.needs_probe(Some(CheckoutUse::Finished)));
     }
 
-    // what this catches: a checkout kept because its card is merely not finished (nobody holds
-    // an Open card), or one retired under a claim: a lapsed lease does not show its holder left
-    // the directory (Codex's review of airc#1775), so every claimed state is held.
-    #[test]
-    fn a_checkout_is_unheld_only_when_its_card_is_open() {
-        let of = |state, lease| make_card(state, None, None, lease).checkout_use();
-        assert_eq!(of(CardState::Merged, None), CheckoutUse::Finished);
-        assert_eq!(of(CardState::Closed, Some(500)), CheckoutUse::Finished);
-        assert_eq!(of(CardState::Open, None), CheckoutUse::Unheld);
-        for state in [
-            CardState::Claimed,
-            CardState::InProgress,
-            CardState::Review,
-            CardState::Blocked,
-        ] {
-            assert_eq!(of(state, Some(1)), CheckoutUse::Held, "lapsed {state:?}");
-            assert_eq!(of(state, None), CheckoutUse::Held, "no lease {state:?}");
-        }
-    }
-
     #[tokio::test(flavor = "current_thread")]
     async fn startup_scan_only_probes_unique_terminal_cards_without_blocking_requests() {
         let tmp = tempfile::tempdir().unwrap();
         let mut cards = Vec::new();
-        for (n, state, lease) in [
-            (1, CardState::Closed, None),
-            (2, CardState::Merged, None),
-            (3, CardState::InProgress, Some(u64::MAX)),
-            (4, CardState::Closed, None),
-            (4, CardState::InProgress, None),
-            (5, CardState::Open, None),
-            (6, CardState::Claimed, Some(1)),
-            (7, CardState::Review, Some(1)),
+        // Each card with what the board read its checkout to be for.
+        for (n, state, lease, checkout_use) in [
+            (1, CardState::Closed, None, CheckoutUse::Finished),
+            (2, CardState::Merged, None, CheckoutUse::Finished),
+            (3, CardState::InProgress, Some(u64::MAX), CheckoutUse::Held),
+            (4, CardState::Closed, None, CheckoutUse::Finished),
+            (4, CardState::InProgress, None, CheckoutUse::Held),
+            (5, CardState::Open, None, CheckoutUse::Unheld),
+            (6, CardState::Claimed, Some(1), CheckoutUse::Held),
+            (7, CardState::Review, Some(1), CheckoutUse::Held),
         ] {
             let mut card = make_card(state, None, None, lease);
             card.card_id = WorkCardId::from_u128((n << 96) | cards.len() as u128);
             std::fs::create_dir_all(tmp.path().join(card.card_id.shown())).unwrap();
-            cards.push(card);
+            cards.push(airc_work::CheckoutCard { card, checkout_use });
         }
         std::fs::create_dir(tmp.path().join("ffffffff")).unwrap();
         let (started, mut requests) = tokio::sync::mpsc::unbounded_channel();
@@ -3454,7 +3446,10 @@ mod tests {
         let (release, wait) = std::sync::mpsc::channel();
         let mut scan = Box::pin(scan_checkouts(
             tmp.path().to_owned(),
-            vec![card],
+            vec![airc_work::CheckoutCard {
+                card,
+                checkout_use: CheckoutUse::Finished,
+            }],
             Cleanup::Reconcile,
             move |path, _| {
                 sent.send(()).unwrap();
@@ -3485,7 +3480,9 @@ mod tests {
             "fixture: the two ids collide"
         );
 
-        let both = [closed.clone(), active];
+        let read = |card, checkout_use| airc_work::CheckoutCard { card, checkout_use };
+        let closed = read(closed, CheckoutUse::Finished);
+        let both = [closed.clone(), read(active, CheckoutUse::Held)];
         assert!(matches!(
             WorktreeCards::new(&both).lookup(&short),
             WorktreeCard::Ambiguous

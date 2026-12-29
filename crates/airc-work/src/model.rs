@@ -249,11 +249,13 @@ impl WorkCard {
         self.submissions.first()
     }
 
-    /// What a checkout of this card is for: the one owner of "may it be retired". A checkout
-    /// is cache of what git already holds; it stays only while someone can be working in it.
+    /// What a checkout of this card is for, by the card's state alone. A checkout is cache of
+    /// what git already holds; it stays only while someone can be working in it. The owner of
+    /// "may it be retired" is the board (`WorkBoardProjection::checkout_cards`), which also
+    /// knows when a review card's review is over; nothing outside this crate asks the card.
     /// On the M5, 2026-12-28, 376 checkouts held 164 GB and only 5 belonged to finished cards;
     /// 98 clean ones were of Open cards, and 84 of those held no commit of their own.
-    pub fn checkout_use(&self) -> CheckoutUse {
+    pub(crate) fn checkout_use(&self) -> CheckoutUse {
         match self.state {
             CardState::Merged | CardState::Closed => CheckoutUse::Finished,
             CardState::Open => CheckoutUse::Unheld,
@@ -268,10 +270,11 @@ impl WorkCard {
     }
 }
 
-/// What a card's checkout is for ([`WorkCard::checkout_use`]).
+/// What a card's checkout is for (`WorkBoardProjection::checkout_cards`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckoutUse {
-    /// The card is Merged or Closed: nobody will work in the checkout again.
+    /// The card is Merged or Closed, or it is a review card whose review is over: nobody will
+    /// work in the checkout again.
     Finished,
     /// Nobody holds the card: it is Open.
     Unheld,
