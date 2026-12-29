@@ -90,7 +90,22 @@ pub fn run_update(
     //   2. nothing-to-do  — return WITHOUT ever stopping the daemon
     //   3. prepare artifact — compile and verify while the node is still on the air
     //   4. stop → install → restart — the genuinely exclusive part
-    let (build_dir, before, after) = prepare_build_source(&source, &channel, revision)?;
+    let installed = installed_binary_sha(&airc_exe);
+    let (build_dir, before, after) =
+        match prepare_build_source(&source, &channel, revision, installed.as_deref())? {
+            BuildSource::Ready(build_dir, before, after) => (build_dir, before, after),
+            BuildSource::NothingNewer {
+                installed,
+                newest_published,
+            } => {
+                return nothing_newer(
+                    (&airc_exe, home, &socket),
+                    &channel,
+                    &installed,
+                    &newest_published,
+                )
+            }
+        };
 
     // NOTHING TO DO → NO BLACKOUT.
     //
@@ -197,10 +212,23 @@ fn machine_airc_home() -> Option<PathBuf> {
         .map(|h| PathBuf::from(h).join(".airc"))
 }
 
+/// What an update builds from, or that there is nothing to build.
+enum BuildSource {
+    /// A checkout at the target: its directory, the commit it was at, and the target.
+    Ready(PathBuf, String, String),
+    /// The installed build is the newest published commit of the channel or past it. An unpinned update never goes
+    /// back: an older airc over a store a newer one has migrated is not a state to enter by default.
+    NothingNewer {
+        installed: String,
+        newest_published: String,
+    },
+}
+
 /// Prepare the directory the update BUILDS from, pinned to the release channel,
 /// WITHOUT ever mutating a dev checkout's working tree. Returns
-/// `(build_dir, before_short_sha, after_short_sha)`; `before == after` is the
-/// caller's no-op signal.
+/// [`BuildSource::Ready`] `(build_dir, before_short_sha, after_short_sha)`, where
+/// `before == after` is the caller's no-op signal, or [`BuildSource::NothingNewer`]
+/// when `installed` is already the newest published build or past it.
 ///
 /// - Checkout already ON the channel branch → fetch + ff-pull in place (the
 ///   pre-existing fast path, unchanged behavior for `~/.airc/src` installs).
@@ -214,7 +242,8 @@ fn prepare_build_source(
     source: &Path,
     channel: &str,
     revision: Option<&str>,
-) -> Result<(PathBuf, String, String), Box<dyn std::error::Error>> {
+    installed: Option<&str>,
+) -> Result<BuildSource, Box<dyn std::error::Error>> {
     if let Some(revision) = revision {
         validate_revision(revision)?;
     }
@@ -227,6 +256,14 @@ fn prepare_build_source(
     )?;
     let origin_ref = format!("origin/{channel}");
     let target = resolve_update_target(source, &origin_ref, revision)?;
+    if let (None, Some(installed)) = (revision, installed) {
+        if crate::update_target::at_or_ahead(source, installed, &target) {
+            return Ok(BuildSource::NothingNewer {
+                installed: installed.to_owned(),
+                newest_published: target,
+            });
+        }
+    }
     let branch = git_text(source, ["rev-parse", "--abbrev-ref", "HEAD"])?;
     if branch == channel && revision.is_none() {
         let before = git_text(source, ["rev-parse", "--short", "HEAD"])?;
@@ -257,14 +294,34 @@ fn prepare_build_source(
                 .args(["merge", "--ff-only", "--quiet", &target]),
             "git merge --ff-only (channel)",
         )?;
-        let after = git_text(source, ["rev-parse", "--short", "HEAD"])?;
-        return Ok((source.to_path_buf(), before, after));
+        // The checkout builds only when it IS the target. One already past it (a pull to a tip whose release is
+        // still building) would ask for that tip's missing build: the owned worktree at the target serves instead.
+        if git_text(source, ["rev-parse", "HEAD"])? == target {
+            let after = git_text(source, ["rev-parse", "--short", "HEAD"])?;
+            return Ok(BuildSource::Ready(source.to_path_buf(), before, after));
+        }
     }
 
     let wt = machine_airc_home()
         .ok_or("HOME is not set; cannot place the update worktree")?
         .join("update-worktree");
-    prepare_owned_worktree(source, &wt, &target)
+    let (build_dir, before, after) = prepare_owned_worktree(source, &wt, &target)?;
+    Ok(BuildSource::Ready(build_dir, before, after))
+}
+
+/// Nothing newer is published: say so, and leave the daemon verified on the build that is installed.
+fn nothing_newer(
+    daemon: (&Path, &Path, &Path),
+    channel: &str,
+    installed: &str,
+    newest_published: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (airc_exe, home, socket) = daemon;
+    reconcile_current_daemon(airc_exe, home, socket, installed)?;
+    println!(
+        "Installed build {installed} is the newest published build of {channel} or ahead of it ({newest_published}); nothing to install."
+    );
+    Ok(())
 }
 
 fn validate_revision(revision: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -390,7 +447,22 @@ pub fn run_update_auto(
     // Channel-pinned build source: fetch/reset only ever touch the channel
     // worktree (or ff-pull a checkout that IS the channel) — never the running
     // binary and never a dev checkout's working tree.
-    let (build_dir, before, after) = prepare_build_source(&source, &channel, revision)?;
+    let installed = installed_binary_sha(&airc_exe);
+    let (build_dir, before, after) =
+        match prepare_build_source(&source, &channel, revision, installed.as_deref())? {
+            BuildSource::Ready(build_dir, before, after) => (build_dir, before, after),
+            BuildSource::NothingNewer {
+                installed,
+                newest_published,
+            } => {
+                return nothing_newer(
+                    (&airc_exe, home, &socket),
+                    &channel,
+                    &installed,
+                    &newest_published,
+                )
+            }
+        };
 
     // BOTH halves, same as `airc update` (#354): unchanged SOURCE alone does not
     // mean the INSTALLED binary is current — a prior install can have failed or
@@ -1066,6 +1138,30 @@ mod tests {
             super::resolve_update_target(&source, "origin/canary", None).unwrap(),
             published
         );
+        // what this catches (Cormac on #1779): a node built from source at the tip is NEWER than the newest published
+        // build; an unpinned update must leave it alone, never take it back to the published parent. A node behind
+        // the published commit, or one whose build this checkout does not know, is not held back.
+        assert!(crate::update_target::at_or_ahead(
+            &source,
+            &tip[..12],
+            &published
+        ));
+        assert!(crate::update_target::at_or_ahead(
+            &source, &published, &published
+        ));
+        assert!(!crate::update_target::at_or_ahead(
+            &source, &published, &tip
+        ));
+        assert!(!crate::update_target::at_or_ahead(
+            &source,
+            "9999999999999999999999999999999999999999",
+            &published
+        ));
+        let building = super::prepare_build_source(&source, "canary", None, Some(&tip[..12]));
+        assert!(matches!(
+            building,
+            Ok(super::BuildSource::NothingNewer { .. })
+        ));
         git(&["tag", &format!("canary-{tip}"), &tip]);
         assert_eq!(
             super::resolve_update_target(&source, "origin/canary", None).unwrap(),

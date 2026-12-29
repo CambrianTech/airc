@@ -2,8 +2,13 @@
 //!
 //! The channel's tip is published only when its release run ends, minutes after the merge. An update that asked for the
 //! tip failed for that whole time, and for as long as merges kept landing (a node sat four commits behind for hours on
-//! 2026-12-29). A release is created with every platform's build attached and its tag names the commit, so the remote's
-//! release tags are the list of what can be installed.
+//! 2026-12-29). A channel release is created with every platform's build attached, under the tag `canary-<commit>`, so
+//! those tags on the remote are the list of what can be installed. A `v*` tag is pushed BEFORE its files are built, so
+//! it says nothing about what can be installed and is not read.
+//!
+//! The newest published commit can be OLDER than what a node runs (a build from source at the tip, while that tip's
+//! release is still building). An unpinned update never goes back: [`at_or_ahead`] is asked first, and a node already
+//! at or past the newest published commit is left as it is. Going back takes an explicit `--revision`.
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -21,13 +26,7 @@ pub(crate) struct Selected {
 pub(crate) fn select(source: &Path, channel_ref: &str) -> Result<Selected, Error> {
     let listed = git(
         source,
-        &[
-            "ls-remote",
-            "--tags",
-            "origin",
-            "refs/tags/canary-*",
-            "refs/tags/v*",
-        ],
+        &["ls-remote", "--tags", "origin", "refs/tags/canary-*"],
     )?;
     let history = git(source, &["rev-list", "--first-parent", channel_ref])?;
     let chain: Vec<&str> = history.lines().collect();
@@ -35,6 +34,18 @@ pub(crate) fn select(source: &Path, channel_ref: &str) -> Result<Selected, Error
         format!("no commit of {channel_ref} has a published release; nothing can be installed")
             .into()
     })
+}
+
+/// Whether the installed build is proven to be `target` or a descendant of it. An installed build this checkout does
+/// not know, or one off the channel's history, is not proven ahead: only the proof holds an update back.
+pub(crate) fn at_or_ahead(source: &Path, installed: &str, target: &str) -> bool {
+    let installed = format!("{installed}^{{commit}}");
+    airc_core::process::background("git")
+        .arg("-C")
+        .arg(source)
+        .args(["merge-base", "--is-ancestor", target, &installed])
+        .output()
+        .is_ok_and(|output| output.status.success())
 }
 
 /// PURE: the commits the remote's release tags point at. An annotated tag lists its commit on a second, peeled line.
@@ -105,7 +116,7 @@ mod tests {
     {
         let chain = [TIP, MIDDLE, OLDEST];
         let annotated = format!(
-            "4444444444444444444444444444444444444444\trefs/tags/v1.2.0\n{TIP}\trefs/tags/v1.2.0^{{}}\n{OLDEST}\trefs/tags/canary-{OLDEST}\n"
+            "4444444444444444444444444444444444444444\trefs/tags/canary-{TIP}\n{TIP}\trefs/tags/canary-{TIP}^{{}}\n{OLDEST}\trefs/tags/canary-{OLDEST}\n"
         );
         assert_eq!(
             newest_published(&chain, &published_commits(&annotated)),
