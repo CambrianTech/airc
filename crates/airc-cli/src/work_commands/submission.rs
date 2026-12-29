@@ -120,6 +120,12 @@ pub(crate) async fn submit_patch(
         submission.base_sha,
         head
     );
+    // An earlier submission's review card stays bound to that submission and refuses a verdict
+    // from now on, so the author is told how to get this one's card to hand to a reviewer.
+    println!(
+        "next: `airc work review {} --room {}` gives this submission's review card",
+        submission.card_id, room.name
+    );
     Ok(())
 }
 
@@ -189,6 +195,13 @@ pub async fn run_submission_review(
             .into())
         }
     };
+    if let Some(newest) = board.superseded_by(review_card) {
+        return Err(format!(
+            "review card {review_card} judges a submission its author has replaced: card {card_id}'s newest is {newest}, and only a verdict on the newest is read at merge. Run `airc work review {card_id} --room {}` for that submission's review card and file there",
+            room.name
+        )
+        .into());
+    }
     let chosen = board.candidate_for_review(
         review_card,
         submission.map(airc_work::SubmissionId::from_uuid),
