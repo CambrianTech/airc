@@ -222,7 +222,7 @@ async fn read_loop<R>(
             return;
         }
 
-        let frame: Frame = match serde_json::from_slice(&payload) {
+        let frame = match Frame::from_link(&payload) {
             Ok(frame) => frame,
             Err(error) => {
                 // Malformed payload — drop the connection rather than

@@ -74,8 +74,27 @@ struct SignedPayload<'envelope> {
     occurred_at_ms: u64,
     reply_to: &'envelope Option<EventId>,
     headers: &'envelope Headers,
-    body: &'envelope Option<Body>,
+    body: Option<SignedBody<'envelope>>,
     media: &'envelope Vec<MediaRef>,
+}
+
+/// The body as it is signed: the signed bytes are what every node recomputes,
+/// so they never follow a change of the wire. Binary is signed as a list of
+/// numbers, as it was when [`Body`] was written that way everywhere.
+#[derive(Serialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+enum SignedBody<'envelope> {
+    Json(&'envelope serde_json::Value),
+    Binary(&'envelope [u8]),
+}
+
+impl<'envelope> SignedBody<'envelope> {
+    fn of(body: &'envelope Body) -> Self {
+        match body {
+            Body::Json(value) => Self::Json(value),
+            Body::Binary(bytes) => Self::Binary(bytes),
+        }
+    }
 }
 
 impl<'envelope> SignedPayload<'envelope> {
@@ -90,7 +109,7 @@ impl<'envelope> SignedPayload<'envelope> {
             occurred_at_ms: envelope.occurred_at_ms,
             reply_to: &envelope.reply_to,
             headers: &envelope.headers,
-            body: &envelope.body,
+            body: envelope.body.as_ref().map(SignedBody::of),
             media: &envelope.media,
         }
     }
@@ -165,6 +184,37 @@ mod tests {
         let unsigned_bytes = canonical_signed_bytes(&unsigned).unwrap();
         let signed_bytes = canonical_signed_bytes(&signed).unwrap();
         assert_eq!(unsigned_bytes, signed_bytes);
+    }
+
+    // what this catches: signed bytes that follow a change of the wire. The
+    // text below was written by the build before binary was written as bytes
+    // (168745b7): a node on either side of that change verifies the other.
+    #[test]
+    fn a_binary_body_is_signed_as_it_always_was() {
+        let envelope = Envelope {
+            body: Some(Body::Binary(vec![0, 24, 200, 255])),
+            ..fixture()
+        };
+        let signed: String = canonical_signed_bytes(&envelope)
+            .unwrap()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(
+            signed,
+            concat!(
+                "ab686576656e745f696450000000000000000000000000000000016673656e64657250000000000000000000000000000000a1",
+                "6d73656e6465725f636c69656e7450000000000000000000000000000000c1676368616e6e656c5000000000000000000000000000c0ffee",
+                "6674617267657463616c6c676c616d706f7274182a6e6f636375727265645f61745f6d731b0000018bcfe56800",
+                "687265706c795f746f50000000000000000000000000000000116768656164657273a2",
+                "6d616972632e74726163655f69646d74726163652d6162632d313233",
+                "6f666f7267652e626f64795f68696e7472666f7267652e706572736f6e612e7475726e",
+                "64626f6479a2646b696e646662696e6172796576616c75658400181818c818ff",
+                "656d6564696181a46766696c655f696450000000000000000000000000000000f1",
+                "6c636f6e74656e745f686173686f7368613235363a3132333461626364646d696d6569696d6167652f706e67",
+                "6a73697a655f6279746573190800",
+            )
+        );
     }
 
     #[test]

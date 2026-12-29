@@ -5,7 +5,7 @@ use airc_protocol::FrameKind;
 #[derive(Debug)]
 pub enum UdpError {
     Io(std::io::Error),
-    Json(serde_json::Error),
+    Link(airc_protocol::LinkError),
     /// UDP datagrams are bounded. The adapter refuses oversized
     /// frames before send instead of truncating or fragmenting.
     FrameTooLarge {
@@ -28,7 +28,7 @@ impl std::fmt::Display for UdpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Io(error) => write!(f, "udp I/O: {error}"),
-            Self::Json(error) => write!(f, "udp frame parse: {error}"),
+            Self::Link(error) => write!(f, "udp frame parse: {error}"),
             Self::FrameTooLarge { actual, limit } => {
                 write!(f, "udp frame size {actual} exceeds datagram limit {limit}")
             }
@@ -49,7 +49,7 @@ impl std::error::Error for UdpError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(error) => Some(error),
-            Self::Json(error) => Some(error),
+            Self::Link(error) => Some(error),
             Self::FrameTooLarge { .. }
             | Self::UnsupportedDurableKind(_)
             | Self::UnknownPeerEndpoint(_)
@@ -66,8 +66,8 @@ impl From<std::io::Error> for UdpError {
     }
 }
 
-impl From<serde_json::Error> for UdpError {
-    fn from(error: serde_json::Error) -> Self {
-        Self::Json(error)
+impl From<airc_protocol::LinkError> for UdpError {
+    fn from(error: airc_protocol::LinkError) -> Self {
+        Self::Link(error)
     }
 }

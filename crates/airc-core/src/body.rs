@@ -31,8 +31,10 @@ pub enum Body {
     /// Raw binary bytes — for consumers that need to avoid JSON overhead
     /// (game-state diffs at high tick rate, pre-encoded media frames,
     /// custom wire formats). Always distinguishable from Json on the
-    /// wire via the `"kind": "binary"` discriminator.
-    Binary(Vec<u8>),
+    /// wire via the `"kind": "binary"` discriminator. A format with bytes
+    /// (CBOR) writes them as bytes, never as a list of numbers; a reader
+    /// takes either.
+    Binary(#[serde(with = "serde_bytes")] Vec<u8>),
 }
 
 impl Body {

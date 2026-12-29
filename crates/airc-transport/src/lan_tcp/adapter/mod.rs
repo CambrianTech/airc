@@ -241,7 +241,7 @@ impl LanTcpAdapter {
     /// flush-to-wire contract as `send()`: returns `Ok` only after the
     /// write loop confirmed the frame is in the kernel send buffer.
     pub async fn send_to(&self, peer: PeerId, frame: Frame) -> Result<(), LanTcpError> {
-        let payload = serde_json::to_vec(&frame)?;
+        let payload = frame.to_link()?;
         if payload.len() > MAX_FRAME_BYTES as usize {
             return Err(LanTcpError::FrameTooLarge {
                 announced: u32::try_from(payload.len()).unwrap_or(u32::MAX),
@@ -275,8 +275,7 @@ impl Transport for LanTcpAdapter {
         // caller already saw Ok. Grievance §9: `send()` must mean
         // something measurable.
         let __send = airc_diagnostics::timing::start();
-        let payload =
-            airc_diagnostics::timing::timed("lan.serialize", || serde_json::to_vec(&frame))?;
+        let payload = airc_diagnostics::timing::timed("lan.serialize", || frame.to_link())?;
         if payload.len() > MAX_FRAME_BYTES as usize {
             return Err(LanTcpError::FrameTooLarge {
                 announced: u32::try_from(payload.len()).unwrap_or(u32::MAX),

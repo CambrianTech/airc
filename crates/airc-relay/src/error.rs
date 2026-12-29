@@ -22,8 +22,8 @@ pub enum RelayServerError {
     #[error("frame on the wire exceeded the per-frame size cap of {limit} bytes")]
     FrameTooLarge { limit: u32 },
 
-    #[error("frame JSON decode failed: {0}")]
-    FrameDecode(#[from] serde_json::Error),
+    #[error("frame decode failed: {0}")]
+    FrameDecode(#[from] airc_protocol::LinkError),
 
     #[error("connection closed before frame body could be read")]
     UnexpectedEof,

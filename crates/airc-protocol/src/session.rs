@@ -79,6 +79,9 @@ impl std::error::Error for SessionError {}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SealedFrame {
     pub counter: u64,
+    /// Written as bytes; a reader also takes a list of numbers, which older
+    /// nodes write.
+    #[serde(with = "serde_bytes")]
     pub ciphertext: Vec<u8>,
 }
 

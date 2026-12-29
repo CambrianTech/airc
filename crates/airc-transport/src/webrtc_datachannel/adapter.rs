@@ -181,7 +181,7 @@ fn take_frame(pending: &mut Vec<u8>) -> Result<Option<Frame>, WebRtcDataChannelE
     let Some(body) = pending.get(LENGTH_PREFIX_BYTES..LENGTH_PREFIX_BYTES + len) else {
         return Ok(None);
     };
-    let frame = serde_json::from_slice::<Frame>(body)?;
+    let frame = Frame::from_link(body)?;
     pending.drain(..LENGTH_PREFIX_BYTES + len);
     Ok(Some(frame))
 }
@@ -197,12 +197,7 @@ async fn dispatch_error(inner: &Arc<Inner>, error: WebRtcDataChannelError) {
 
     for tx in subscribers {
         let _ = tx.try_send(Err(match &error {
-            WebRtcDataChannelError::Json(json) => {
-                WebRtcDataChannelError::Json(serde_json::Error::io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    json.to_string(),
-                )))
-            }
+            WebRtcDataChannelError::Link(error) => WebRtcDataChannelError::Link(error.clone()),
             WebRtcDataChannelError::WebRtc(message) => {
                 WebRtcDataChannelError::WebRtc(message.clone())
             }
@@ -225,7 +220,7 @@ impl Transport for WebRtcDataChannelAdapter {
         if !self.is_open() {
             return Err(WebRtcDataChannelError::NotOpen);
         }
-        let body = serde_json::to_vec(&frame)?;
+        let body = frame.to_link()?;
         if body.len() > MAX_FRAME_BYTES {
             return Err(WebRtcDataChannelError::FrameTooLarge {
                 actual: body.len(),
