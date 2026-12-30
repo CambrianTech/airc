@@ -59,7 +59,24 @@ pub struct SealedInner {
     pub kind: AddressedKind,
     pub correlation: Uuid,
     pub headers: Headers,
+    #[serde(serialize_with = "sealed_body")]
     pub body: Body,
+}
+
+/// A sealed body's bytes are written as bytes. What reads them is a node's
+/// [`SealedInner::from_plaintext`], and every version's takes both forms.
+fn sealed_body<S: serde::Serializer>(body: &Body, serializer: S) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+    enum Sealed<'a> {
+        Json(&'a serde_json::Value),
+        Binary(#[serde(with = "serde_bytes")] &'a [u8]),
+    }
+    match body {
+        Body::Json(value) => Sealed::Json(value),
+        Body::Binary(bytes) => Sealed::Binary(bytes),
+    }
+    .serialize(serializer)
 }
 
 /// Why addressed bytes did not decode.

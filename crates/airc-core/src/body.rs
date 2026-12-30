@@ -31,10 +31,12 @@ pub enum Body {
     /// Raw binary bytes — for consumers that need to avoid JSON overhead
     /// (game-state diffs at high tick rate, pre-encoded media frames,
     /// custom wire formats). Always distinguishable from Json on the
-    /// wire via the `"kind": "binary"` discriminator. A format with bytes
-    /// (CBOR) writes them as bytes, never as a list of numbers; a reader
-    /// takes either.
-    Binary(#[serde(with = "serde_bytes")] Vec<u8>),
+    /// wire via the `"kind": "binary"` discriminator. A reader takes bytes or
+    /// a list of numbers. It is still written as a list: a program built on an
+    /// older airc-ipc reads its daemon's messages through a tagged enum, where
+    /// serde refuses bytes, and it is updated after its daemon is. Writing
+    /// bytes here waits until every such reader has this one.
+    Binary(#[serde(deserialize_with = "serde_bytes::deserialize")] Vec<u8>),
 }
 
 impl Body {

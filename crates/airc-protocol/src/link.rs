@@ -90,21 +90,21 @@ mod tests {
         assert!(Frame::from_link(b"{\"kind\":").is_err());
     }
 
-    // what this catches: a layer that writes bytes as a list of numbers. Each one nearly doubles what the layer
+    // what this catches: a sealed layer that writes bytes as a list of numbers. Each one nearly doubles what the layer
     // inside it wrote, so a sealed 640x480 picture (460,800 bytes) grew 3.6 times before the link wrote it.
     #[test]
-    fn bytes_are_written_as_bytes_at_every_layer() {
+    fn a_sealed_body_is_written_as_bytes() {
         let picture = vec![200; 460_800];
         let small = |bytes: usize| bytes < picture.len() + 1024;
-        let plain = SealedInner {
+        let inner = SealedInner {
             kind: AddressedKind::Command,
             correlation: uuid::Uuid::nil(),
             headers: Headers::new(),
             body: Body::Binary(picture.clone()),
-        }
-        .to_plaintext()
-        .expect("encodes");
+        };
+        let plain = inner.to_plaintext().expect("encodes");
         assert!(small(plain.len()), "plaintext {}", plain.len());
+        assert_eq!(SealedInner::from_plaintext(&plain).expect("decodes"), inner);
         let sealed = AddressedWire::Sealed(SealedFrame {
             counter: 1,
             ciphertext: plain,
@@ -115,7 +115,5 @@ mod tests {
             panic!("an addressed body is binary")
         };
         assert!(small(wire.len()), "sealed {}", wire.len());
-        let enveloped = cbor(&carrying(sealed)).len();
-        assert!(small(enveloped), "frame {enveloped}");
     }
 }

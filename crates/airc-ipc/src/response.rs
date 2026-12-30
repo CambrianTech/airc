@@ -484,6 +484,64 @@ pub struct ScanInboxResponse {
 mod tests {
     use super::*;
 
+    fn addressed() -> Response {
+        use airc_core::{transcript::MentionTarget, Body, ClientId, EventId, Headers, PeerId};
+        Response::Addressed {
+            frame: airc_protocol::Frame {
+                kind: airc_protocol::FrameKind::Addressed,
+                envelope: airc_protocol::Envelope {
+                    event_id: EventId::from_u128(1),
+                    sender: PeerId::from_u128(2),
+                    sender_client: ClientId::from_u128(3),
+                    channel: airc_core::RoomId::from_u128(4),
+                    target: MentionTarget::Peer(PeerId::from_u128(5)),
+                    lamport: 6,
+                    occurred_at_ms: 7,
+                    reply_to: None,
+                    headers: Headers::new(),
+                    body: Some(Body::Binary(vec![0, 24, 200, 255])),
+                    media: Vec::new(),
+                    signature: airc_protocol::signature::Signature::Unsigned,
+                },
+            },
+        }
+    }
+
+    // what this catches: a daemon that writes its messages in a form a program built on the airc-ipc before this one
+    // refuses. A daemon is updated first, so that program would hear no command from another node until it was rebuilt
+    // (168745b7 refuses bytes here: "invalid type: byte array, expected a sequence"). And a reader that would refuse
+    // the bytes a later daemon writes, so this one could never change.
+    #[test]
+    fn a_frames_bytes_are_still_a_list_here_and_this_reader_takes_both() {
+        use ciborium::value::Value;
+        fn body(value: &mut Value) -> &mut Value {
+            ["frame", "envelope", "body", "value"]
+                .iter()
+                .fold(value, |value, name| {
+                    let entries = value.as_map_mut().expect("a map");
+                    let at = entries
+                        .iter()
+                        .position(|(key, _)| key.as_text() == Some(name))
+                        .expect("the field");
+                    &mut entries[at].1
+                })
+        }
+        let mut written = Vec::new();
+        ciborium::into_writer(&addressed(), &mut written).unwrap();
+        let mut value: Value = ciborium::from_reader(written.as_slice()).unwrap();
+        assert!(
+            body(&mut value).is_array(),
+            "an older program refuses bytes"
+        );
+        *body(&mut value) = Value::Bytes(vec![0, 24, 200, 255]);
+        let mut later = Vec::new();
+        ciborium::into_writer(&value, &mut later).unwrap();
+        for bytes in [written, later] {
+            let read: Response = ciborium::from_reader(bytes.as_slice()).unwrap();
+            assert_eq!(read, addressed());
+        }
+    }
+
     #[test]
     fn pong_serializes_compactly() {
         assert_eq!(
