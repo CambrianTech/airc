@@ -2,7 +2,7 @@
 name = "airc-wire"
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
+license = "MIT OR Apache-2.0"
 publish = false
 
 # The single well-defined binary wire/IPC encoding for `airc_bus::Envelope`.

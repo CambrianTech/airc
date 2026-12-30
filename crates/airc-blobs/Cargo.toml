@@ -2,7 +2,7 @@
 name = "airc-blobs"
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
+license = "MIT OR Apache-2.0"
 publish = false
 description = "Content-addressed blob storage for airc — large bodies live here, frames carry MediaRef pointers."
 

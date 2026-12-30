@@ -2,7 +2,7 @@
 name = "airc-daemon"
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
+license = "MIT OR Apache-2.0"
 publish = false
 
 # Long-running daemon runtime: IPC accept loop + per-wire substrate
