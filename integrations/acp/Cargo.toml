@@ -2,6 +2,7 @@
 name = "airc-acp-bridge"
 version = "0.1.0"
 edition = "2021"
+license = "MIT OR Apache-2.0"
 description = "Bridge any ACP-speaking agent onto the airc grid as a citizen (adapter outlier #2)"
 publish = false
 

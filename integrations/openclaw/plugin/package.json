@@ -4,7 +4,7 @@
   "description": "OpenClaw channel plugin that bridges an airc mesh grid room via the airc CLI",
   "type": "module",
   "private": false,
-  "license": "MIT",
+  "license": "MIT OR Apache-2.0",
   "exports": {
     ".": "./index.ts",
     "./api.js": "./api.ts",

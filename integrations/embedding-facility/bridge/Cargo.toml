@@ -2,6 +2,7 @@
 name = "airc-embedding-bridge"
 version = "0.1.0"
 edition = "2021"
+license = "MIT OR Apache-2.0"
 description = "Advertise a local llama.cpp embedding server as the ai/embedding capability on the airc grid (5090 facility)"
 publish = false
 

@@ -2,7 +2,7 @@
 name = "consumer-shapes"
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
+license = "MIT OR Apache-2.0"
 publish = false
 description = "Typed header/body contract examples for downstream consumer integrations: Continuum personas/activities, OpenClaw chat/thread identity, Hermes agent command/events. NOT product code — reference shapes + fixture tests that real integrations mirror."
 

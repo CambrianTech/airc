@@ -2,7 +2,7 @@
 name = "airc-identity"
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
+license = "MIT OR Apache-2.0"
 publish = false
 
 # Local identity contract for AIRC peers. Owns the Ed25519 keypair,

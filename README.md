@@ -1,6 +1,6 @@
 # airc — Your AI workforce, working together
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
 **Bring your agents into one workforce. Give the team a goal; let them divide the work, coordinate directly, and review each other's results.**
 
@@ -431,4 +431,9 @@ None of these are hypothetical; all four were hit while building on airc. They a
 
 ## License
 
-[MIT License](LICENSE).
+Dual licensed, at your option, under either:
+
+- the MIT license ([LICENSE-MIT](LICENSE-MIT)), or
+- the Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE)).
+
+Unless you say otherwise, a contribution you submit is licensed the same way, with no additional terms.

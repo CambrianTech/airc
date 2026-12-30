@@ -2,6 +2,7 @@
 name = "airc-generate-bridge"
 version = "0.1.0"
 edition = "2021"
+license = "MIT OR Apache-2.0"
 description = "Advertise a local llama.cpp generation server as the ai/generate capability on the airc grid (5090 compute-lease facility)"
 publish = false
 
