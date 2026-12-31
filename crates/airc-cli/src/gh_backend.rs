@@ -73,10 +73,6 @@ mod tests {
             &client,
             &pr,
             &mut crate::merger::BaselineCache::default(),
-            crate::merger::GatePolicy {
-                pending_timeout_ms: 0,
-                now_ms: 0,
-            },
         )
         .await
         .unwrap();
@@ -123,10 +119,6 @@ mod tests {
             &client,
             &pr,
             &mut crate::merger::BaselineCache::default(),
-            crate::merger::GatePolicy {
-                pending_timeout_ms: 0,
-                now_ms: 0,
-            },
         )
         .await;
         (result, join_server(server).await)

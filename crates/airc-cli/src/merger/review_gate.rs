@@ -177,7 +177,6 @@ pub(crate) async fn check_card_gate(
     card: &WorkCard,
     pr: &airc_work::model::PullRequestRef,
     baselines: &mut super::BaselineCache,
-    policy: super::GatePolicy,
 ) -> Result<CardGate, crate::gh_client::GhError> {
     // The board first: nothing below costs GitHub unless a reviewer already passed a recorded head.
     let Some(submission) = card.latest_submission() else {
@@ -191,7 +190,7 @@ pub(crate) async fn check_card_gate(
         Err(gap) => return Ok(CardGate::NotReady(gap.to_string())),
     };
     let view = super::fetch_pr_view(gh, pr).await?;
-    let gate = super::check_view_gate(gh, pr, &view, baselines, policy).await;
+    let gate = super::check_view_gate(gh, pr, &view, baselines).await;
     let pr_head = view
         .head_ref_oid
         .as_deref()

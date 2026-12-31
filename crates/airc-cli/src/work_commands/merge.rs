@@ -25,7 +25,6 @@ pub async fn run_merge(
     room: Option<String>,
     card_id: String,
     dry_run: bool,
-    pending_timeout_secs: u64,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use airc_work::model::CardState;
 
@@ -65,17 +64,7 @@ pub async fn run_merge(
     let gh = crate::gh_backend::production_gh_client(airc_lib::gh::governor::GhClass::Interactive)?;
     let mut baselines = crate::merger::BaselineCache::default();
 
-    // Card 7ed1ac4f: pending-too-long timeout. Default 30 min from
-    // GatePolicy::default_for_merger; CLI flag override comes
-    // through `pending_timeout_secs` arg (0 = strict-mode bypass).
-    let policy = crate::merger::GatePolicy {
-        pending_timeout_ms: pending_timeout_secs.saturating_mul(1000),
-        now_ms: crate::merger::now_ms(),
-    };
-
-    match crate::merger::check_card_gate(gh.as_ref(), &board, card, &pr, &mut baselines, policy)
-        .await
-    {
+    match crate::merger::check_card_gate(gh.as_ref(), &board, card, &pr, &mut baselines).await {
         Ok(crate::merger::CardGate::Merge(head)) => {
             if dry_run {
                 println!(

@@ -130,17 +130,8 @@ async fn tick_once(
     // and discard all cached observations at the end of this tick.
     let mut baselines = BaselineCache::default();
 
-    // Card 7ed1ac4f: snapshot `now_ms` ONCE per tick so every per-card
-    // gate sees the same wall clock. Otherwise a long-running tick
-    // (rare but possible under heavy gh latency) could promote a
-    // pending check across the timeout mid-iteration, which would be
-    // observable as "first-pass refused, second-pass accepted" on
-    // the same data — confusing, and breaks the determinism the
-    // dry-run mode promises.
-    let policy = GatePolicy::default_for_merger(now_ms());
-
     for card in &snapshot.cards {
-        let Some(decision) = evaluate(gh, &board, card, &mut baselines, policy).await? else {
+        let Some(decision) = evaluate(gh, &board, card, &mut baselines).await? else {
             continue;
         };
         match decision {
@@ -242,7 +233,6 @@ async fn evaluate(
     board: &airc_work::WorkBoardProjection,
     card: &WorkCard,
     baselines: &mut BaselineCache,
-    policy: GatePolicy,
 ) -> Result<Option<MergeDecision>, Box<dyn std::error::Error>> {
     use airc_work::model::CardState;
     if card.state != CardState::Review {
@@ -252,7 +242,7 @@ async fn evaluate(
         return Ok(None);
     };
 
-    match check_card_gate(gh, board, card, &pr, baselines, policy).await {
+    match check_card_gate(gh, board, card, &pr, baselines).await {
         Ok(CardGate::Merge(head)) => Ok(Some(MergeDecision::Merge(pr, head))),
         Ok(CardGate::AlreadyMerged { merged_at_ms }) => {
             Ok(Some(MergeDecision::Reconcile(pr, merged_at_ms)))
