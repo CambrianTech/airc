@@ -27,18 +27,6 @@ pub enum CheckOutcome {
     Running,
 }
 
-impl CheckOutcome {
-    /// Whether the check reached a verdict that lets a merge proceed.
-    pub fn allows_merge(self) -> bool {
-        match self {
-            Self::Passed | Self::Skipped => true,
-            Self::Failed | Self::Cancelled | Self::TimedOut | Self::NoVerdict | Self::Running => {
-                false
-            }
-        }
-    }
-}
-
 impl GhCheck {
     /// This check's outcome. The REST and GraphQL shapes differ in case, so both are accepted.
     pub fn outcome(&self) -> CheckOutcome {
@@ -64,6 +52,34 @@ impl GhCheck {
             CheckOutcome::Running
         }
     }
+}
+
+/// The runs that speak for a revision: a check re-run on the same head
+/// supersedes its earlier runs of the same name, the rule GitHub's own
+/// required checks apply. Without it, a force-push's cancelled runs stayed
+/// "failing" beside their green successors forever (airc #1539: 13 cancelled,
+/// all 15 latest green, merge refused). Fail-closed: a run is dropped only
+/// for a same-named run that provably started later; a missing name or
+/// timestamp, or a tie, keeps both.
+pub fn current_runs(runs: &[GhCheck]) -> impl Iterator<Item = &GhCheck> {
+    let started = |c: &GhCheck| {
+        c.started_at
+            .as_deref()
+            .and_then(super::client::parse_iso_timestamp_ms)
+    };
+    runs.iter().filter(move |earlier| {
+        !runs.iter().any(|later| {
+            match (
+                later.name.as_deref(),
+                earlier.name.as_deref(),
+                started(later),
+                started(earlier),
+            ) {
+                (Some(a), Some(b), Some(l), Some(e)) => a == b && l > e,
+                _ => false,
+            }
+        })
+    })
 }
 
 #[cfg(test)]
@@ -112,22 +128,6 @@ mod tests {
         ] {
             let outcome = check(status, conclusion).outcome();
             assert_eq!(outcome, expected, "{status:?} {conclusion:?}");
-        }
-    }
-
-    #[test]
-    fn only_a_passed_or_skipped_check_allows_a_merge() {
-        // what this catches: a new outcome being added and silently treated as mergeable.
-        assert!(CheckOutcome::Passed.allows_merge());
-        assert!(CheckOutcome::Skipped.allows_merge());
-        for outcome in [
-            CheckOutcome::Failed,
-            CheckOutcome::Cancelled,
-            CheckOutcome::TimedOut,
-            CheckOutcome::NoVerdict,
-            CheckOutcome::Running,
-        ] {
-            assert!(!outcome.allows_merge(), "{outcome:?}");
         }
     }
 }

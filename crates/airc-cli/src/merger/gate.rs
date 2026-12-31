@@ -2,7 +2,7 @@
 //! failures (strictly less red, card d5b7b07d), and the baseline cache those reads share.
 
 use super::*;
-use airc_lib::gh::check_outcome::CheckOutcome;
+use airc_lib::gh::check_outcome::{current_runs, CheckOutcome};
 
 /// Result of applying the merge gate to a PR. `pub(crate)` since card
 /// a399b342: the `airc work merge` CLI command consumes the same gate
@@ -187,36 +187,6 @@ pub(crate) fn baseline_failing_names(
         }
     }
     set
-}
-
-/// The runs that speak for a revision: a check re-run on the same head
-/// supersedes its earlier runs of the same name, the rule GitHub's own
-/// required checks apply. Without it, a force-push's cancelled runs stayed
-/// "failing" beside their green successors forever (airc #1539: 13 cancelled,
-/// all 15 latest green, merge refused). Fail-closed: a run is dropped only
-/// for a same-named run that provably started later; a missing name or
-/// timestamp, or a tie, keeps both.
-fn current_runs(
-    runs: &[crate::gh_client::GhCheck],
-) -> impl Iterator<Item = &crate::gh_client::GhCheck> {
-    let started = |c: &crate::gh_client::GhCheck| {
-        c.started_at
-            .as_deref()
-            .and_then(airc_lib::gh::client::parse_iso_timestamp_ms)
-    };
-    runs.iter().filter(move |earlier| {
-        !runs.iter().any(|later| {
-            match (
-                later.name.as_deref(),
-                earlier.name.as_deref(),
-                started(later),
-                started(earlier),
-            ) {
-                (Some(a), Some(b), Some(l), Some(e)) => a == b && l > e,
-                _ => false,
-            }
-        })
-    })
 }
 
 /// Decide whether a PR is ready to merge, given the parsed `gh pr
