@@ -29,6 +29,7 @@ pub mod envelope;
 pub mod handshake;
 pub mod headers_keys;
 pub mod keypair;
+pub mod link;
 pub mod media;
 pub mod mind_seal;
 pub mod policy;
@@ -59,6 +60,7 @@ pub use headers_keys::{
     HEADER_AIRC_REPLY_TO, HEADER_AIRC_TRACE_ID, HEADER_FORGE_BODY_HINT,
 };
 pub use keypair::PeerKeypair;
+pub use link::LinkError;
 pub use media::MediaRef;
 pub use policy::{AlwaysLift, LiftPolicy, NeverLift, SizeThresholdPolicy};
 pub use rtc_signal::{WebRtcSignal, WebRtcSignalKind, WEBRTC_SIGNAL_BODY_HINT};

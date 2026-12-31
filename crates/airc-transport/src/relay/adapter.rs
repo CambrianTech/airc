@@ -153,7 +153,7 @@ where
             *inner.outbound.lock().await = None;
             return;
         }
-        let frame: Frame = match serde_json::from_slice(&payload) {
+        let frame = match Frame::from_link(&payload) {
             Ok(frame) => frame,
             Err(_) => {
                 *inner.outbound.lock().await = None;
@@ -217,7 +217,7 @@ impl Transport for RelayAdapter {
     type Error = RelayClientError;
 
     async fn send(&self, frame: Frame) -> Result<(), Self::Error> {
-        let bytes = serde_json::to_vec(&frame)?;
+        let bytes = frame.to_link()?;
         if bytes.len() > MAX_FRAME_BYTES as usize {
             return Err(RelayClientError::FrameTooLarge {
                 actual: bytes.len(),

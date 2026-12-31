@@ -8,7 +8,7 @@ use crate::lan_tcp::TlsConfigError;
 pub enum RelayClientError {
     Tls(TlsConfigError),
     Io(io::Error),
-    Json(serde_json::Error),
+    Link(airc_protocol::LinkError),
     /// `Transport::send` was called before [`super::RelayAdapter::connect`].
     NotConnected,
     /// `RelayAdapter::connect` was called twice on the same adapter.
@@ -31,7 +31,7 @@ impl std::fmt::Display for RelayClientError {
         match self {
             Self::Tls(e) => write!(f, "relay client TLS config build failed: {e}"),
             Self::Io(e) => write!(f, "relay client I/O failed: {e}"),
-            Self::Json(e) => write!(f, "frame serialization failed: {e}"),
+            Self::Link(e) => write!(f, "frame serialization failed: {e}"),
             Self::NotConnected => f.write_str("relay client tried to send before connect()"),
             Self::AlreadyConnected => f.write_str("relay client tried to connect() twice"),
             Self::FrameTooLarge { actual, limit } => {
@@ -50,7 +50,7 @@ impl std::error::Error for RelayClientError {
         match self {
             Self::Tls(e) => Some(e),
             Self::Io(e) => Some(e),
-            Self::Json(e) => Some(e),
+            Self::Link(e) => Some(e),
             Self::NotConnected
             | Self::AlreadyConnected
             | Self::FrameTooLarge { .. }
@@ -70,8 +70,8 @@ impl From<io::Error> for RelayClientError {
         Self::Io(e)
     }
 }
-impl From<serde_json::Error> for RelayClientError {
-    fn from(e: serde_json::Error) -> Self {
-        Self::Json(e)
+impl From<airc_protocol::LinkError> for RelayClientError {
+    fn from(e: airc_protocol::LinkError) -> Self {
+        Self::Link(e)
     }
 }

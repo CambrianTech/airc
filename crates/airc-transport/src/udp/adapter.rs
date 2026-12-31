@@ -146,10 +146,10 @@ async fn read_loop(inner: Arc<Inner>, socket: Arc<UdpSocket>) {
                 return;
             }
         };
-        let frame = match serde_json::from_slice::<Frame>(&buffer[..len]) {
+        let frame = match Frame::from_link(&buffer[..len]) {
             Ok(frame) => frame,
             Err(error) => {
-                dispatch_error(&inner, UdpError::Json(error)).await;
+                dispatch_error(&inner, UdpError::Link(error)).await;
                 continue;
             }
         };
@@ -184,10 +184,7 @@ async fn dispatch_error(inner: &Arc<Inner>, error: UdpError) {
     for tx in subscribers {
         let _ = tx.try_send(Err(match &error {
             UdpError::Io(io) => UdpError::Io(std::io::Error::new(io.kind(), io.to_string())),
-            UdpError::Json(json) => UdpError::Json(serde_json::Error::io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                json.to_string(),
-            ))),
+            UdpError::Link(error) => UdpError::Link(error.clone()),
             UdpError::FrameTooLarge { actual, limit } => UdpError::FrameTooLarge {
                 actual: *actual,
                 limit: *limit,
@@ -210,7 +207,7 @@ impl Transport for UdpAdapter {
             return Err(UdpError::UnsupportedDurableKind(frame.kind));
         }
 
-        let payload = serde_json::to_vec(&frame)?;
+        let payload = frame.to_link()?;
         if payload.len() > MAX_DATAGRAM_BYTES {
             return Err(UdpError::FrameTooLarge {
                 actual: payload.len(),

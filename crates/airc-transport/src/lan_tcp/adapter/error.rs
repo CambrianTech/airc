@@ -8,7 +8,7 @@ use crate::lan_tcp::tls_config::TlsConfigError;
 #[derive(Debug)]
 pub enum LanTcpError {
     Io(std::io::Error),
-    Json(serde_json::Error),
+    Link(airc_protocol::LinkError),
     TlsConfig(TlsConfigError),
     TlsHandshake(std::io::Error),
     /// Post-handshake peer-id binding failed: cert presented didn't
@@ -35,7 +35,7 @@ impl std::fmt::Display for LanTcpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             LanTcpError::Io(error) => write!(f, "lan-tcp I/O: {error}"),
-            LanTcpError::Json(error) => write!(f, "lan-tcp frame parse: {error}"),
+            LanTcpError::Link(error) => write!(f, "lan-tcp frame parse: {error}"),
             LanTcpError::TlsConfig(error) => write!(f, "lan-tcp TLS config: {error}"),
             LanTcpError::TlsHandshake(error) => write!(f, "lan-tcp TLS handshake: {error}"),
             LanTcpError::PeerNotInRegistry => write!(
@@ -64,7 +64,7 @@ impl std::error::Error for LanTcpError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             LanTcpError::Io(error) | LanTcpError::TlsHandshake(error) => Some(error),
-            LanTcpError::Json(error) => Some(error),
+            LanTcpError::Link(error) => Some(error),
             LanTcpError::TlsConfig(error) => Some(error),
             LanTcpError::PeerNotInRegistry
             | LanTcpError::FrameTooLarge { .. }
@@ -81,9 +81,9 @@ impl From<std::io::Error> for LanTcpError {
     }
 }
 
-impl From<serde_json::Error> for LanTcpError {
-    fn from(error: serde_json::Error) -> Self {
-        LanTcpError::Json(error)
+impl From<airc_protocol::LinkError> for LanTcpError {
+    fn from(error: airc_protocol::LinkError) -> Self {
+        LanTcpError::Link(error)
     }
 }
 

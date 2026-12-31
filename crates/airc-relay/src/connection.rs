@@ -87,7 +87,7 @@ where
         // The relay decodes the envelope to read routing fields but
         // does not re-encode — we forward the EXACT bytes the sender
         // signed, so receivers verify against canonical bytes.
-        let frame: Frame = match serde_json::from_slice(&payload) {
+        let frame = match Frame::from_link(&payload) {
             Ok(frame) => frame,
             Err(error) => {
                 tracing::warn!(

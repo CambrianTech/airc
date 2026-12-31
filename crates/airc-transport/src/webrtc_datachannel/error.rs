@@ -1,6 +1,6 @@
 #[derive(Debug)]
 pub enum WebRtcDataChannelError {
-    Json(serde_json::Error),
+    Link(airc_protocol::LinkError),
     WebRtc(String),
     NotOpen,
     FrameTooLarge { actual: usize, limit: usize },
@@ -9,7 +9,7 @@ pub enum WebRtcDataChannelError {
 impl std::fmt::Display for WebRtcDataChannelError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Json(error) => write!(f, "webrtc datachannel frame parse: {error}"),
+            Self::Link(error) => write!(f, "webrtc datachannel frame parse: {error}"),
             Self::WebRtc(error) => write!(f, "webrtc datachannel error: {error}"),
             Self::NotOpen => f.write_str("webrtc datachannel is not open"),
             Self::FrameTooLarge { actual, limit } => {
@@ -25,14 +25,14 @@ impl std::fmt::Display for WebRtcDataChannelError {
 impl std::error::Error for WebRtcDataChannelError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Json(error) => Some(error),
+            Self::Link(error) => Some(error),
             Self::WebRtc(_) | Self::NotOpen | Self::FrameTooLarge { .. } => None,
         }
     }
 }
 
-impl From<serde_json::Error> for WebRtcDataChannelError {
-    fn from(error: serde_json::Error) -> Self {
-        Self::Json(error)
+impl From<airc_protocol::LinkError> for WebRtcDataChannelError {
+    fn from(error: airc_protocol::LinkError) -> Self {
+        Self::Link(error)
     }
 }
