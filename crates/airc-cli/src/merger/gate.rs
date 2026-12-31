@@ -331,9 +331,7 @@ pub(crate) fn evaluate_gh_view(
         return GateResult::NotReady(format!("{new_failures} failing check(s){note}"));
     }
     if no_verdict > 0 {
-        return GateResult::NotReady(format!(
-            "{no_verdict} check(s) completed without a verdict"
-        ));
+        return GateResult::NotReady(format!("{no_verdict} check(s) completed without a verdict"));
     }
     if active_pending > 0 {
         return GateResult::NotReady(format!("{active_pending} check(s) still running"));
