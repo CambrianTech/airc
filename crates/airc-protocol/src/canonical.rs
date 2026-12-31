@@ -28,7 +28,20 @@ use airc_core::{
 
 use crate::envelope::Envelope;
 use crate::media::MediaRef;
+use sha2::{Digest, Sha256};
 
+/// Compute a hex-encoded SHA-256 hash of the given bytes.
+/// Used to create a compact identity binding for step 1b:
+/// the canonical signed payload includes this hash so that
+/// signing with keypair K commits to K's specific public key,
+/// preventing facet substitution on multi-key machines.
+pub fn pubkey_hash_bytes(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    // hex-encode the 32-byte SHA-256 output
+    digest.iter().map(|b| format!("{:02x}", b)).collect()
+}
 /// Errors producing the canonical encoding.
 #[derive(Debug)]
 pub enum CanonicalError {
@@ -53,8 +66,12 @@ impl std::error::Error for CanonicalError {}
 /// Produce the canonical CBOR bytes for an envelope, EXCLUDING its
 /// signature field. These are the bytes the signer signs and the
 /// verifier verifies against.
-pub fn canonical_signed_bytes(envelope: &Envelope) -> Result<Vec<u8>, CanonicalError> {
-    let payload = SignedPayload::from_envelope(envelope);
+///
+/// `pubkey_hash` is a hex SHA-256 of the signing keypair's public bytes,
+/// creating a cryptographic binding between identity (sender PeerId) and
+/// the specific key material used — step 1b requirement.
+pub fn canonical_signed_bytes(envelope: &Envelope, pubkey_hash: &str) -> Result<Vec<u8>, CanonicalError> {
+    let payload = SignedPayload::from_envelope_with_pubkey(envelope, pubkey_hash.to_owned());
     let mut buf = Vec::new();
     ciborium::ser::into_writer(&payload, &mut buf)
         .map_err(|error| CanonicalError::Encoding(error.to_string()))?;
@@ -76,10 +93,15 @@ struct SignedPayload<'envelope> {
     headers: &'envelope Headers,
     body: &'envelope Option<Body>,
     media: &'envelope Vec<MediaRef>,
+    /// Step 1b identity binding: hex SHA-256 of the signing key's public bytes.
+    /// Included in canonical bytes so the signature commits to a specific
+    /// keypair, not just any peer_id — prevents facet substitution on
+    /// multi-key machines where one peer could have multiple enrolled keys.
+    pubkey_hash: String,
 }
 
 impl<'envelope> SignedPayload<'envelope> {
-    fn from_envelope(envelope: &'envelope Envelope) -> Self {
+    fn from_envelope_with_pubkey(envelope: &'envelope Envelope, pubkey_hash: String) -> Self {
         Self {
             event_id: &envelope.event_id,
             sender: &envelope.sender,
@@ -92,6 +114,7 @@ impl<'envelope> SignedPayload<'envelope> {
             headers: &envelope.headers,
             body: &envelope.body,
             media: &envelope.media,
+            pubkey_hash,
         }
     }
 }
@@ -142,8 +165,8 @@ mod tests {
         // is the foundational property — if it fails, signing breaks
         // across processes (sender signs one form, receiver verifies
         // another).
-        let a = canonical_signed_bytes(&fixture()).unwrap();
-        let b = canonical_signed_bytes(&fixture()).unwrap();
+        let a = canonical_signed_bytes(&fixture(), "").unwrap();
+        let b = canonical_signed_bytes(&fixture(), "").unwrap();
         assert_eq!(a, b);
     }
 
@@ -162,8 +185,8 @@ mod tests {
             sig: [0xff; 64],
         };
 
-        let unsigned_bytes = canonical_signed_bytes(&unsigned).unwrap();
-        let signed_bytes = canonical_signed_bytes(&signed).unwrap();
+        let unsigned_bytes = canonical_signed_bytes(&unsigned, "").unwrap();
+        let signed_bytes = canonical_signed_bytes(&signed, "").unwrap();
         assert_eq!(unsigned_bytes, signed_bytes);
     }
 
@@ -182,8 +205,8 @@ mod tests {
         b.headers.insert("z.last".to_string(), "Z".to_string());
 
         assert_eq!(
-            canonical_signed_bytes(&a).unwrap(),
-            canonical_signed_bytes(&b).unwrap()
+            canonical_signed_bytes(&a, "").unwrap(),
+            canonical_signed_bytes(&b, "").unwrap()
         );
     }
 
@@ -192,10 +215,10 @@ mod tests {
         // Sanity check the inverse: a real semantic change DOES alter
         // the canonical bytes. If it doesn't, the encoding is dropping
         // information.
-        let a = canonical_signed_bytes(&fixture()).unwrap();
+        let a = canonical_signed_bytes(&fixture(), "").unwrap();
         let mut altered = fixture();
         altered.lamport = 43;
-        let b = canonical_signed_bytes(&altered).unwrap();
+        let b = canonical_signed_bytes(&altered, "").unwrap();
         assert_ne!(a, b);
     }
 
@@ -209,8 +232,8 @@ mod tests {
         with_reply.reply_to = Some(EventId::from_u128(0x99));
 
         assert_ne!(
-            canonical_signed_bytes(&without_reply).unwrap(),
-            canonical_signed_bytes(&with_reply).unwrap()
+            canonical_signed_bytes(&without_reply, "").unwrap(),
+            canonical_signed_bytes(&with_reply, "").unwrap()
         );
     }
 
@@ -225,7 +248,7 @@ mod tests {
         // adapters that re-emit the same envelope as a different
         // frame kind.
         let envelope = fixture();
-        let bytes = canonical_signed_bytes(&envelope).unwrap();
+        let bytes = canonical_signed_bytes(&envelope, "").unwrap();
         // Sanity: bytes are non-empty
         assert!(!bytes.is_empty());
         // No FrameKind enum participates in the encoding (we encode
