@@ -505,10 +505,9 @@ fn baseline_failing_names_picks_up_failure_shaped_conclusions() {
     // Card d5b7b07d: the REST endpoint uses lowercase ("failure")
     // while gh pr view uses uppercase. baseline_failing_names
     // must accept both — a case mismatch would silently drop the
-    // base failure and re-block every PR. Also: CANCELLED /
-    // TIMED_OUT count as failure-shaped because they're
-    // failure-shaped from the merger's perspective (something
-    // went wrong, not "the PR passed").
+    // base failure and re-block every PR. A cancelled base run is
+    // NOT collected: it reached no verdict, so a real failure of
+    // the same name on the head must not be excused by it.
     let runs = vec![
         crate::gh_client::GhCheck {
             conclusion: Some("failure".to_string()),
@@ -536,10 +535,10 @@ fn baseline_failing_names_picks_up_failure_shaped_conclusions() {
         },
     ];
     let set = baseline_failing_names(&runs);
-    assert_eq!(set.len(), 3);
+    assert_eq!(set.len(), 2);
     assert!(set.contains("shell syntax + rust cutover guards"));
     assert!(set.contains("clean-install-linux"));
-    assert!(set.contains("clean-install-macos"));
+    assert!(!set.contains("clean-install-macos"));
     assert!(!set.contains("cargo fmt --check"));
 }
 
@@ -849,4 +848,21 @@ fn a_cancelled_or_timed_out_check_blocks_even_when_its_name_fails_on_base() {
         };
         assert!(reason.contains("1 failing"), "got: {reason}");
     }
+}
+
+#[test]
+fn a_base_failure_superseded_by_a_later_green_run_excuses_nothing() {
+    // what this catches: an older failed run of a check on base, re-run green since, was still
+    // read as a base failure and excused a real failure of that name on the head.
+    let run = |conclusion: &str, started_at: &str| crate::gh_client::GhCheck {
+        conclusion: Some(conclusion.to_string()),
+        status: Some("completed".to_string()),
+        name: Some("cargo test".to_string()),
+        started_at: Some(started_at.to_string()),
+    };
+    let runs = vec![
+        run("failure", "2026-05-29T03:00:00Z"),
+        run("success", "2026-05-29T04:00:00Z"),
+    ];
+    assert!(baseline_failing_names(&runs).is_empty());
 }

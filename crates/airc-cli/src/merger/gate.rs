@@ -169,8 +169,9 @@ async fn fetch_baseline_failures(
     failures
 }
 
-/// Pure projection: rollup → set of check NAMES whose conclusion is
-/// failure-shaped (case-insensitive). Kept separate from the IO half
+/// Pure projection: rollup → set of check NAMES whose current run on base
+/// concluded FAILURE (case-insensitive). A cancelled or timed-out base run
+/// reached no verdict, so it excuses nothing on the head. Kept separate from the IO half
 /// so the strictly-less-red logic is unit-testable without a live
 /// `gh`.
 pub(crate) fn baseline_failing_names(
@@ -183,7 +184,7 @@ pub(crate) fn baseline_failing_names(
             .as_deref()
             .map(|s| s.to_ascii_uppercase())
             .unwrap_or_default();
-        if matches!(conc_upper.as_str(), "FAILURE" | "CANCELLED" | "TIMED_OUT") {
+        if conc_upper == "FAILURE" {
             if let Some(name) = c.name.as_deref() {
                 set.insert(name.to_string());
             }
