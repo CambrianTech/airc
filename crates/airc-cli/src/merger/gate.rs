@@ -22,45 +22,6 @@ pub(crate) enum GateResult {
     },
 }
 
-/// Card 7ed1ac4f — tunable policy parameters carried into
-/// [`evaluate_gh_view`]. Kept as a plain Copy struct so the pure
-/// function stays trivially testable. The defaults
-/// ([`Self::default_for_merger`]) preserve the f16650cd / d5b7b07d
-/// behavior — pending_timeout_ms > 0 only when the CLI explicitly
-/// opts in.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct GatePolicy {
-    /// Pending check age (ms) past which the gate treats the check
-    /// as "inherited from base" (CI hung, not test red). `0` =
-    /// disabled (strict pre-7ed1ac4f behavior).
-    pub(crate) pending_timeout_ms: u64,
-    /// Current time in ms-since-epoch. Injected for testability; the
-    /// IO path fills this with `SystemTime::now()`.
-    pub(crate) now_ms: u64,
-}
-
-impl GatePolicy {
-    /// Default for the continuous merger / `airc work merge` CLI:
-    /// 30-minute pending timeout. Matches the observation window
-    /// for the Windows-runner hang failure mode (3-8 min normal,
-    /// 30+ min hung). Callers override via the CLI flag.
-    pub(crate) fn default_for_merger(now_ms: u64) -> Self {
-        Self {
-            pending_timeout_ms: 30 * 60 * 1000,
-            now_ms,
-        }
-    }
-}
-
-/// Snapshot wall-clock ms — once per tick, plumbed through the gate
-/// for testable determinism.
-pub(crate) fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
 /// Parse gh's `mergedAt` (ISO-8601, e.g. "2026-06-01T07:04:07Z") to
 /// epoch milliseconds. Returns `None` on parse failure so the caller
 /// can fall back to wall-clock-now. Card acd72c81 follow-up: the
@@ -88,10 +49,9 @@ pub(crate) async fn check_pr_gate(
     gh: &dyn crate::gh_client::GhClient,
     pr: &airc_work::model::PullRequestRef,
     baselines: &mut BaselineCache,
-    policy: GatePolicy,
 ) -> Result<GateResult, crate::gh_client::GhError> {
     let view = fetch_pr_view(gh, pr).await?;
-    Ok(check_view_gate(gh, pr, &view, baselines, policy).await)
+    Ok(check_view_gate(gh, pr, &view, baselines).await)
 }
 
 /// The PR's live view: its state, checks, base and head, in one response.
@@ -113,13 +73,11 @@ pub(crate) async fn check_view_gate(
     pr: &airc_work::model::PullRequestRef,
     view: &crate::gh_client::PrView,
     baselines: &mut BaselineCache,
-    policy: GatePolicy,
 ) -> GateResult {
     let no_allowance = HashSet::new();
-    let without_baseline = evaluate_gh_view(view, &no_allowance, policy);
+    let without_baseline = evaluate_gh_view(view, &no_allowance);
     if !matches!(without_baseline, GateResult::NotReady(_)) {
-        // A decision needing no base allowance (including the configured
-        // pending-timeout policy) does not depend on another lookup succeeding.
+        // A decision needing no base allowance does not depend on another lookup succeeding.
         return without_baseline;
     }
     let Some(target) = BaselineTarget::from_view(&pr.repo, view) else {
@@ -137,7 +95,7 @@ pub(crate) async fn check_view_gate(
             entry.insert(failures)
         }
     };
-    evaluate_gh_view(view, failures, policy)
+    evaluate_gh_view(view, failures)
 }
 
 /// Short-lived baseline observations for one merger tick or manual command.
@@ -211,8 +169,9 @@ async fn fetch_baseline_failures(
     failures
 }
 
-/// Pure projection: rollup → set of check NAMES whose conclusion is
-/// failure-shaped (case-insensitive). Kept separate from the IO half
+/// Pure projection: rollup → set of check NAMES whose current run on base
+/// concluded FAILURE (case-insensitive). A cancelled or timed-out base run
+/// reached no verdict, so it excuses nothing on the head. Kept separate from the IO half
 /// so the strictly-less-red logic is unit-testable without a live
 /// `gh`.
 pub(crate) fn baseline_failing_names(
@@ -225,7 +184,7 @@ pub(crate) fn baseline_failing_names(
             .as_deref()
             .map(|s| s.to_ascii_uppercase())
             .unwrap_or_default();
-        if matches!(conc_upper.as_str(), "FAILURE" | "CANCELLED" | "TIMED_OUT") {
+        if conc_upper == "FAILURE" {
             if let Some(name) = c.name.as_deref() {
                 set.insert(name.to_string());
             }
@@ -286,17 +245,9 @@ fn current_runs(
 /// a FAILURE whose check name is ALSO failing on base is treated as
 /// effectively neutral (the PR didn't cause it). Pass an empty set
 /// to disable the bypass — that's the f16650cd-original strict gate.
-///
-/// Card 7ed1ac4f adds the pending-too-long timeout: a check still
-/// `IN_PROGRESS` / `QUEUED` after [`GatePolicy::pending_timeout_ms`]
-/// counts as inherited (CI infrastructure hang, not test red). This
-/// closes the dogfood-blocking failure mode observed in #1067+#1070
-/// where Windows runners hung for hours, refusing every PR merge
-/// indefinitely.
 pub(crate) fn evaluate_gh_view(
     view: &crate::gh_client::PrView,
     baseline_failures: &std::collections::HashSet<String>,
-    policy: GatePolicy,
 ) -> GateResult {
     // Card c03bb62f: "merged" is a FACT (`merged_at` is set), not a state
     // string. GraphQL (`gh pr view`) reports `state: MERGED`; REST
@@ -332,11 +283,11 @@ pub(crate) fn evaluate_gh_view(
     let mut new_failures = 0usize;
     let mut inherited_failures = 0usize;
     let mut active_pending = 0usize;
-    let mut timed_out_pending = 0usize;
+    let mut no_verdict = 0usize;
     for c in current_runs(rollup) {
         match c.conclusion.as_deref() {
             Some("SUCCESS") | Some("NEUTRAL") | Some("SKIPPED") => {}
-            Some("FAILURE") | Some("CANCELLED") | Some("TIMED_OUT") => {
+            Some("FAILURE") => {
                 // Strictly-less-red: if the PR-side check name is
                 // also failing on base, the PR isn't responsible.
                 // Counts as inherited (doesn't block) so the log line
@@ -352,29 +303,18 @@ pub(crate) fn evaluate_gh_view(
                     new_failures += 1;
                 }
             }
+            // A run that was cancelled or timed out reached no verdict on this head, so
+            // the same name failing on base cannot excuse it: it blocks until re-run.
+            Some("CANCELLED") | Some("TIMED_OUT") => new_failures += 1,
             _ => {
-                // No conclusion → in flight (IN_PROGRESS / QUEUED / PENDING).
-                if c.status.as_deref() != Some("COMPLETED") {
-                    // Card 7ed1ac4f: a check pending longer than the
-                    // configured timeout is treated as inherited
-                    // (CI hung, not test red). 0 disables the
-                    // bypass — strict-gate behaviour for callers
-                    // that want it. Missing started_at falls into
-                    // the active-pending bucket — the fail-closed
-                    // bias: if we can't compute age, we don't bypass.
-                    let timed_out = policy.pending_timeout_ms > 0
-                        && c.started_at
-                            .as_deref()
-                            .and_then(airc_lib::gh::client::parse_iso_timestamp_ms)
-                            .map(|started| {
-                                policy.now_ms.saturating_sub(started) > policy.pending_timeout_ms
-                            })
-                            .unwrap_or(false);
-                    if timed_out {
-                        timed_out_pending += 1;
-                    } else {
-                        active_pending += 1;
-                    }
+                if c.status.as_deref() == Some("COMPLETED") {
+                    // Completed with no conclusion, or one this gate does not know
+                    // (ACTION_REQUIRED, STARTUP_FAILURE, STALE): no verdict, so it blocks.
+                    no_verdict += 1;
+                } else {
+                    // In flight (IN_PROGRESS / QUEUED / PENDING). A running check blocks
+                    // however long it has run: its age says nothing about its result.
+                    active_pending += 1;
                 }
             }
         }
@@ -384,11 +324,6 @@ pub(crate) fn evaluate_gh_view(
         if inherited_failures > 0 {
             notes.push(format!("{inherited_failures} inherited from base, ignored"));
         }
-        if timed_out_pending > 0 {
-            notes.push(format!(
-                "{timed_out_pending} timed-out pending, ignored (CI hung)"
-            ));
-        }
         let note = if notes.is_empty() {
             String::new()
         } else {
@@ -396,18 +331,11 @@ pub(crate) fn evaluate_gh_view(
         };
         return GateResult::NotReady(format!("{new_failures} failing check(s){note}"));
     }
+    if no_verdict > 0 {
+        return GateResult::NotReady(format!("{no_verdict} check(s) completed without a verdict"));
+    }
     if active_pending > 0 {
-        let timeout_note = if timed_out_pending > 0 {
-            format!(
-                " ({timed_out_pending} other check(s) timed-out pending, ignored \
-                 — only these {active_pending} still actively running)"
-            )
-        } else {
-            String::new()
-        };
-        return GateResult::NotReady(format!(
-            "{active_pending} check(s) still running{timeout_note}"
-        ));
+        return GateResult::NotReady(format!("{active_pending} check(s) still running"));
     }
     GateResult::Green
 }

@@ -409,12 +409,6 @@ pub enum WorkAction {
         /// calling `gh pr merge`. Useful before committing.
         #[arg(long)]
         dry_run: bool,
-        /// Card 7ed1ac4f: a check pending longer than this is
-        /// treated as inherited-from-base ("CI hung, not test
-        /// red"). Default 1800s (30 min). Set to 0 to disable the
-        /// bypass and require fully-completed CI before merging.
-        #[arg(long, default_value_t = 1800)]
-        pending_timeout_secs: u64,
     },
     /// Card 70e87d33: retroactively link an already-open PR to a card.
     /// `airc work state review` auto-links PRs it creates, but a PR
@@ -702,10 +696,7 @@ impl WorkArgs {
                 room,
                 card_id,
                 dry_run,
-                pending_timeout_secs,
-            } => {
-                work_commands::run_merge(&home, room, card_id, dry_run, pending_timeout_secs).await
-            }
+            } => work_commands::run_merge(&home, room, card_id, dry_run).await,
             WorkAction::Link { room, card_id, pr } => {
                 work_commands::run_link(&home, room, card_id, pr).await
             }

@@ -20,17 +20,6 @@ fn empty_baseline() -> std::collections::HashSet<String> {
     std::collections::HashSet::new()
 }
 
-/// Pending-timeout disabled + fixed clock — strict pre-7ed1ac4f
-/// behavior. Used by all pre-7ed1ac4f tests so they keep
-/// asserting the same shape; the new pending-timeout tests
-/// build their own GatePolicy with a known clock.
-fn empty_policy() -> GatePolicy {
-    GatePolicy {
-        pending_timeout_ms: 0,
-        now_ms: 0,
-    }
-}
-
 fn linked_pr(repo: &str, number: u64) -> airc_work::model::PullRequestRef {
     airc_work::model::PullRequestRef {
         repo: airc_work::ids::RepoId::new(repo).unwrap(),
@@ -78,14 +67,9 @@ async fn merge_gate_isolates_baselines_by_live_repo_branch_and_revision() {
             gh.queue_branch_check_rollup(Ok(Vec::new()));
         }
         gh.queue_pr_view(Ok(view));
-        let result = check_pr_gate(
-            &gh,
-            &linked_pr(repo, number),
-            &mut baselines,
-            empty_policy(),
-        )
-        .await
-        .unwrap();
+        let result = check_pr_gate(&gh, &linked_pr(repo, number), &mut baselines)
+            .await
+            .unwrap();
         assert_eq!(
             matches!(result, GateResult::Green),
             should_merge,
@@ -137,9 +121,7 @@ async fn merge_gate_missing_or_failed_baseline_preserves_strict_outcome() {
         view.base_ref_oid = oid.map(str::to_string);
         gh.queue_pr_view(Ok(view));
         assert!(matches!(
-            check_pr_gate(&gh, &pr, &mut baselines, empty_policy())
-                .await
-                .unwrap(),
+            check_pr_gate(&gh, &pr, &mut baselines).await.unwrap(),
             GateResult::NotReady(_)
         ));
     }
@@ -151,9 +133,7 @@ async fn merge_gate_missing_or_failed_baseline_preserves_strict_outcome() {
     for _ in 0..2 {
         gh.queue_pr_view(Ok(failing_pr_view("canary", revision)));
         assert!(matches!(
-            check_pr_gate(&gh, &pr, &mut baselines, empty_policy())
-                .await
-                .unwrap(),
+            check_pr_gate(&gh, &pr, &mut baselines).await.unwrap(),
             GateResult::NotReady(_)
         ));
     }
@@ -168,9 +148,7 @@ async fn merge_gate_missing_or_failed_baseline_preserves_strict_outcome() {
         "statusCheckRollup": [{"name": "cargo test", "status": "COMPLETED", "conclusion": "SUCCESS"}]
     }))));
     assert!(matches!(
-        check_pr_gate(&gh, &pr, &mut baselines, empty_policy())
-            .await
-            .unwrap(),
+        check_pr_gate(&gh, &pr, &mut baselines).await.unwrap(),
         GateResult::Green
     ));
     assert_eq!(
@@ -186,7 +164,7 @@ async fn merge_gate_missing_or_failed_baseline_preserves_strict_outcome() {
         .status_check_rollup
         .unwrap()));
     assert!(matches!(
-        check_pr_gate(&gh, &pr, &mut BaselineCache::default(), empty_policy())
+        check_pr_gate(&gh, &pr, &mut BaselineCache::default())
             .await
             .unwrap(),
         GateResult::Green
@@ -206,7 +184,7 @@ fn merges_when_state_open_no_conflicts_all_checks_green() {
         ]
     }));
     assert!(matches!(
-        evaluate_gh_view(&view, &empty_baseline(), empty_policy()),
+        evaluate_gh_view(&view, &empty_baseline()),
         GateResult::Green
     ));
 }
@@ -214,7 +192,7 @@ fn merges_when_state_open_no_conflicts_all_checks_green() {
 #[test]
 fn refuses_when_pr_is_closed() {
     let view = parse(json!({"state": "CLOSED", "mergeable": "MERGEABLE"}));
-    let result = evaluate_gh_view(&view, &empty_baseline(), empty_policy());
+    let result = evaluate_gh_view(&view, &empty_baseline());
     let GateResult::NotReady(reason) = result else {
         panic!("expected NotReady, got Green");
     };
@@ -232,7 +210,7 @@ fn reconciles_when_pr_is_already_merged() {
     let view = parse(
         json!({"state": "MERGED", "mergeable": "MERGEABLE", "mergedAt": "2026-06-01T07:04:07Z"}),
     );
-    match evaluate_gh_view(&view, &empty_baseline(), empty_policy()) {
+    match evaluate_gh_view(&view, &empty_baseline()) {
         GateResult::AlreadyMerged { merged_at_ms } => {
             assert_eq!(merged_at_ms, 1780297447000);
         }
@@ -247,8 +225,7 @@ fn refuses_when_conflicting() {
         "mergeable": "CONFLICTING",
         "statusCheckRollup": [{"conclusion": "SUCCESS", "status": "COMPLETED"}]
     }));
-    let GateResult::NotReady(reason) = evaluate_gh_view(&view, &empty_baseline(), empty_policy())
-    else {
+    let GateResult::NotReady(reason) = evaluate_gh_view(&view, &empty_baseline()) else {
         panic!("expected NotReady");
     };
     assert!(
@@ -268,8 +245,7 @@ fn refuses_when_any_check_failed() {
             {"conclusion": "SUCCESS", "status": "COMPLETED"},
         ]
     }));
-    let GateResult::NotReady(reason) = evaluate_gh_view(&view, &empty_baseline(), empty_policy())
-    else {
+    let GateResult::NotReady(reason) = evaluate_gh_view(&view, &empty_baseline()) else {
         panic!("expected NotReady");
     };
     assert!(reason.contains("failing"), "reason should mention failures");
@@ -285,7 +261,7 @@ fn refuses_when_a_check_was_cancelled() {
         ]
     }));
     assert!(matches!(
-        evaluate_gh_view(&view, &empty_baseline(), empty_policy()),
+        evaluate_gh_view(&view, &empty_baseline()),
         GateResult::NotReady(_)
     ));
 }
@@ -307,7 +283,7 @@ fn only_the_latest_run_of_each_check_votes() {
         ]
     }));
     assert!(matches!(
-        evaluate_gh_view(&superseded, &empty_baseline(), empty_policy()),
+        evaluate_gh_view(&superseded, &empty_baseline()),
         GateResult::Green
     ));
 
@@ -322,7 +298,7 @@ fn only_the_latest_run_of_each_check_votes() {
         ]
     }));
     assert!(matches!(
-        evaluate_gh_view(&rerun_still_red, &empty_baseline(), empty_policy()),
+        evaluate_gh_view(&rerun_still_red, &empty_baseline()),
         GateResult::NotReady(_)
     ));
 
@@ -336,7 +312,7 @@ fn only_the_latest_run_of_each_check_votes() {
         ]
     }));
     assert!(matches!(
-        evaluate_gh_view(&undated, &empty_baseline(), empty_policy()),
+        evaluate_gh_view(&undated, &empty_baseline()),
         GateResult::NotReady(_)
     ));
 }
@@ -351,7 +327,7 @@ fn refuses_when_a_check_timed_out() {
         ]
     }));
     assert!(matches!(
-        evaluate_gh_view(&view, &empty_baseline(), empty_policy()),
+        evaluate_gh_view(&view, &empty_baseline()),
         GateResult::NotReady(_)
     ));
 }
@@ -366,8 +342,7 @@ fn refuses_when_a_check_is_still_running() {
             {"conclusion": null, "status": "IN_PROGRESS"},
         ]
     }));
-    let GateResult::NotReady(reason) = evaluate_gh_view(&view, &empty_baseline(), empty_policy())
-    else {
+    let GateResult::NotReady(reason) = evaluate_gh_view(&view, &empty_baseline()) else {
         panic!("expected NotReady");
     };
     assert!(
@@ -387,7 +362,7 @@ fn merges_when_rollup_is_empty() {
         "statusCheckRollup": [],
     }));
     assert!(matches!(
-        evaluate_gh_view(&view, &empty_baseline(), empty_policy()),
+        evaluate_gh_view(&view, &empty_baseline()),
         GateResult::Green
     ));
 }
@@ -399,7 +374,7 @@ fn merges_when_rollup_field_absent() {
     // the gate robust to gh CLI version drift.
     let view = parse(json!({"state": "OPEN", "mergeable": "MERGEABLE"}));
     assert!(matches!(
-        evaluate_gh_view(&view, &empty_baseline(), empty_policy()),
+        evaluate_gh_view(&view, &empty_baseline()),
         GateResult::Green
     ));
 }
@@ -476,7 +451,7 @@ fn evaluate_ignores_failure_whose_name_is_in_baseline() {
     }));
     let baseline = baseline_with(&["shell syntax + rust cutover guards"]);
     assert!(matches!(
-        evaluate_gh_view(&view, &baseline, empty_policy()),
+        evaluate_gh_view(&view, &baseline),
         GateResult::Green
     ));
 }
@@ -495,7 +470,7 @@ fn evaluate_still_refuses_when_pr_introduces_new_failure() {
         ]
     }));
     let baseline = baseline_with(&["shell syntax + rust cutover guards"]);
-    let GateResult::NotReady(reason) = evaluate_gh_view(&view, &baseline, empty_policy()) else {
+    let GateResult::NotReady(reason) = evaluate_gh_view(&view, &baseline) else {
         panic!("expected NotReady");
     };
     assert!(
@@ -516,8 +491,7 @@ fn evaluate_with_empty_baseline_matches_old_strict_behavior() {
             {"conclusion": "FAILURE", "status": "COMPLETED", "name": "shell syntax + rust cutover guards"},
         ]
     }));
-    let GateResult::NotReady(reason) = evaluate_gh_view(&view, &empty_baseline(), empty_policy())
-    else {
+    let GateResult::NotReady(reason) = evaluate_gh_view(&view, &empty_baseline()) else {
         panic!("expected NotReady");
     };
     assert!(
@@ -531,10 +505,9 @@ fn baseline_failing_names_picks_up_failure_shaped_conclusions() {
     // Card d5b7b07d: the REST endpoint uses lowercase ("failure")
     // while gh pr view uses uppercase. baseline_failing_names
     // must accept both — a case mismatch would silently drop the
-    // base failure and re-block every PR. Also: CANCELLED /
-    // TIMED_OUT count as failure-shaped because they're
-    // failure-shaped from the merger's perspective (something
-    // went wrong, not "the PR passed").
+    // base failure and re-block every PR. A cancelled base run is
+    // NOT collected: it reached no verdict, so a real failure of
+    // the same name on the head must not be excused by it.
     let runs = vec![
         crate::gh_client::GhCheck {
             conclusion: Some("failure".to_string()),
@@ -562,10 +535,10 @@ fn baseline_failing_names_picks_up_failure_shaped_conclusions() {
         },
     ];
     let set = baseline_failing_names(&runs);
-    assert_eq!(set.len(), 3);
+    assert_eq!(set.len(), 2);
     assert!(set.contains("shell syntax + rust cutover guards"));
     assert!(set.contains("clean-install-linux"));
-    assert!(set.contains("clean-install-macos"));
+    assert!(!set.contains("clean-install-macos"));
     assert!(!set.contains("cargo fmt --check"));
 }
 
@@ -670,8 +643,7 @@ fn evaluate_gh_view_routes_merged_state_to_already_merged() {
         base_default_branch: None,
     };
     let baseline = std::collections::HashSet::new();
-    let policy = GatePolicy::default_for_merger(0);
-    match evaluate_gh_view(&view, &baseline, policy) {
+    match evaluate_gh_view(&view, &baseline) {
         GateResult::AlreadyMerged { merged_at_ms } => {
             // 2026-06-01T07:04:07Z = 1780297447000 ms
             assert_eq!(merged_at_ms, 1780297447000);
@@ -697,7 +669,7 @@ fn evaluate_gh_view_reconciles_rest_shaped_closed_plus_merged_at() {
         head_ref_oid: None,
         base_default_branch: None,
     };
-    match evaluate_gh_view(&view, &empty_baseline(), empty_policy()) {
+    match evaluate_gh_view(&view, &empty_baseline()) {
         GateResult::AlreadyMerged { merged_at_ms } => {
             assert_eq!(
                 merged_at_ms,
@@ -722,7 +694,7 @@ fn evaluate_gh_view_does_not_reconcile_closed_unmerged() {
         head_ref_oid: None,
         base_default_branch: None,
     };
-    match evaluate_gh_view(&view, &empty_baseline(), empty_policy()) {
+    match evaluate_gh_view(&view, &empty_baseline()) {
         GateResult::NotReady(reason) => assert!(reason.contains("CLOSED"), "{reason}"),
         other => panic!("expected NotReady, got {other:?}"),
     }
@@ -745,8 +717,7 @@ fn evaluate_gh_view_falls_back_to_wallclock_when_merged_at_absent() {
         base_default_branch: None,
     };
     let baseline = std::collections::HashSet::new();
-    let policy = GatePolicy::default_for_merger(0);
-    match evaluate_gh_view(&view, &baseline, policy) {
+    match evaluate_gh_view(&view, &baseline) {
         GateResult::AlreadyMerged { merged_at_ms } => assert!(merged_at_ms > 0),
         other => panic!("expected AlreadyMerged, got {other:?}"),
     }
@@ -768,8 +739,7 @@ fn evaluate_gh_view_routes_closed_state_to_not_ready() {
         base_default_branch: None,
     };
     let baseline = std::collections::HashSet::new();
-    let policy = GatePolicy::default_for_merger(0);
-    match evaluate_gh_view(&view, &baseline, policy) {
+    match evaluate_gh_view(&view, &baseline) {
         GateResult::NotReady(reason) => {
             assert!(reason.contains("CLOSED"), "got: {reason}");
         }
@@ -807,7 +777,7 @@ fn evaluate_gh_view_signals_inherited_with_dedicated_phrase() {
         ]
     }));
     let baseline = baseline_with(&["shell syntax + rust cutover guards"]);
-    let GateResult::NotReady(reason) = evaluate_gh_view(&view, &baseline, empty_policy()) else {
+    let GateResult::NotReady(reason) = evaluate_gh_view(&view, &baseline) else {
         panic!("expected NotReady");
     };
     assert!(
@@ -816,24 +786,9 @@ fn evaluate_gh_view_signals_inherited_with_dedicated_phrase() {
     );
 }
 
-// ------------------------------------------------------------------
-// Card 7ed1ac4f — pending-too-long timeout
-// ------------------------------------------------------------------
-
-/// 2026-05-29T03:29:46Z anchored in ms-since-epoch via the same
-/// path airc_lib::gh::client::parse_iso_timestamp_ms uses.
-/// Hand-resolving rather than calling the parser keeps the test
-/// honest about what the policy actually compares.
-const FIXED_STARTED_AT: &str = "2026-05-29T03:29:46Z";
-const FIXED_STARTED_AT_MS: u64 = 1_780_025_386_000;
-
 #[test]
-fn pending_check_older_than_timeout_counts_as_inherited() {
-    // Card 7ed1ac4f core case: a check still IN_PROGRESS for
-    // longer than pending_timeout_ms is treated as CI-infra-
-    // hung. With everything else green, the PR merges. Mirrors
-    // the failure mode observed in #1067+#1070 where Windows
-    // runners hung for hours, refusing every PR indefinitely.
+fn check_running_for_hours_still_blocks() {
+    // what this catches: a check running for hours is still running and must block (a 30-minute stopwatch once ignored it and a PR merged ahead of a failing Windows build).
     let view = parse(json!({
         "state": "OPEN",
         "mergeable": "MERGEABLE",
@@ -841,135 +796,73 @@ fn pending_check_older_than_timeout_counts_as_inherited() {
             {"conclusion": "SUCCESS", "status": "COMPLETED", "name": "cargo test (ubuntu-latest)"},
             {"conclusion": null, "status": "IN_PROGRESS",
              "name": "cargo test (windows-latest)",
-             "startedAt": FIXED_STARTED_AT},
+             "startedAt": "2026-05-29T03:29:46Z"},
         ]
     }));
-    // now = started + 60min, timeout = 30min → check is 60min old, timed-out.
-    let policy = GatePolicy {
-        pending_timeout_ms: 30 * 60 * 1000,
-        now_ms: FIXED_STARTED_AT_MS + 60 * 60 * 1000,
-    };
-    assert!(matches!(
-        evaluate_gh_view(&view, &empty_baseline(), policy),
-        GateResult::Green
-    ));
-}
-
-#[test]
-fn pending_check_younger_than_timeout_still_blocks() {
-    // Within the timeout window — still pending, still blocks.
-    // The bypass is narrow: only checks past the configured
-    // wall-clock age count as "CI hung." A 5-minute pending
-    // check is still actively running.
-    let view = parse(json!({
-        "state": "OPEN",
-        "mergeable": "MERGEABLE",
-        "statusCheckRollup": [
-            {"conclusion": "SUCCESS", "status": "COMPLETED", "name": "cargo test (ubuntu-latest)"},
-            {"conclusion": null, "status": "IN_PROGRESS",
-             "name": "cargo test (windows-latest)",
-             "startedAt": FIXED_STARTED_AT},
-        ]
-    }));
-    let policy = GatePolicy {
-        pending_timeout_ms: 30 * 60 * 1000,
-        // 5 minutes in — well under the 30-min timeout.
-        now_ms: FIXED_STARTED_AT_MS + 5 * 60 * 1000,
-    };
-    let GateResult::NotReady(reason) = evaluate_gh_view(&view, &empty_baseline(), policy) else {
+    let GateResult::NotReady(reason) = evaluate_gh_view(&view, &empty_baseline()) else {
         panic!("expected NotReady");
     };
-    assert!(
-        reason.contains("1 check(s) still running"),
-        "young pending should still block with the unchanged phrase: {reason}"
-    );
+    assert!(reason.contains("still running"), "got: {reason}");
 }
 
 #[test]
-fn pending_timeout_zero_keeps_strict_behavior() {
-    // Regression: setting the timeout to 0 must NOT silently
-    // bypass everything. The default-off mode is "strict gate,
-    // no infra-hang bypass" — same as the f16650cd /
-    // d5b7b07d era.
-    let view = parse(json!({
-        "state": "OPEN",
-        "mergeable": "MERGEABLE",
-        "statusCheckRollup": [
-            {"conclusion": null, "status": "IN_PROGRESS",
-             "name": "cargo test (windows-latest)",
-             "startedAt": FIXED_STARTED_AT},
-        ]
-    }));
-    // Even with `now` an hour past `started`, timeout=0 means
-    // no bypass — gate refuses.
-    let policy = GatePolicy {
-        pending_timeout_ms: 0,
-        now_ms: FIXED_STARTED_AT_MS + 60 * 60 * 1000,
-    };
-    let GateResult::NotReady(reason) = evaluate_gh_view(&view, &empty_baseline(), policy) else {
-        panic!("expected NotReady");
-    };
-    assert!(
-        reason.contains("still running"),
-        "timeout=0 must refuse pending checks regardless of age: {reason}"
-    );
+fn a_completed_check_without_a_verdict_blocks() {
+    // what this catches: a check that completed with no conclusion, or with one the gate does not
+    // know (ACTION_REQUIRED), was skipped as if it had passed, so the gate could read GREEN with no verdict.
+    for conclusion in [
+        json!(null),
+        json!("ACTION_REQUIRED"),
+        json!("STARTUP_FAILURE"),
+    ] {
+        let view = parse(json!({
+            "state": "OPEN",
+            "mergeable": "MERGEABLE",
+            "statusCheckRollup": [
+                {"conclusion": "SUCCESS", "status": "COMPLETED", "name": "lint"},
+                {"conclusion": conclusion, "status": "COMPLETED", "name": "deploy approval"},
+            ]
+        }));
+        let GateResult::NotReady(reason) = evaluate_gh_view(&view, &empty_baseline()) else {
+            panic!("expected NotReady for {conclusion}");
+        };
+        assert!(reason.contains("without a verdict"), "got: {reason}");
+    }
 }
 
 #[test]
-fn new_failure_still_blocks_even_with_inherited_timeouts() {
-    // The strictness invariant: a NEW failure (not inherited
-    // from base, not a timeout) still blocks even when
-    // some other checks are inherited-from-base or timed-out
-    // pending. The bypass is per-check, not a free pass.
-    let view = parse(json!({
-        "state": "OPEN",
-        "mergeable": "MERGEABLE",
-        "statusCheckRollup": [
-            {"conclusion": "FAILURE", "status": "COMPLETED", "name": "cargo test (ubuntu-latest)"},
-            {"conclusion": null, "status": "IN_PROGRESS",
-             "name": "cargo test (windows-latest)",
-             "startedAt": FIXED_STARTED_AT},
-        ]
-    }));
-    let policy = GatePolicy {
-        pending_timeout_ms: 30 * 60 * 1000,
-        now_ms: FIXED_STARTED_AT_MS + 60 * 60 * 1000,
-    };
-    let GateResult::NotReady(reason) = evaluate_gh_view(&view, &empty_baseline(), policy) else {
-        panic!("expected NotReady");
-    };
-    assert!(
-        reason.contains("1 failing"),
-        "real failure still surfaces even when other checks timed-out: {reason}"
-    );
-    assert!(
-        reason.contains("timed-out pending"),
-        "refusal should name the timed-out check separately so the user can see what was bypassed: {reason}"
-    );
+fn a_cancelled_or_timed_out_check_blocks_even_when_its_name_fails_on_base() {
+    // what this catches: a cancelled or timed-out run reached no verdict on this head, yet it was
+    // forgiven as inherited whenever the same check name was failing on base.
+    for conclusion in ["CANCELLED", "TIMED_OUT"] {
+        let view = parse(json!({
+            "state": "OPEN",
+            "mergeable": "MERGEABLE",
+            "statusCheckRollup": [
+                {"conclusion": conclusion, "status": "COMPLETED", "name": "cargo test"},
+            ]
+        }));
+        let baseline: std::collections::HashSet<String> =
+            ["cargo test".to_string()].into_iter().collect();
+        let GateResult::NotReady(reason) = evaluate_gh_view(&view, &baseline) else {
+            panic!("expected NotReady for {conclusion}");
+        };
+        assert!(reason.contains("1 failing"), "got: {reason}");
+    }
 }
 
 #[test]
-fn pending_check_without_started_at_falls_into_active_pending() {
-    // Fail-closed bias: if gh somehow returned a pending check
-    // with no `startedAt` (older check types, schema drift), we
-    // can't compute its age — therefore we MUST treat it as
-    // active-pending rather than timing it out. A permissive
-    // alternative ("no timestamp = assume old = bypass") would
-    // silently merge through any gh schema regression.
-    let view = parse(json!({
-        "state": "OPEN",
-        "mergeable": "MERGEABLE",
-        "statusCheckRollup": [
-            {"conclusion": null, "status": "IN_PROGRESS",
-             "name": "cargo test (windows-latest)"},
-        ]
-    }));
-    let policy = GatePolicy {
-        pending_timeout_ms: 30 * 60 * 1000,
-        now_ms: FIXED_STARTED_AT_MS + 24 * 60 * 60 * 1000,
+fn a_base_failure_superseded_by_a_later_green_run_excuses_nothing() {
+    // what this catches: an older failed run of a check on base, re-run green since, was still
+    // read as a base failure and excused a real failure of that name on the head.
+    let run = |conclusion: &str, started_at: &str| crate::gh_client::GhCheck {
+        conclusion: Some(conclusion.to_string()),
+        status: Some("completed".to_string()),
+        name: Some("cargo test".to_string()),
+        started_at: Some(started_at.to_string()),
     };
-    assert!(matches!(
-        evaluate_gh_view(&view, &empty_baseline(), policy),
-        GateResult::NotReady(_)
-    ));
+    let runs = vec![
+        run("failure", "2026-05-29T03:00:00Z"),
+        run("success", "2026-05-29T04:00:00Z"),
+    ];
+    assert!(baseline_failing_names(&runs).is_empty());
 }

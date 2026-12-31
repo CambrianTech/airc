@@ -254,10 +254,6 @@ async fn a_card_without_a_board_verdict_costs_no_github_call() {
         head: airc_work::model::BranchName::new("topic").unwrap(),
         base: airc_work::model::BranchName::new("canary").unwrap(),
     };
-    let policy = crate::merger::GatePolicy {
-        pending_timeout_ms: 0,
-        now_ms: 0,
-    };
     for n in [2u128, 3, 4] {
         let decided = check_card_gate(
             &gh,
@@ -265,7 +261,6 @@ async fn a_card_without_a_board_verdict_costs_no_github_call() {
             board.card(card(n)).unwrap(),
             &pr,
             &mut crate::merger::BaselineCache::default(),
-            policy,
         )
         .await
         .unwrap();

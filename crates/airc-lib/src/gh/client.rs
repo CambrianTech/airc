@@ -391,10 +391,8 @@ pub struct GhCheck {
     #[serde(default)]
     pub name: Option<String>,
     /// ISO-8601 timestamp gh returns for when the check started.
-    /// Used by the merger's pending-too-long timeout (card
-    /// 7ed1ac4f) to distinguish "genuinely slow CI" from "CI runner
-    /// hung." `None` when gh doesn't supply it (older check types,
-    /// future schema drift).
+    /// Used by the merger to tell which run of a check is the current one.
+    /// `None` when gh doesn't supply it (older check types, future schema drift).
     #[serde(default, rename = "startedAt")]
     pub started_at: Option<String>,
 }
@@ -437,7 +435,7 @@ pub fn parse_pr_view(json: &[u8]) -> Result<PrView, GhError> {
 /// at two different places: a merged PR read as `CLOSED` (so the
 /// reconcile never fired and cards sat at Review forever), and green
 /// checks read as in-flight (so the production merger could only ever
-/// merge through the pending-timeout bypass). Patching each site
+/// merge by ignoring a check as hung, a bypass since removed). Patching each site
 /// separately would have meant a third patch for the third difference.
 ///
 /// So: [`PrView`] and [`GhCheck`] are constructed HERE, through
