@@ -282,10 +282,11 @@ pub(crate) fn evaluate_gh_view(
     let mut new_failures = 0usize;
     let mut inherited_failures = 0usize;
     let mut active_pending = 0usize;
+    let mut no_verdict = 0usize;
     for c in current_runs(rollup) {
         match c.conclusion.as_deref() {
             Some("SUCCESS") | Some("NEUTRAL") | Some("SKIPPED") => {}
-            Some("FAILURE") | Some("CANCELLED") | Some("TIMED_OUT") => {
+            Some("FAILURE") => {
                 // Strictly-less-red: if the PR-side check name is
                 // also failing on base, the PR isn't responsible.
                 // Counts as inherited (doesn't block) so the log line
@@ -301,11 +302,17 @@ pub(crate) fn evaluate_gh_view(
                     new_failures += 1;
                 }
             }
+            // A run that was cancelled or timed out reached no verdict on this head, so
+            // the same name failing on base cannot excuse it: it blocks until re-run.
+            Some("CANCELLED") | Some("TIMED_OUT") => new_failures += 1,
             _ => {
-                // No conclusion → in flight (IN_PROGRESS / QUEUED / PENDING). A running
-                // check blocks however long it has run: its age says nothing about
-                // its result.
-                if c.status.as_deref() != Some("COMPLETED") {
+                if c.status.as_deref() == Some("COMPLETED") {
+                    // Completed with no conclusion, or one this gate does not know
+                    // (ACTION_REQUIRED, STARTUP_FAILURE, STALE): no verdict, so it blocks.
+                    no_verdict += 1;
+                } else {
+                    // In flight (IN_PROGRESS / QUEUED / PENDING). A running check blocks
+                    // however long it has run: its age says nothing about its result.
                     active_pending += 1;
                 }
             }
@@ -322,6 +329,11 @@ pub(crate) fn evaluate_gh_view(
             format!(" ({})", notes.join("; "))
         };
         return GateResult::NotReady(format!("{new_failures} failing check(s){note}"));
+    }
+    if no_verdict > 0 {
+        return GateResult::NotReady(format!(
+            "{no_verdict} check(s) completed without a verdict"
+        ));
     }
     if active_pending > 0 {
         return GateResult::NotReady(format!("{active_pending} check(s) still running"));

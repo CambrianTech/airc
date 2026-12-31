@@ -805,3 +805,43 @@ fn check_running_for_hours_still_blocks() {
     };
     assert!(reason.contains("still running"), "got: {reason}");
 }
+
+#[test]
+fn a_completed_check_without_a_verdict_blocks() {
+    // what this catches: a check that completed with no conclusion, or with one the gate does not
+    // know (ACTION_REQUIRED), was skipped as if it had passed, so the gate could read GREEN with no verdict.
+    for conclusion in [json!(null), json!("ACTION_REQUIRED"), json!("STARTUP_FAILURE")] {
+        let view = parse(json!({
+            "state": "OPEN",
+            "mergeable": "MERGEABLE",
+            "statusCheckRollup": [
+                {"conclusion": "SUCCESS", "status": "COMPLETED", "name": "lint"},
+                {"conclusion": conclusion, "status": "COMPLETED", "name": "deploy approval"},
+            ]
+        }));
+        let GateResult::NotReady(reason) = evaluate_gh_view(&view, &empty_baseline()) else {
+            panic!("expected NotReady for {conclusion}");
+        };
+        assert!(reason.contains("without a verdict"), "got: {reason}");
+    }
+}
+
+#[test]
+fn a_cancelled_or_timed_out_check_blocks_even_when_its_name_fails_on_base() {
+    // what this catches: a cancelled or timed-out run reached no verdict on this head, yet it was
+    // forgiven as inherited whenever the same check name was failing on base.
+    for conclusion in ["CANCELLED", "TIMED_OUT"] {
+        let view = parse(json!({
+            "state": "OPEN",
+            "mergeable": "MERGEABLE",
+            "statusCheckRollup": [
+                {"conclusion": conclusion, "status": "COMPLETED", "name": "cargo test"},
+            ]
+        }));
+        let baseline: std::collections::HashSet<String> = ["cargo test".to_string()].into_iter().collect();
+        let GateResult::NotReady(reason) = evaluate_gh_view(&view, &baseline) else {
+            panic!("expected NotReady for {conclusion}");
+        };
+        assert!(reason.contains("1 failing"), "got: {reason}");
+    }
+}
