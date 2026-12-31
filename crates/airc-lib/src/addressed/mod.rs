@@ -271,6 +271,12 @@ impl crate::Airc {
         self.inner.addressed.sessions.reset();
     }
 
+    /// Bumped at every addressed session install: a waiter that holds the receiver sees every install since it last
+    /// looked, so a check followed by a wait loses no wake.
+    pub(crate) fn sessions_installed(&self) -> watch::Receiver<u64> {
+        self.inner.addressed.established.subscribe()
+    }
+
     /// Every payload addressed to this identity, from any peer, in any room.
     pub async fn addressed_inbox(
         &self,

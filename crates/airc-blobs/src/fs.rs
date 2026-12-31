@@ -46,8 +46,14 @@ impl FsStore {
         Ok(Self { root })
     }
 
+    /// A scope's one store, `<home>/blobs`: the only place that names it, so the daemon and an in-process consumer of
+    /// the same scope open the same directory (card 8b2c0118).
+    pub fn at_home<P: AsRef<Path>>(home: P) -> Result<Self, BlobError> {
+        Self::new(home.as_ref().join("blobs"))
+    }
+
     /// Compute the on-disk path for a hash. Pure — no I/O.
-    fn path_for(&self, hash: &ContentHash) -> PathBuf {
+    pub(crate) fn path_for(&self, hash: &ContentHash) -> PathBuf {
         let hex = hash.to_hex();
         // hex is always 64 chars (sha256); slicing is safe
         let (fanout, rest) = hex.split_at(2);
