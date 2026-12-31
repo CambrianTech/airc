@@ -17,6 +17,7 @@
 //! internal organization concern.
 
 pub mod account_registry;
+pub mod check_outcome;
 pub mod client;
 pub mod governor;
 pub mod meter;
