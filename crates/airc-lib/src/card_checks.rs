@@ -14,6 +14,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use airc_work::{CardState, SubmissionHead, WorkCard};
 use serde::{Deserialize, Serialize};
 
+use crate::gh::check_outcome::{current_runs, CheckOutcome};
 use crate::gh::client::{GhCheck, GhClient as _, PrViewArgs};
 use crate::gh::governor::GhClass;
 use crate::gh::reqwest_client::ReqwestGhClient;
@@ -55,27 +56,6 @@ impl CardChecks {
 
 fn short(head: &str) -> &str {
     head.get(..10).map_or(head, |prefix| prefix)
-}
-
-/// Where one check stands, from GitHub's status and conclusion (either case: the REST and GraphQL
-/// shapes differ).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Stands {
-    Failed,
-    Running,
-    Passed,
-    Skipped,
-}
-
-fn stands(check: &GhCheck) -> Stands {
-    let status = check.status.as_deref().map(str::to_ascii_uppercase);
-    let conclusion = check.conclusion.as_deref().map(str::to_ascii_uppercase);
-    match (status.as_deref(), conclusion.as_deref()) {
-        (Some("COMPLETED"), Some("SUCCESS" | "NEUTRAL")) => Stands::Passed,
-        (Some("COMPLETED"), Some("SKIPPED")) => Stands::Skipped,
-        (Some("COMPLETED"), _) => Stands::Failed,
-        _ => Stands::Running,
-    }
 }
 
 type Finished = HashMap<(String, u64), (String, CardChecks)>;
@@ -136,18 +116,23 @@ impl ChecksAtHead {
 }
 
 /// Failed names, running names and the passed count of a rollup.
-fn tally(checks: impl IntoIterator<Item = GhCheck>) -> (Vec<String>, Vec<String>, u64) {
+/// Only the runs that speak for the head count: a re-run supersedes its earlier runs, the same selection
+/// the merge gate makes, so the tally and the gate cannot disagree about a re-run check.
+fn tally(checks: &[GhCheck]) -> (Vec<String>, Vec<String>, u64) {
     let (mut failed, mut running, mut passed) = (Vec::new(), Vec::new(), 0u64);
-    for check in checks {
+    for check in current_runs(checks) {
         let name = match check.name.clone() {
             Some(name) => name,
             None => "(unnamed check)".to_string(),
         };
-        match stands(&check) {
-            Stands::Failed => failed.push(name),
-            Stands::Running => running.push(name),
-            Stands::Passed => passed += 1,
-            Stands::Skipped => {}
+        match check.outcome() {
+            CheckOutcome::Failed
+            | CheckOutcome::Cancelled
+            | CheckOutcome::TimedOut
+            | CheckOutcome::NoVerdict => failed.push(name),
+            CheckOutcome::Running => running.push(name),
+            CheckOutcome::Passed => passed += 1,
+            CheckOutcome::Skipped => {}
         }
     }
     (failed, running, passed)
@@ -161,7 +146,7 @@ async fn read_at(repo: &str, number: u64, head: String) -> CardChecks {
     };
     match checks {
         Ok(checks) => {
-            let (failed, running, passed) = tally(checks);
+            let (failed, running, passed) = tally(&checks);
             CardChecks::AtHead {
                 number,
                 head,
@@ -198,7 +183,11 @@ async fn read_pr_head(repo: &str, number: u64) -> CardChecks {
             }
         }
     };
-    let (failed, running, passed) = tally(view.status_check_rollup.into_iter().flatten());
+    let (failed, running, passed) = tally(
+        view.status_check_rollup
+            .as_deref()
+            .map_or(&[], |checks| checks),
+    );
     match view.head_ref_oid {
         Some(head) => CardChecks::AtHead {
             number,
@@ -254,41 +243,47 @@ mod tests {
         );
     }
 
-    fn check(status: Option<&str>, conclusion: Option<&str>) -> GhCheck {
-        GhCheck {
+    // what this catches: a cancelled, timed-out or verdict-less check counted as passed or running
+    // in the card's tally, so a reviewer reads "checks passed" for a head with no verdict.
+    #[test]
+    fn a_check_without_a_passing_verdict_is_tallied_as_failed() {
+        let check = |status: &str, conclusion: Option<&str>| GhCheck {
             conclusion: conclusion.map(str::to_string),
-            status: status.map(str::to_string),
-            name: Some("x".into()),
+            status: Some(status.to_string()),
+            name: Some(conclusion.map_or("none", |c| c).to_string()),
             started_at: None,
-        }
+        };
+        let (failed, running, passed) = tally(&[
+            check("completed", Some("success")),
+            check("COMPLETED", Some("CANCELLED")),
+            check("COMPLETED", Some("TIMED_OUT")),
+            check("COMPLETED", Some("ACTION_REQUIRED")),
+            check("COMPLETED", Some("SKIPPED")),
+            check("in_progress", None),
+        ]);
+        assert_eq!(failed, ["CANCELLED", "TIMED_OUT", "ACTION_REQUIRED"]);
+        assert_eq!(running, ["none"]);
+        assert_eq!(passed, 1);
     }
 
-    // what this catches: a failed run read as passed or running because GitHub's two shapes differ in
-    // case (REST says `completed`/`failure`, GraphQL `COMPLETED`/`FAILURE`), or a timed-out or cancelled
-    // run read as anything but failed.
+    // what this catches: a check that failed and was re-run green still listed as failed in the
+    // card's tally while the merge gate, which reads only the current run, says green.
     #[test]
-    fn a_check_stands_by_its_status_and_conclusion_in_either_case() {
-        assert_eq!(
-            stands(&check(Some("completed"), Some("failure"))),
-            Stands::Failed
+    fn a_rerun_supersedes_the_earlier_run_in_the_tally() {
+        let run = |conclusion: &str, started_at: &str| GhCheck {
+            conclusion: Some(conclusion.to_string()),
+            status: Some("COMPLETED".to_string()),
+            name: Some("cargo test".to_string()),
+            started_at: Some(started_at.to_string()),
+        };
+        let (failed, running, passed) = tally(&[
+            run("FAILURE", "2026-05-29T03:00:00Z"),
+            run("SUCCESS", "2026-05-29T04:00:00Z"),
+        ]);
+        assert!(
+            failed.is_empty() && running.is_empty(),
+            "{failed:?} {running:?}"
         );
-        assert_eq!(
-            stands(&check(Some("COMPLETED"), Some("TIMED_OUT"))),
-            Stands::Failed
-        );
-        assert_eq!(
-            stands(&check(Some("COMPLETED"), Some("CANCELLED"))),
-            Stands::Failed
-        );
-        assert_eq!(
-            stands(&check(Some("completed"), Some("success"))),
-            Stands::Passed
-        );
-        assert_eq!(
-            stands(&check(Some("COMPLETED"), Some("SKIPPED"))),
-            Stands::Skipped
-        );
-        assert_eq!(stands(&check(Some("in_progress"), None)), Stands::Running);
-        assert_eq!(stands(&check(None, None)), Stands::Running);
+        assert_eq!(passed, 1);
     }
 }

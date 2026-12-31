@@ -2,6 +2,7 @@
 //! failures (strictly less red, card d5b7b07d), and the baseline cache those reads share.
 
 use super::*;
+use airc_lib::gh::check_outcome::{current_runs, CheckOutcome};
 
 /// Result of applying the merge gate to a PR. `pub(crate)` since card
 /// a399b342: the `airc work merge` CLI command consumes the same gate
@@ -179,48 +180,13 @@ pub(crate) fn baseline_failing_names(
 ) -> std::collections::HashSet<String> {
     let mut set = std::collections::HashSet::new();
     for c in current_runs(runs) {
-        let conc_upper = c
-            .conclusion
-            .as_deref()
-            .map(|s| s.to_ascii_uppercase())
-            .unwrap_or_default();
-        if conc_upper == "FAILURE" {
+        if c.outcome() == CheckOutcome::Failed {
             if let Some(name) = c.name.as_deref() {
                 set.insert(name.to_string());
             }
         }
     }
     set
-}
-
-/// The runs that speak for a revision: a check re-run on the same head
-/// supersedes its earlier runs of the same name, the rule GitHub's own
-/// required checks apply. Without it, a force-push's cancelled runs stayed
-/// "failing" beside their green successors forever (airc #1539: 13 cancelled,
-/// all 15 latest green, merge refused). Fail-closed: a run is dropped only
-/// for a same-named run that provably started later; a missing name or
-/// timestamp, or a tie, keeps both.
-fn current_runs(
-    runs: &[crate::gh_client::GhCheck],
-) -> impl Iterator<Item = &crate::gh_client::GhCheck> {
-    let started = |c: &crate::gh_client::GhCheck| {
-        c.started_at
-            .as_deref()
-            .and_then(airc_lib::gh::client::parse_iso_timestamp_ms)
-    };
-    runs.iter().filter(move |earlier| {
-        !runs.iter().any(|later| {
-            match (
-                later.name.as_deref(),
-                earlier.name.as_deref(),
-                started(later),
-                started(earlier),
-            ) {
-                (Some(a), Some(b), Some(l), Some(e)) => a == b && l > e,
-                _ => false,
-            }
-        })
-    })
 }
 
 /// Decide whether a PR is ready to merge, given the parsed `gh pr
@@ -285,9 +251,9 @@ pub(crate) fn evaluate_gh_view(
     let mut active_pending = 0usize;
     let mut no_verdict = 0usize;
     for c in current_runs(rollup) {
-        match c.conclusion.as_deref() {
-            Some("SUCCESS") | Some("NEUTRAL") | Some("SKIPPED") => {}
-            Some("FAILURE") => {
+        match c.outcome() {
+            CheckOutcome::Passed | CheckOutcome::Skipped => {}
+            CheckOutcome::Failed => {
                 // Strictly-less-red: if the PR-side check name is
                 // also failing on base, the PR isn't responsible.
                 // Counts as inherited (doesn't block) so the log line
@@ -305,18 +271,12 @@ pub(crate) fn evaluate_gh_view(
             }
             // A run that was cancelled or timed out reached no verdict on this head, so
             // the same name failing on base cannot excuse it: it blocks until re-run.
-            Some("CANCELLED") | Some("TIMED_OUT") => new_failures += 1,
-            _ => {
-                if c.status.as_deref() == Some("COMPLETED") {
-                    // Completed with no conclusion, or one this gate does not know
-                    // (ACTION_REQUIRED, STARTUP_FAILURE, STALE): no verdict, so it blocks.
-                    no_verdict += 1;
-                } else {
-                    // In flight (IN_PROGRESS / QUEUED / PENDING). A running check blocks
-                    // however long it has run: its age says nothing about its result.
-                    active_pending += 1;
-                }
-            }
+            CheckOutcome::Cancelled | CheckOutcome::TimedOut => new_failures += 1,
+            // Completed with no conclusion, or one this build does not know.
+            CheckOutcome::NoVerdict => no_verdict += 1,
+            // A running check blocks however long it has run: its age says nothing
+            // about its result.
+            CheckOutcome::Running => active_pending += 1,
         }
     }
     if new_failures > 0 {
